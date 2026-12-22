@@ -10,7 +10,7 @@ interface Props {
   value: string;
   onChange: (v: string) => void;
   /** Called when the user presses Ctrl/⌘+Enter inside the editor. */
-  onRun: () => void;
+  onRun: (code: string) => void;
   /** Initial height in pixels; the editor will auto-grow to fit content. */
   minHeight?: number;
 }
@@ -29,7 +29,7 @@ interface Props {
  * `onDidContentSizeChange`, bypassing React state to avoid a re-render on
  * every keystroke.
  *
- * Why the ref dance for `onRun`: Monaco's `addCommand` registers the handler
+ * Why the ref dance for `onRun`: the key handler is registered
  * once at mount time. The ref always points at the latest `onRun` so
  * Ctrl+Enter behaves identically to clicking the Run button.
  */
@@ -57,8 +57,13 @@ export default function NotebookMonaco({
     };
     editor.onDidContentSizeChange(updateHeight);
     updateHeight(); // correct the initial estimate once Monaco knows line height
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
-      onRunRef.current();
+    // Not addCommand: Monaco shares those between every editor on the page.
+    editor.onKeyDown((e) => {
+      if ((e.ctrlKey || e.metaKey) && e.keyCode === monaco.KeyCode.Enter) {
+        e.preventDefault();
+        e.stopPropagation();
+        onRunRef.current(editor.getValue()); // state can lag a keystroke behind
+      }
     });
   };
 

@@ -148,7 +148,7 @@ export default function Home() {
               github repository
             </Link>
             . <br />
-            20-course curriculum in progress — new courses added in PLAN order.
+            All 20 courses are live, plus 3 fast-track courses.
           </p>
         </section>
 

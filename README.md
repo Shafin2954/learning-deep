@@ -1,5 +1,9 @@
 # learning-deep
 
+**Live:** https://learning-deep.vercel.app
+
+![A chapter with an explanation, worked code and the notebook](docs/screenshot.webp)
+
 A W3Schools-style site for **machine learning + data science**: read a concept,
 read a worked example, then edit and **run real Python in the browser** — backed
 by a full local kernel where every import works (numpy → torch → transformers).
@@ -49,7 +53,7 @@ a floating button.
 ## Courses
 
 20-course curriculum (basic → advanced), plus 3 fast-track courses.
-**14 of 20 curriculum courses are live.** Remaining 6 are planned and will be added in PLAN order.
+All of them are live.
 
 ### Full curriculum
 
@@ -69,12 +73,12 @@ a floating button.
 | 12 | NLP & LLMs | Deep Learning | 16 | ✅ Live |
 | 13 | Reinforcement Learning | Specialized | 14 | ✅ Live |
 | 14 | Graph ML | Specialized | 12 | ✅ Live |
-| 15 | Recommender Systems | Specialized | — | ⏳ Planned |
-| 16 | Bayesian & Probabilistic ML | Specialized | — | ⏳ Planned |
-| 17 | Evaluation, Tuning & Interpretability | Applied / Prod | — | ⏳ Planned |
-| 18 | Applied / Competition ML | Applied / Prod | — | ⏳ Planned |
-| 19 | System Design & Architecture | Applied / Prod | — | ⏳ Planned |
-| 20 | MLOps & Productionization | Applied / Prod | — | ⏳ Planned |
+| 15 | Recommender Systems | Specialized | 12 | ✅ Live |
+| 16 | Bayesian & Probabilistic ML | Specialized | 14 | ✅ Live |
+| 17 | Evaluation, Tuning & Interpretability | Applied / Prod | 13 | ✅ Live |
+| 18 | Applied / Competition ML | Applied / Prod | 14 | ✅ Live |
+| 19 | System Design & Architecture | Applied / Prod | 31 | ✅ Live |
+| 20 | MLOps & Productionization | Applied / Prod | 10 | ✅ Live |
 
 ### Fast-track courses ✦
 
@@ -169,7 +173,7 @@ learning-deep/
 │   ├── foundations-for-llm/   # fast-track ✦ (frozen)
 │   ├── bengali-llm/           # fast-track ✦ (frozen)
 │   ├── tabular-kaggle/        # fast-track ✦ (frozen)
-│   ├── python-for-data-work/  # curriculum courses 1-14 (live)
+│   ├── python-for-data-work/  # curriculum courses 1-20
 │   ├── math-optimization/
 │   ├── probability-statistics/
 │   ├── data-wrangling-eda/
@@ -182,7 +186,13 @@ learning-deep/
 │   ├── modern-architectures/
 │   ├── nlp-llms/
 │   ├── reinforcement-learning/
-│   └── graph-ml/
+│   ├── graph-ml/
+│   ├── recommender-systems/
+│   ├── bayesian-ml/
+│   ├── eval-tuning/
+│   ├── competition-ml/
+│   ├── system-design/
+│   └── mlops/
 ├── docker-compose.yml
 └── docs/PLAN.md            # full 20-course curriculum + syllabi
 ```
@@ -222,6 +232,4 @@ network, read-only FS) — flags are stubbed in `docker-compose.yml`.
 
 ---
 
-14 of 20 curriculum courses live. Remaining 6 (Recommender Systems, Bayesian ML,
-Eval/Tuning, Competition ML, System Design, MLOps) in progress per PLAN.md order.
 Course contents curated by Claude.

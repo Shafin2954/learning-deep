@@ -51,12 +51,12 @@ export default function NotebookPanel({ sessionId }: Props) {
   );
 
   const runCell = useCallback(
-    async (id: string) => {
+    async (id: string, source?: string) => {
       const cell = cells.find((c) => c.id === id);
       if (!cell) return;
       updateCell(id, { status: 'running', result: undefined });
       try {
-        const result = await runCode(cell.code, sessionId);
+        const result = await runCode(source ?? cell.code, sessionId);
         updateCell(id, {
           status: result.status === 'ok' ? 'done' : 'error',
           result,
@@ -151,7 +151,7 @@ export default function NotebookPanel({ sessionId }: Props) {
             <Monaco
               value={cell.code}
               onChange={(v) => updateCell(cell.id, { code: v })}
-              onRun={() => runCell(cell.id)}
+              onRun={(code) => runCell(cell.id, code)}
             />
 
             {cell.result && (

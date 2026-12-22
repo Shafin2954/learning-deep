@@ -18,7 +18,7 @@
 //     initialCode={`import xgboost as xgb\nprint(xgb.__version__)`}
 //   />
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import Editor from "@monaco-editor/react";
 import {
   runCode,
@@ -49,14 +49,20 @@ export default function TryItYourself({
     () => Math.max(MIN_HEIGHT, initialCode.split("\n").length * LINE_HEIGHT + 10)
   );
 
-  const run = useCallback(async () => {
+  const run = useCallback(async (source: string) => {
     setRunning(true);
     try {
-      setResult(await runCode(code, sessionId, timeout));
+      setResult(await runCode(source, sessionId, timeout));
     } finally {
       setRunning(false);
     }
-  }, [code, sessionId, timeout]);
+  }, [sessionId, timeout]);
+
+  // onMount runs once, so it reaches the latest `run` through a ref.
+  const runRef = useRef(run);
+  useEffect(() => {
+    runRef.current = run;
+  }, [run]);
 
   const reset = useCallback(async () => {
     await resetSession(sessionId);
@@ -72,13 +78,20 @@ export default function TryItYourself({
     };
     editor.onDidContentSizeChange(updateHeight);
     updateHeight(); // correct the initial estimate once the editor knows its line height
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, run);
+    // Not addCommand: Monaco shares those between every editor on the page.
+    editor.onKeyDown((e: any) => {
+      if ((e.ctrlKey || e.metaKey) && e.keyCode === monaco.KeyCode.Enter) {
+        e.preventDefault();
+        e.stopPropagation();
+        runRef.current(editor.getValue()); // state can lag a keystroke behind
+      }
+    });
   };
 
   return (
     <div className="tiy">
       <div className="tiy-bar">
-        <button className="tiy-run" onClick={run} disabled={running}>
+        <button className="tiy-run" onClick={() => run(code)} disabled={running}>
           {running ? "Running…" : "▶ Run"}
         </button>
         <button className="tiy-reset" onClick={reset} disabled={running}>

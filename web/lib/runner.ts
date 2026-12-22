@@ -23,11 +23,26 @@ export async function runCode(
   sessionId: string,
   timeout = 30,
 ): Promise<RunResult> {
-  const res = await fetch(`${RUNNER_URL}/run`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code, session_id: sessionId, timeout }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${RUNNER_URL}/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, session_id: sessionId, timeout }),
+    });
+  } catch {
+    return {
+      status: "error",
+      outputs: [
+        {
+          type: "error",
+          ename: "Python isn't running on your computer yet",
+          evalue: `This site runs code on your own machine, at ${RUNNER_URL}. Open the Setup page from the top menu to start it, then press Run again.`,
+          traceback: [],
+        },
+      ],
+    };
+  }
   if (!res.ok) {
     return {
       status: "error",
