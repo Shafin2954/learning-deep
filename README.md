@@ -233,3 +233,7 @@ network, read-only FS) — flags are stubbed in `docker-compose.yml`.
 ---
 
 Course contents curated by Claude.
+
+## Licence
+
+[MIT](LICENSE)
