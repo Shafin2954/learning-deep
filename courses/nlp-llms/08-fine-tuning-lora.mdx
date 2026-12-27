@@ -7,17 +7,16 @@ order: 8
 
 ## When to Fine-Tune vs Prompt
 
-Prompting (zero-shot or few-shot) works when the base model already knows the task. Fine-tuning
-is worth it when: (1) you need consistent output format or style, (2) the domain is highly
-specialised (medical, legal, Bengali-language), or (3) prompting costs are high at scale.
+You can get a model to do your task in two ways: explain it in the prompt every time, or train the model once so that it knows. Explaining is free to start with, but you pay for the long prompt on every call. Training costs effort once.
 
-The cost of fine-tuning is memory and compute. The cost of prompting is per-call inference cost
-and unreliable formatting.
+**Fine-tuning** (continuing to train a pretrained model on your own examples) is worth it when you need a very consistent format or style, when the field is specialised (medicine, law, Bengali text), or when you make so many calls that long
+prompts become expensive. Otherwise, start with a prompt.
+
+> **Watch out:** fine-tuning is good at teaching *behaviour* (format, tone, a task) and unreliable for teaching *facts*. If the model lacks knowledge, give it documents instead (RAG, ch. 11).
 
 ## Full Fine-Tuning Memory
 
-Every parameter gets its own gradient and Adam optimizer state. For a model with $P$ parameters
-in FP32:
+Training needs far more memory than running the model. For every weight you also store its gradient and two running averages for the Adam optimizer. With $P$ parameters in 32-bit numbers (**FP32**, 4 bytes each):
 
 | Tensor | Bytes per param |
 |--------|----------------|
@@ -27,8 +26,8 @@ in FP32:
 | Adam $v$ (second moment) | 4 |
 | **Total** | **16** |
 
-A 7B model needs $7 \times 10^9 \times 16 = 112\ \text{GB}$ — more than a single A100. This
-is why PEFT methods exist. (Activations come on top of this.)
+A model with 7 billion parameters needs $7 \times 10^9 \times 16 = 112\ \text{GB}$, more than one A100 GPU has (40 or 80 GB), before counting the intermediate results (**activations**). Methods that train only a small part of the
+model are called **PEFT**, parameter-efficient fine-tuning.
 
 ```python
 def full_ft_gb(n_params, bytes_per_param=16):
@@ -45,30 +44,30 @@ distilbert :      1.1 GB for weights + grads + Adam (fp32)
 70B model  :   1120.0 GB for weights + grads + Adam (fp32)
 ```
 
+
 ## LoRA: Low-Rank Adaptation
 
-LoRA (Hu et al. 2021) freezes the pretrained weight matrix $W_0 \in \mathbb{R}^{d \times k}$
-and adds a trainable low-rank update:
+Leave the big weight matrix alone and learn a small correction next to it. **LoRA** (Hu et al., 2021) freezes $W_0 \in \mathbb{R}^{d \times k}$ and adds an update made of two thin matrices:
 
-$$W = W_0 + \Delta W = W_0 + BA$$
+$$
+W = W_0 + \Delta W = W_0 + BA
+$$
 
-where $B \in \mathbb{R}^{d \times r}$ and $A \in \mathbb{R}^{r \times k}$, with rank $r \ll \min(d,k)$.
+Here $B \in \mathbb{R}^{d \times r}$ and $A \in \mathbb{R}^{r \times k}$, and the **rank** $r$ is small, typically 4 to 64.
 
-During training only $A$ and $B$ are updated. $A$ is initialised to random Gaussian, $B$ to
-zero, so $\Delta W = 0$ at the start (no disturbance to the pretrained behaviour).
+> **In plain words:** new weights = old weights + a correction, and the correction is a tall thin matrix times a short wide one. For $d = k = 4096$, a full matrix has 16.8 million numbers. With $r = 8$, $A$ and $B$ together have 65,536: 256
+> times fewer.
+
+> **Picture it:** a printed textbook with sticky notes. You don't reprint the book for a new course; you add notes. The book stays the same, the notes are cheap, and another course can use other notes on the same book.
+
+Only $A$ and $B$ are trained. $A$ starts with random numbers and $B$ with zeros, so the correction $BA$ is zero at first and the model begins exactly as it was.
 
 ### Scaling Factor $\alpha$
 
-The update is scaled by $\frac{\alpha}{r}$ before being added to $W_0$. A common default is
-$\alpha = 2r$, giving a scaling of 2. This lets you tune the update's magnitude independently
-of $r$.
+The correction is multiplied by $\frac{\alpha}{r}$ before it is added. That is a volume knob: with it, you can change $r$ without having to retune the learning rate. A common choice is $\alpha = 2r$, a factor of 2.
 
-### Where to Apply
-
-Applying LoRA to the attention projection matrices (Q, K, V, O) captures most of the
-representational change. Adding it to the FFN layers helps more for task adaptation.
-
-Pretrained checkpoints and the `peft`/`datasets` libraries are unavailable in this environment, so we implement LoRA directly (it is only a few lines) and apply it to a small transformer classifier that we first "pretrain" on a two-class sentiment task. We then adapt it to a **new, three-class task** (negative / positive / neutral) with only 30 labelled examples, comparing full fine-tuning against LoRA. The model, data and numbers are toy-scale; the mechanics are exactly those of `peft`.
+The `peft` library and pretrained models aren't available here, so you build LoRA yourself; it's only a few lines. First we train a small classifier on two classes of sentiment, as our "pretrained" model. Then we adapt it to a **new task** with three
+classes and only 30 labelled examples.
 
 ```python
 import math, copy, random, torch, torch.nn as nn, torch.nn.functional as F
@@ -154,9 +153,11 @@ print(f"pretrained base: {sum(p.numel() for p in base.parameters()):,} parameter
 pretrained base: 103,362 parameters, accuracy on pretraining task 1.000
 ```
 
+This is the starting point: about 103,000 parameters, and perfect on the task it was trained for.
+
 ### The LoRA layer
 
-LoRA wraps a frozen linear layer with the low-rank update $BA$, scaled by $\alpha / r$. $B$ starts at zero, so the wrapped model initially computes exactly what the base model computes:
+The layer computes the old output plus the scaled correction. Check the starting point: with $B = 0$, the wrapped model must give exactly the same output as before.
 
 ```python
 class LoRALinear(nn.Module):
@@ -206,16 +207,16 @@ Total params: 105,475
 Trainable params: 2,243 (2.13%)
 ```
 
-Only a few percent of parameters update (including the new 3-class head) — the rest are frozen. Optimizer memory drops proportionally, because Adam keeps $m$ and $v$ only for trainable tensors.
+The difference at the start is exactly 0.0. Only 2,243 of 105,475 numbers will be trained, 2.13%, including the new output layer for three classes. Adam's memory shrinks accordingly, because it keeps its averages only for the numbers it trains.
 
 ### Where to apply
 
-Applying LoRA to the attention projection matrices (Q, K, V, O) captures most of the
-representational change. Adding it to the FFN layers helps more for task adaptation. In `adapt` above, changing the two lines that wrap `q` and `v` is all it takes to change `target_modules`.
+You choose which matrices get a correction. The usual start is the attention projections (Q, K, V, O), often only Q and V as here. Adding the feed-forward layers gives more capacity at a higher cost, and is common for large language models. In
+`adapt` above, the two lines that wrap `q` and `v` are what `target_modules` sets in `peft`.
 
 ## Training: full fine-tuning vs LoRA
 
-The training loop is unchanged from standard fine-tuning; freezing handles the gradient routing. LoRA uses a higher learning rate (fewer, freshly initialised parameters):
+The training loop is the same for both; freezing does the rest. LoRA gets a higher learning rate, because it starts from zero with few parameters:
 
 ```python
 results = {}
@@ -234,13 +235,16 @@ full: trainable 103,427 / 103,427 | final loss 0.112 | test accuracy 0.917
 lora: trainable   2,243 / 105,475 | final loss 0.445 | test accuracy 0.850
 ```
 
-With the same 25 steps, LoRA trains about 2% of the parameters and reaches a similar but slightly lower accuracy than full fine-tuning. On a toy model the saving is only in optimizer state; on a 7B model it is the difference between 112 GB and a few GB of trainable state.
+Full fine-tuning gets 0.917 and LoRA 0.850, with 2% of the trained parameters. LoRA's loss is also still higher (0.445 against 0.112), so it hasn't finished learning after 25 steps. With more steps the gap usually shrinks. On this toy the saved memory
+doesn't matter; on a 7B model the gradients and optimizer state drop from 84 GB to well under 1 GB.
 
 ## QLoRA
 
-QLoRA (Dettmers et al. 2023) quantises the base model weights to 4-bit (NF4) using
-`bitsandbytes`, then applies LoRA on top. The 4-bit base stays frozen; only LoRA adapters
-are in BF16 and train normally. `bitsandbytes` needs a GPU, so here is the core idea in NumPy-style PyTorch: block-wise absmax quantisation to 16 levels (uniform rather than NF4's normal-quantile levels, a simplification), then dequantisation on the fly:
+The frozen weights still take space. **QLoRA** (Dettmers et al., 2023) stores them with only 4 bits each instead of 16 or 32, and trains normal LoRA matrices on top. Storing numbers more coarsely is called **quantization**.
+
+> **Picture it:** rounding prices. If you only allow 16 different values, "\$3.98" and "\$4.05" both become "\$4". You lose the cents, and the list gets much shorter.
+
+`bitsandbytes`, the usual library, needs a GPU. So here is the idea in PyTorch: cut the matrix into blocks, and round every number in a block to one of 16 evenly spaced levels. (The real NF4 format spaces its levels to fit a bell curve.)
 
 ```python
 def quantize_4bit(W, block=64):
@@ -265,12 +269,13 @@ fp32: 65536 bytes, 4-bit: 9216 bytes (7.1x smaller)
 mean abs error: 0.00557  (mean |W| = 0.06458)
 ```
 
-A 7B model in 4-bit needs ~4 GB for weights, leaving headroom for LoRA adapters and activations
-on a 24 GB GPU.
+7.1 times smaller, not 8, because each block also stores its own scale. The average error is 0.0056, about 9% of a typical weight. LoRA's correction is trained on top of the rounded weights, so it can make up for part of that.
+
+A 7B model in 4-bit takes about 4 GB, which leaves room for training on a single 24 GB GPU.
 
 ## Merging LoRA Back
 
-After training you can merge adapters into the base model so inference needs no adapter overhead: $W = W_0 + \frac{\alpha}{r} BA$.
+Once training is done, add the correction into the weights for good: $W = W_0 + \frac{\alpha}{r} BA$. The model is then a normal one again, with no extra step at inference.
 
 ```python
 lora = results["lora"]
@@ -294,7 +299,16 @@ merged output matches adapter output: True
 params after merge: 103,427 (same as the original base model + head)
 ```
 
-The merged model has the same parameter count as the original and runs as a plain model.
+The outputs are the same, and the size is back to 103,427. Keep the small adapter files too: with one base model and many adapters you can serve many tasks by swapping them.
+
+## Recap in plain words
+
+- Prompt first. Fine-tune when you need consistent behaviour or make many calls.
+- Full fine-tuning needs about 16 bytes per parameter: the weight, its gradient and two Adam averages.
+- LoRA freezes the model and trains a small correction $BA$, often around 1% of the parameters or less.
+- $B$ starts at zero, so training begins from exactly the original model.
+- QLoRA also stores the frozen model in 4 bits, so a 7B model can be trained on one GPU.
+- After training, merge the correction into the weights, or keep it as a small swappable file.
 
 ## Try it Yourself
 
@@ -314,11 +328,14 @@ r=16: trainable=8,387 (7.514%)
 r=32: trainable=16,579 (13.838%)
 ```
 
-Trainable parameters grow linearly with $r$: each adapted $d \times d$ matrix adds $r(d + d)$. Try training each rank for 25 steps and compare test accuracy: does a bigger rank help on this task?
+Doubling $r$ doubles the LoRA parameters, since each $d \times d$ matrix adds $2rd$ numbers. (The totals don't exactly double, because the 195 numbers of the output layer are always there.) Try training each rank for 25 steps and compare the test accuracy:
+does a bigger rank help here?
 
 ## Exercise
 
 Derive the number of LoRA parameters for adapting the query and value projections of every layer of a model with $L$ layers and hidden size $d$ at rank $r$, then check it against `count`. Then compute the figure for BERT-base ($L=12$, $d=768$, $r=8$). Finally, describe in one sentence why a lower rank is preferred when the target task is closely related to the pretraining objective.
+
+> **Hint:** count one matrix first. $A$ is $r \times d$ and $B$ is $d \times r$. Then multiply by the number of matrices per layer and the number of layers.
 
 <details>
 <summary>Solution</summary>

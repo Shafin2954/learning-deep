@@ -7,13 +7,20 @@ order: 2
 
 ## Why subword?
 
-Character tokenization has zero OOV but sequences are long and individual characters carry little meaning. Word tokenization keeps meaning but OOV is catastrophic for rare words or new vocabulary. Subword tokenization sits in between: segment frequent words as single tokens, split rare words into recognizable pieces.
+Letters can spell anything but say little on their own. Whole words mean something but you can never list them all. **Subword
+tokenization** takes the middle road: common words stay whole, and rare words are built from familiar pieces, the way you can read
+"un-believ-able" even if you have never seen it.
 
-A vocabulary of 32,000–100,000 subwords covers virtually any text in a target language, handles OOV by falling back to smaller pieces, and keeps sequences to a manageable length.
+> **Picture it:** Lego. You don't need a special brick for every object. A few thousand well-chosen bricks build anything, and the shapes you
+> need most often come ready-made.
+
+About 32,000 to 100,000 subwords cover nearly any text in a language. An unknown word falls apart into smaller pieces instead of becoming
+`<UNK>`.
 
 ## BPE: Byte-Pair Encoding
 
-BPE starts with individual characters (or bytes) and repeatedly merges the most frequent adjacent pair into a new token.
+**BPE** starts with single characters and asks one question again and again: which two neighbours appear together most often? Glue those two
+into one new token, and repeat.
 
 ### The merge algorithm
 
@@ -66,11 +73,17 @@ Merge 3: 'low' + 'e' -> 'lowe'
 Merge 4: 'r' + '</w>' -> 'r</w>'
 ```
 
-Ties are broken by first occurrence, so the very first merge is the earliest of the most frequent pairs. After 10-50K merges on a large corpus you have a vocabulary. At inference, apply the same merge rules in the order they were learned to tokenize new text.
+Follow the merges: `l`+`o`, then `lo`+`w`, then `low`+`e`. After three steps the machine has discovered "low" as a unit, only by counting. The
+marker `</w>` means "end of word", so it also learned that a final `r` is worth a token of its own.
+
+Real tokenizers do 10,000 to 50,000 merges or more on a large corpus. To tokenize new text, apply the same merges in the order they were
+learned.
 
 ### Byte-level BPE
 
-GPT-2 and its successors use **byte-level BPE**: treat every byte (0-255) as a base character. This guarantees zero OOV for any Unicode text — a Bengali glyph that's rare in training becomes a sequence of byte tokens. The price is visible immediately: each Bengali code point takes 3 bytes in UTF-8.
+What about characters the training text never contained? Computers store all text as bytes, numbers from 0 to 255. GPT-2 and its successors
+start from those 256 bytes instead of letters, so nothing can ever be unknown (**byte-level BPE**). The price is visible immediately: each
+Bengali character takes 3 bytes.
 
 ```python
 for w in ["language", "ভাষা"]:
@@ -83,9 +96,13 @@ for w in ["language", "ভাষা"]:
 'ভাষা': 4 characters -> 12 bytes: [224, 166, 173, 224, 166, 190, 224, 166, 183, 224, 166, 190]
 ```
 
+"language" is 8 characters and 8 bytes. "ভাষা" is 4 characters and 12 bytes. Until the tokenizer learns to merge Bengali bytes, Bengali text
+costs three times as many tokens per character.
+
 ## WordPiece: likelihood-based merging
 
-WordPiece (BERT) also builds from characters but merges the pair that **maximizes the likelihood** of the corpus under the resulting language model — not just the most frequent pair.
+BPE merges the pair that is most *frequent*. WordPiece, used by BERT, merges the pair that is most *surprisingly* frequent: two pieces that
+appear together much more often than you would expect from how common each is alone.
 
 The score for merging symbols $(a, b)$:
 
@@ -93,7 +110,12 @@ $$
 \text{score}(a, b) = \frac{\text{count}(ab)}{\text{count}(a) \cdot \text{count}(b)}
 $$
 
-This prefers merges where the bigram is much more frequent than the product of unigram frequencies would predict — i.e., pairs that co-occur more than chance. WordPiece marks continuation pieces with `##`. Below is a miniature trainer plus the greedy longest-match-first encoder BERT uses at inference. The vocabulary is learned from a toy corpus (no pretrained tokenizer is downloaded in this course).
+> **In plain words:** how often the pair occurs, divided by how common each half is. "th" is frequent because `t` and `h` are both everywhere,
+> so its score is modest. "zz" scores high: `z` is rare, yet when it appears it often brings a friend.
+
+WordPiece marks a piece that continues a word with `##`. Below is a miniature trainer, plus the encoder BERT uses: from the left, take the
+longest piece in the vocabulary, then continue with the rest. (No pretrained tokenizer is downloaded in this course, so the vocabulary comes
+from a toy corpus.)
 
 ```python
 def train_wordpiece(words, n_merges):
@@ -152,19 +174,27 @@ chatgpt       -> ['chat', '##g', '##p', '##t']
 tokenizing    -> ['tokeniz', '##i', '##ng']
 ```
 
-Frequent words become single tokens, inflected forms share a stem ("tokeniz" + "##i" + "##ng"), and an unseen compound like "chatgpt" falls back to a known piece plus single characters: `chat`, `##g`, `##p`, `##t`. A word containing a character absent from the vocabulary entirely would return `[UNK]`; real BERT vocabularies include all single characters of common scripts to make this rare.
+Words seen in training stay whole. "chatgpt" was never seen, so it becomes `chat`, `##g`, `##p`, `##t`: a known beginning, then single letters.
+"tokenizing" shares the piece `tokeniz` with "tokenizes". A word with a character that isn't in the vocabulary at all would become `[UNK]`,
+which is why real vocabularies include every common character.
 
 ## Unigram LM: prune from the top
 
-SentencePiece's Unigram tokenizer works opposite to BPE: start with a large candidate vocabulary (all substrings up to length L), then prune the tokens whose removal decreases the corpus likelihood least, until the target size is reached.
+The **unigram** tokenizer goes the other way: start with far too many candidate pieces, then throw out the ones you miss least, until the target
+size is left.
 
-Tokenization at inference uses the **Viterbi algorithm** to find the maximum-likelihood segmentation:
+Each piece has a probability. To cut a word, consider all possible ways of cutting it and keep the most probable. The **Viterbi algorithm**
+finds that best cut without trying them all, by reusing the best cut of every shorter prefix.
 
 $$
 P(\text{tokens}) = \prod_{i} P(t_i)
 $$
 
-This is used in T5, LLaMA, Mistral, and Gemma. A toy Viterbi segmenter over a hand-set unigram table shows how the best split is chosen:
+> **In plain words:** the probability of a cut is the product of the probabilities of its pieces. A few common pieces beat many small ones,
+> because every extra piece multiplies by another number below 1.
+
+T5, ALBERT and XLM-R use it. (LLaMA and Mistral also came with SentencePiece tokenizers, but with the BPE algorithm inside.) Here is a toy
+version with a hand-written probability table:
 
 ```python
 import math
@@ -198,11 +228,13 @@ print(toks, round(lp, 2))
 ['un', 'believ', 'able'] -10.13
 ```
 
-The three-piece split wins because its summed log-probability beats both the character-level split and the rare `unbeliev` + `able` split.
+`un` + `believ` + `able` wins with a log-probability of $-10.13$. The rare piece `unbeliev` made the two-piece cut less likely, and spelling the
+word letter by letter multiplies too many small numbers.
 
 ## Comparing tokenizers on Bengali text
 
-Tokenizer quality depends on the training data. We train a small character-level BPE on (a) English only and (b) English plus Bengali, with a byte fallback for characters outside the vocabulary (as in byte-level BPE and LLaMA). The corpora are tiny, so absolute numbers are illustrative; the pattern is what matters.
+A tokenizer is only as good as the text it was trained on. Here one small BPE is trained on English only and another on English and Bengali. Both
+fall back to bytes for characters they don't know. The corpora are tiny, so look at the pattern and not at the exact numbers.
 
 ```python
 def train_bpe(words, n_merges):
@@ -258,15 +290,22 @@ english+bengali BPE  |   5 tokens | 5 words | fertility 1.00
 english+bengali BPE  |   9 tokens | 4 words | fertility 2.25
 ```
 
-The English-only tokenizer falls back to raw bytes for Bengali, so every code point costs three tokens; the tokenizer that saw Bengali merges them into longer pieces. This is the same effect that makes English-centric vocabularies expensive and slow for Bengali, and why multilingual models (XLM-R, mT5) train their tokenizers on 100 languages.
+Four Bengali words cost the English-only tokenizer 103 tokens, almost 26 per word. After seeing Bengali in training, it needs 9. The text is the
+same; only the tokenizer changed.
+
+This matters in practice: you pay per token, the context window is counted in tokens, and generation is one token at a time. A model with an
+English-centred vocabulary is slower and more expensive in Bengali. That is why multilingual models such as XLM-R and mT5 train their tokenizers
+on about 100 languages.
 
 ### Fertility: tokens per word
 
-**Fertility** measures how many tokens a tokenizer produces per source word. English baseline is ~1.2-1.5 with a good subword model. Bengali on an English-only tokenizer can be many times worse (8-12 tokens/word for real vocabularies); the toy printout above is even more extreme because it has no Bengali merges at all.
+**Fertility** is the number of tokens per word. Good English tokenizers need about 1.2 to 1.5. For Bengali on an English-centred vocabulary, 8 to 12
+is realistic; the toy above is more extreme because it has no Bengali merges at all.
 
 ## SentencePiece vs Hugging Face tokenizers
 
-SentencePiece works on the raw string. It replaces spaces with the visible symbol `▁` (U+2581) and treats the result as one long sequence, so it needs no language-specific pre-tokenization and the original text is exactly recoverable:
+Most tokenizers first split on spaces, which fails for languages that don't use them, such as Chinese or Thai. **SentencePiece** treats a space as
+one more character, written as `▁` (U+2581), and works on the raw string. Nothing is lost, so the original text can always be rebuilt:
 
 ```python
 def sp_normalize(text):
@@ -286,7 +325,17 @@ True
 True
 ```
 
-`▁` marks word-initial position instead of `##` marking continuation. No pre-tokenization on spaces is needed — it works on raw Unicode, including scripts without explicit word boundaries. In practice you would train it with `spm.SentencePieceTrainer.train(input='corpus.txt', model_prefix='m', vocab_size=8000)`; the segmentation above is hand-written for illustration.
+Both checks print `True`: join the pieces and turn `▁` back into spaces, and you have the original text. Here `▁` marks where a word *starts*, whereas
+WordPiece's `##` marks where a word *continues*. (The pieces above are cut by hand for illustration. In practice you would train with
+`spm.SentencePieceTrainer.train(input='corpus.txt', model_prefix='m', vocab_size=8000)`.)
+
+## Recap in plain words
+
+- Subwords are Lego bricks: common words stay whole, rare ones are built from pieces.
+- BPE glues together the most frequent neighbours, again and again. WordPiece glues the ones that are together more than chance.
+- The unigram method starts with too many pieces, removes the least useful, and picks the most probable cut.
+- Working on bytes means nothing is ever unknown, but unfamiliar scripts become expensive.
+- A tokenizer reflects its training text. Check tokens per word in *your* language before you choose a model.
 
 ## Try it Yourself
 
@@ -305,11 +354,15 @@ english+bengali  ->  4 tokens: ['natural</w>', 'language</w>', 'is</w>', 'amazin
 character level  -> 28 tokens
 ```
 
-Try the same sentence with Bengali text, or train with more merges and watch the token count fall.
+"amazing" costs five tokens with the English-only corpus and one with the other, only because that word happened to be in the second corpus. Try a
+Bengali sentence, or train with more merges and watch the count fall.
 
 ## Exercise
 
 Implement the BPE merge loop from scratch. Starting from a vocabulary of individual characters of the word list `['low', 'lower', 'new', 'wider']`, perform 6 merge steps and print the vocabulary after each merge.
+
+> **Hint:** each step has two parts: count all neighbouring pairs (weighted by how often each word occurs), then replace the winning pair everywhere.
+> `max(counts, key=counts.get)` returns the first of any tied pairs.
 
 <details>
 <summary>Solution</summary>

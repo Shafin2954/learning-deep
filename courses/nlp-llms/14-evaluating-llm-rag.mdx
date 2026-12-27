@@ -7,17 +7,19 @@ order: 14
 
 ## Why RAG Evaluation Is Hard
 
-Unlike classification (accuracy is clear), RAG has two failure modes: the retriever brings back
-wrong or irrelevant passages, and the generator hallucinates or misses facts even with correct
-context. You need to measure both separately.
+When a RAG system gives a bad answer, there are two suspects. Either the search didn't find the right passage, or the model had it and still got it wrong (made something up, a **hallucination**, or left something out). The repairs are completely different, so measure the two parts separately.
+
+> **Picture it:** a bad restaurant meal. Was it the shopping or the cooking? A single score for the meal can't tell you whom to talk to.
 
 ## Retrieval Metrics
 
 ### Recall@k
 
-Fraction of relevant documents present in the top-k retrieved:
+Of all the documents that you should have found, how many are among your first $k$?
 
-$$\text{Recall@}k = \frac{|\text{relevant} \cap \text{retrieved}_k|}{|\text{relevant}|}$$
+$$
+\text{Recall@}k = \frac{|\text{relevant} \cap \text{retrieved}_k|}{|\text{relevant}|}
+$$
 
 ```python
 def recall_at_k(relevant: set, retrieved: list, k: int) -> float:
@@ -43,9 +45,13 @@ k=3:  Recall=0.667  Precision=0.667
 k=5:  Recall=1.000  Precision=0.600
 ```
 
+Three documents are relevant. With $k=1$ you've found one of them (recall 0.333) and everything you returned was right (precision 1.0). With $k=5$ you have all three (recall 1.0), but two of the five are useless (precision 0.6). **Recall** asks "did I miss anything?", **precision** asks "is there junk?".
+
+For RAG, look at recall first: the model can ignore a useless passage, but it can't use one it never got.
+
 ### MRR (Mean Reciprocal Rank)
 
-Average of $1/\text{rank}$ of the first relevant document across queries:
+How far down is the *first* useful result? Place 1 gives 1 point, place 2 gives 1/2, place 3 gives 1/3. **MRR** is the average over all questions:
 
 ```python
 def mrr(queries_results: list) -> float:
@@ -71,9 +77,11 @@ print(f"MRR: {mrr(queries_results):.4f}")
 MRR: 0.5000
 ```
 
+0.5 means that the first useful result is, roughly speaking, in second place. MRR ignores everything after it.
+
 ### NDCG@k (Normalised Discounted Cumulative Gain)
 
-Rewards relevant documents appearing earlier in the ranking:
+**NDCG** looks at the whole list and gives more credit for useful documents near the top. It adds up the credit, discounted by position, and divides by the best that was possible, so a perfect order scores 1:
 
 ```python
 import math
@@ -95,21 +103,19 @@ NDCG@5: 0.8855
 NDCG@3: 0.9197
 ```
 
-Note that this `ndcg_at_k` builds the ideal ordering from the retrieved top-k only (a simplification); the textbook version uses all known relevant documents, which would lower NDCG@3 here because `doc_5` is missing from the top 3.
+Both are close to 1: the useful documents are near the top, but not in perfect order.
+
+> **Watch out:** this short version compares with the best order of the documents that were *retrieved*. The textbook version compares with all relevant documents. It would give a lower NDCG@3 here, because `doc_5` is missing from the top 3. When you compare numbers with someone else's, check which version they used.
 
 ## Generation Metrics
 
-**BLEU** counts n-gram overlaps with a reference answer. It penalises short answers and rewards
-precision. Poor for open-ended generation — two correct but differently-phrased answers both
-get low BLEU.
+Now the answer itself. The old way is to compare it with a reference answer, word by word:
 
-**ROUGE-L** measures the longest common subsequence between generated and reference text.
-Better for summarisation than BLEU.
+- **BLEU** counts how many short word sequences of the answer also occur in the reference. It was made for translation. Two correct answers in different words get a low score.
+- **ROUGE-L** measures the longest sequence of words that both share in the same order. It's common for summaries.
+- **BERTScore** compares the *embeddings* of the words, so that similar words count as a match too.
 
-**BERTScore** uses BERT embeddings to compare tokens — handles paraphrases, better than
-n-gram matching:
-
-Pretrained BERT embeddings are not available here, so below is the BERTScore algorithm with a stand-in token embedding: each token becomes a hashed vector of its character trigrams (FastText-style, ch. 4). The algorithm is the real one: embed every token, match each candidate token to its most similar reference token (precision) and vice versa (recall), then average.
+BERT isn't available here, so this version of BERTScore uses a stand-in for the embeddings: vectors made from groups of three letters (as in FastText, ch. 4). The algorithm is the real one. Match each word of the answer with the most similar word in the reference (precision), do the same in the other direction (recall), and combine the two (F1).
 
 ```python
 import numpy as np, re, zlib
@@ -141,12 +147,13 @@ paraphrase: P=0.750 R=0.790 F1=0.769
 unrelated : P=0.098 R=0.130 F1=0.111
 ```
 
-The paraphrase (same words, different order and a few different words) scores much higher than the unrelated sentence even though exact n-gram overlap is low for both, which is why embedding-based metrics beat BLEU for paraphrases. Because trigram vectors reward shared spellings, this stand-in cannot match true synonyms; real BERTScore can.
+0.769 for the paraphrase and 0.111 for the unrelated sentence: a clear difference, even though few exact word sequences agree. Our stand-in compares spelling, so it wouldn't match "car" with "automobile". Real BERTScore can.
+
+> **Watch out:** all three measure *similarity to a reference*, not truth. "The tower was built in 1889" and "The tower was built in 1989" are almost identical by every one of these scores.
 
 ## RAGAS: RAG-Specific Metrics
 
-RAGAS (Es et al. 2023) evaluates retrieval and generation jointly with four metrics, each
-computed by an LLM judge:
+**RAGAS** (Es et al., 2023) asks four questions that fit RAG better: two about the search, two about the answer. A language model acts as the judge.
 
 | Metric | Measures |
 |--------|----------|
@@ -155,7 +162,7 @@ computed by an LLM judge:
 | **Answer Faithfulness** | Does the answer only claim what the context supports? |
 | **Answer Relevance** | Does the answer address the question? |
 
-The `ragas` library calls an LLM for these judgements. Without an LLM here, we implement the *mechanism* of faithfulness with a rule-based stand-in: split the answer into claims, and count a claim as supported if almost all its content words occur in the retrieved context. A real judge would check entailment semantically.
+**Faithfulness** is the most important one: does the answer stay with what the passages say? We can't call a judge here, so this is a rule-based stand-in. Split the answer into claims, and call a claim supported if almost all its important words occur in the passages. A real judge would check the meaning.
 
 ```python
 STOP = set("the a an of in on for to is was were are and by it its this that with as at".split())
@@ -184,12 +191,11 @@ faithfulness=0.50  It is a tower in Paris built in 1889 and it was designed by L
     UNSUPPORTED | it was designed by Leonardo da Vinci
 ```
 
-The hallucinated second claim is caught because "Leonardo", "Vinci" and "designed" appear nowhere in the context. The other three metrics follow the same pattern: context precision and recall compare the retrieved chunks to the question and to the ground truth. The exercise builds all four.
+The second answer gets 0.50: one of its two claims is supported. The Leonardo claim is caught, because "designed", "Leonardo" and "Vinci" appear nowhere in the passage. You'll build all four metrics in the exercise.
 
 ## LLM-as-Judge
 
-Ask a strong model to score responses on a 1–5 scale. Useful when human
-evaluation is too slow but n-gram metrics are too coarse:
+Let a strong model grade the answers. **LLM-as-judge** is much cheaper than people and understands more than counting words. The quality depends on the instructions, so say what each grade means:
 
 ```python
 judge_prompt_template = """Rate the following answer on a scale of 1-5 for faithfulness to the context.
@@ -222,7 +228,7 @@ Answer: The Eiffel Tower was built in 1889.
 Rating (1-5):
 ```
 
-A real judge model returns free text, so parse its reply defensively. We simulate four typical replies:
+The judge replies in free text, so your code has to find the number, and has to cope if there is none:
 
 ```python
 def parse_rating(reply):
@@ -237,12 +243,13 @@ print([parse_rating(r) for r in simulated_replies])
 [5, 4, None, 2]
 ```
 
-Replies with no digit parse to `None` and must be retried or dropped. Judges also have biases (preferring longer answers, favouring their own family's style), so validate a judge against a few human-labelled examples before trusting it.
+The third reply contained no number and became `None`. Retry or drop those, and count how many there are.
+
+> **Watch out:** judges have favourites. They tend to prefer longer answers, the answer shown first, and text in the style of their own model family. Grade 50 answers by hand and check that the judge agrees with you before you trust it on 5,000.
 
 ## Building Your Own Eval Set
 
-A golden QA set is a collection of (question, answer, relevant_doc_ids) tuples you build from
-your actual corpus. Steps:
+None of this works without test questions. A **golden set** is a list of questions from *your* domain, each with the right answer and the documents that contain it:
 
 1. Sample 50–100 representative questions users might ask.
 2. Manually identify which documents contain the answer.
@@ -250,8 +257,16 @@ your actual corpus. Steps:
 4. Run retrieval and generation; score against the golden set.
 5. Track metrics over time as you improve the pipeline.
 
-Watch for eval contamination: if your corpus updates, regenerate the eval set to avoid using
-documents that weren't in the index at test time.
+When the documents change, check that the golden set is still right: an answer may have moved or become outdated. And don't tune your prompts on the same questions you report results for. Keep some aside, as with any test set.
+
+## Recap in plain words
+
+- Measure the search and the answer separately. They break for different reasons.
+- Recall: did I miss anything? Precision: is there junk? MRR: how far down is the first hit? NDCG: is the order good?
+- BLEU, ROUGE and BERTScore measure similarity to a reference, not truth.
+- Faithfulness asks whether every claim is backed by the passages. It is your hallucination alarm.
+- A model can be the judge, after you've checked it against people.
+- Fifty good questions from your own domain are worth more than any public benchmark.
 
 ## Try it Yourself
 
@@ -278,12 +293,16 @@ Mean Recall@2: 0.500
 Mean Recall@3: 1.000
 ```
 
+With one result per question the system finds a quarter of the relevant documents, with three it finds all of them. If your model can read three passages without trouble, `k=3` is the obvious choice here. Move a relevant document further down in one of the lists and see which value changes.
+
 ## Exercise
 
 Write a function that computes all four RAGAS-style metrics (context precision, context recall,
 answer faithfulness, answer relevance) using a simple rule-based approximation (keyword
 overlap) rather than an LLM judge. Test it on three (question, answer, context, ground_truth)
 tuples.
+
+> **Hint:** one helper is enough: the share of the words of text A that also occur in text B. Three of the four metrics are that helper with different A and B; for context precision, count the chunks that overlap with the question at all.
 
 <details>
 <summary>Solution</summary>
@@ -358,5 +377,5 @@ What does Adam optimise?
   Answer Relevance   : 0.0
 ```
 
-Rule-based metrics are noisy proxies — LLM-as-judge is more reliable for production eval.
+Look at the last example: faithfulness and relevance are both 0.0, although the answer may be perfectly good. Counting words fails as soon as the answer uses other words. That is why people use an LLM as judge in practice.
 </details>

@@ -7,24 +7,23 @@ order: 8
 
 ## From node classification to graph classification
 
-Node and link tasks operate on a fixed graph. Graph classification asks: given an entire
-graph (e.g., a molecule, a social network), predict a label for the whole graph. You need to
-aggregate all node embeddings into a single graph-level vector; this is **readout** or
-**pooling**.
+Is this molecule toxic? The question is about the whole graph, but a GNN gives you a vector for every atom. So you have to press many vectors into one. That step is called **readout** or **pooling**.
+
+> **Picture it:** a class photo with one caption. You can report the average height, the total weight, or the tallest child. Each says something about the class, and each leaves something out.
 
 ## Global pooling: simple and surprisingly strong
 
-The three canonical flat readout functions:
+Three ways to summarise all nodes at once:
 
 | Readout | Formula | Properties |
 |---------|---------|-----------|
 | Global sum | $h_G = \sum_{v} h_v$ | Sensitive to graph size |
 | Global mean | $h_G = \frac{1}{\lvert V\rvert}\sum_v h_v$ | Size-invariant |
-| Global max | $h_G = \max_v h_v$ (element-wise) | Robust to outliers |
+| Global max | $h_G = \max_v h_v$ (element-wise) | Keeps the strongest signal; one extreme value can dominate |
 
-In practice, concatenating sum + mean + max often outperforms any single readout.
+If you don't know which is best, attach all three to each other and let the next layer choose.
 
-A graph-classification dataset needs many small graphs. MUTAG would need a download (and `torch_geometric` is not installed), so you generate a synthetic MUTAG-like dataset: 240 small "molecules" of 12 to 20 atoms, each with a one-hot atom type (3 types). Class 0 graphs are tree-like (a random tree plus 4 extra edges). Class 1 graphs also contain rings (a random tree plus 4 extra edges that each close a short ring (a triangle)). Atom-type frequencies differ moderately between classes (class 1 has more of atom type 0), so atom counts alone give a partial signal and structure adds the rest.
+You need many small graphs, so the code makes some: 240 "molecules" with 12 to 20 atoms of 3 types. Class 0 is mostly tree-like, with 4 extra bonds at random places. In class 1 those 4 extra bonds always close a triangle. The classes also differ a little in how often each atom type occurs, so counting atoms already helps, and the structure adds the rest.
 
 ```python
 import numpy as np
@@ -72,7 +71,7 @@ Graph label: 0
 
 ## Batching graphs into one super-graph
 
-Mini-batching concatenates graphs into one big disconnected graph. A `batch` vector maps each node to its graph index, and edge indices are shifted by the number of nodes already placed. This is exactly what PyG's `DataLoader` does.
+Graphs have different sizes, so you can't stack them like images. The trick: put them side by side and pretend that they're one big graph with separate islands. No messages cross from one island to another, because there are no edges between them. A list called `batch` remembers which node belongs to which graph.
 
 ```python
 def collate(graphs):
@@ -112,11 +111,11 @@ Batch tensor (first 20): [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 Graph sizes: [18, 18, 17, 13, 13]...
 ```
 
-`pool(h, batch, 'mean')` computes the mean over all nodes with the same batch index, producing one vector per graph.
+32 graphs became one graph with 493 nodes. The first 18 nodes belong to graph 0, then graph 1 begins. `pool(h, batch, 'mean')` takes the average within each number and returns one vector per graph.
 
 ## Training a GNN for graph classification
 
-A GCN layer on the batched graph (self-loops plus symmetric normalization, as in ch. 5), three layers, then a readout and a linear classifier.
+Three GCN layers (ch. 5), then a readout, then a linear layer for the answer:
 
 ```python
 class GCNLayer(nn.Module):
@@ -173,6 +172,8 @@ print(f"Train acc: {train_acc:.3f}  Test acc: {test_acc:.3f}")
 Train acc: 0.850  Test acc: 0.800
 ```
 
+80% of the test molecules are right, and 50% would be guessing.
+
 ## Comparing readout strategies
 
 ```python
@@ -188,12 +189,13 @@ readout=max     mean test acc over 3 seeds=0.733
 readout=concat  mean test acc over 3 seeds=0.794
 ```
 
-All four readouts land between 0.73 and 0.79 test accuracy, and the gaps are within seed-to-seed noise on a 60-graph test set (one graph is 0.017). Concatenating mean, sum and max is the best by a hair, mean is close behind, and max alone is lowest, which is the usual ordering but not a decisive one here.
+All four lie between 0.733 and 0.794. With 60 test graphs, one graph more or less is 1.7 percentage points, so these differences can't be told apart from chance. Attaching all three is slightly ahead, and it's a sensible default.
+
+> **Watch out:** if the *size* of the graph matters (heavier molecules, longer chains), the mean can't see it. If size is only an accident of your data, the sum will learn from it anyway.
 
 ## Hierarchical pooling: DiffPool
 
-Instead of flat pooling, DiffPool learns a soft cluster assignment at each layer, coarsening
-the graph hierarchically. At layer $l$:
+Flat pooling jumps from atoms straight to the molecule. But molecules have parts: rings, groups, chains. **Hierarchical pooling** goes in steps, from atoms to groups to the whole. **DiffPool** learns the grouping. At layer $l$, a small GNN decides which node belongs to which group:
 
 $$
 S^{(l)} = \text{softmax}(\text{GNN}_{pool}(A^{(l)}, H^{(l)})) \in \mathbb{R}^{n^{(l)} \times n^{(l+1)}}
@@ -203,8 +205,9 @@ $$
 A^{(l+1)} = S^{(l)\top} A^{(l)} S^{(l)}, \quad H^{(l+1)} = S^{(l)\top} H^{(l)}_{emb}
 $$
 
-This introduces an auxiliary link prediction loss and an entropy loss to encourage sparse,
-confident assignments. DiffPool is expressive but expensive ($O(n^2)$ per pooling step). One coarsening step is just two matrix products; with a random soft assignment you can see what it preserves.
+> **In plain words:** each row of $S$ says how a node is divided among the groups, for example 70% group 1 and 30% group 2. The new graph's nodes are the groups: their features are the sums of their members' (weighted by the shares), and their connections are the sums of the connections between members.
+
+It needs extra loss terms so that the groups become clear and connected, and it is expensive, $O(n^2)$ per step, because the new graph has no zeros. A single step is two matrix products. With random shares you can see what stays the same:
 
 ```python
 xg, eig, _ = dataset[0]
@@ -222,7 +225,14 @@ Nodes 19 -> clusters 4; A (19, 19) -> (4, 4); X (19, 3) -> (4, 3)
 Total edge weight before: 44.00, after: 44.00
 ```
 
-Total edge weight is conserved, because each row of $S$ sums to 1. A learned $S$ would instead concentrate on communities so that $A^{(l+1)}$ has heavy diagonal entries (intra-cluster edges).
+19 nodes became 4 groups, and the total weight of the edges is still 44. Nothing is lost, because every node is divided completely (each row of $S$ adds up to 1). With learned groups, most of the weight would lie *inside* the groups.
+
+## Recap in plain words
+
+- To classify a whole graph, press all node vectors into one.
+- Sum, mean and maximum each lose something different. Attaching all three is a good start.
+- A batch of graphs is one big graph with separate islands, plus a list of who belongs where.
+- Hierarchical pooling goes from nodes to groups to the whole. It is more powerful and more expensive.
 
 ## Try it Yourself
 
@@ -240,6 +250,8 @@ hidden=32  train=0.878  test=0.767
 hidden=64  train=0.889  test=0.783
 ```
 
+A wider network fits the training graphs better (0.856 to 0.889), but not the test graphs. The limit here is the data, not the size of the model.
+
 ## Exercise
 
 Implement a **set2set** readout by hand: for each graph, run $K$ rounds of an LSTM
@@ -247,6 +259,8 @@ that attends over node embeddings. In round $t$, the LSTM hidden state $q_t$ is 
 query; attention weights over nodes produce a context vector $c_t$; the LSTM takes
 $[q_t, c_t]$ as input. The final $q_K$ is the graph representation. Compare to global mean
 pooling on this dataset.
+
+> **Hint:** you need one LSTM cell, a softmax over the nodes *of the same graph* (as in GAT, ch. 7), and a sum per graph. Start with a query of zeros.
 
 <details>
 <summary>Solution</summary>

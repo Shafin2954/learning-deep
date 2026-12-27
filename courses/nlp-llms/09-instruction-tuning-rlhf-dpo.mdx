@@ -7,11 +7,12 @@ order: 9
 
 ## Base Models Don't Follow Instructions
 
-A language model pretrained on raw text learns to continue text, not to answer questions or
-follow directives. Ask a base GPT-2 "What is the capital of France?" and it may output more
-question-like text rather than "Paris". Alignment bridges this gap.
+A freshly pretrained model is a brilliant autocomplete, not an assistant. Ask it "What is the capital of France?" and it may go on with "What is the capital of Spain?", because on the web a quiz question is often followed by another one. Turning it into something
+that answers is called **alignment**.
 
-There are three stages of modern LLM alignment:
+> **Picture it:** a new employee who has read the whole library but never worked with customers. First you show them good answers (step 1). Then you let them try, and tell them which of two answers you liked better (steps 2 and 3).
+
+There are three tools for it:
 
 1. **SFT** — supervised fine-tuning on demonstrations
 2. **RLHF** — reinforcement learning from human feedback
@@ -19,10 +20,8 @@ There are three stages of modern LLM alignment:
 
 ## Supervised Fine-Tuning (SFT)
 
-SFT trains the base model on curated (instruction, response) pairs using standard cross-entropy
-loss. The model learns to produce helpful, formatted outputs for the instruction style you show it.
-
-We cannot download chat models here, so this chapter runs the whole alignment pipeline on a **toy language model we train ourselves**. The world is tiny: a prompt is one of four question tokens `q0`-`q3`; a "good" response repeats the matching answer token (`a0 a0 <eos>` for `q0`); a "bad" response is random rambling tokens (`b2 b0 <eos>`). The model is a 2-layer causal transformer, the same architecture as ch. 5's GPT-style model. The mechanics (masked SFT loss, Bradley-Terry reward model, DPO, SimPO) are exactly the real ones; the scale is not.
+Chat models can't be downloaded here, so the whole process runs on a **toy language model you train yourself**. Its world is tiny. A prompt is one of four questions, `q0` to `q3`. A good response repeats the matching answer (`a0 a0 <eos>` for `q0`); a bad one rambles
+(`b2 b0 <eos>`). The model is the causal transformer from ch. 5. The losses are the real ones; only the scale is not.
 
 ```python
 import random, copy, torch, torch.nn as nn, torch.nn.functional as F
@@ -85,10 +84,10 @@ token ids: [0, 3, 1, 7, 7, 2]
 base model: P(good response) = 0.511
 ```
 
-The base model reproduces its training mixture: it answers correctly about half the time, like a pretrained LM that continues text however the web did.
+The base model answers well about half the time (0.511), because half of its training text was good and half was rambling. It copies what it has read.
 
-SFT trains the base model on curated (instruction, response) pairs using standard cross-entropy
-loss **on the response tokens only** (`resp_logp` above masks the prompt). The model learns to produce helpful, formatted outputs for the instruction style you show it. Real data looks like:
+**Supervised fine-tuning** (SFT) is learning by example: show the model pairs of an instruction and a good answer, and train it with the usual next-token loss. The loss counts **only the answer's tokens** (`resp_logp` above skips the prompt), because you want the model
+to write answers, not questions. Real data looks like this:
 
 ```
 {"instruction": "Summarise the following in one sentence.", "input": "The Eiffel Tower was built in 1889...",
@@ -96,7 +95,7 @@ loss **on the response tokens only** (`resp_logp` above masks the prompt). The m
 # formatted at training time: <|system|>You are a helpful assistant.<|user|>{instruction}\n{input}<|assistant|>{output}
 ```
 
-Popular SFT datasets: Alpaca, FLAN, OpenHermes, ShareGPT. Our toy demonstrations come from annotators who are right 75% of the time:
+Well-known SFT datasets are Alpaca, FLAN, OpenHermes and ShareGPT. Our toy examples come from people who get it right 75% of the time:
 
 ```python
 sft_batch = lambda: torch.tensor([chat(q, good(q) if rng.random() < 0.75 else bad())
@@ -110,11 +109,11 @@ print(f"after SFT: P(good response) = {p_correct(sft):.3f}")
 after SFT: P(good response) = 0.775
 ```
 
-SFT moves the model towards its demonstrations, including their flaws: it cannot become better than 75% because that is how often the demonstrators were right.
+The model went from 0.511 to 0.775, and there it stops. It imitates its teachers, mistakes included. To get better than the examples, you need another kind of signal.
 
 ### Chat Templates
 
-Different model families expect different prompt formats (ChatML, Llama, Zephyr style, ...). You must match the template the model was trained with. A template is just string assembly, and the model has learned to expect exactly its special tokens:
+How does the model know who is speaking? Special markers in the text separate the system message, the user and the assistant. That layout is the **chat template**, and every model family has its own.
 
 ```python
 def apply_chat_template(messages, add_generation_prompt=True):
@@ -138,11 +137,13 @@ What is backpropagation?</s>
 <|assistant|>
 ```
 
-This is Zephyr-style formatting, written by hand; with the real `transformers` library you would call `tokenizer.apply_chat_template(...)` on the model's own tokenizer.
+The text ends with `<|assistant|>`, which tells the model it's its turn. This is the Zephyr layout, written by hand. With real models, always use `tokenizer.apply_chat_template(...)`.
+
+> **Watch out:** a wrong template gives no error. The model quietly gets worse, and people blame the model. Check this first when a chat model behaves strangely.
 
 ## RLHF
 
-RLHF (Reinforcement Learning from Human Feedback) adds a preference signal on top of SFT:
+Writing the perfect answer is hard; saying which of two is better is easy. **RLHF** (reinforcement learning from human feedback) builds on that:
 
 1. **Collect comparisons** — annotators rank two responses to the same prompt.
 2. **Train a reward model** (RM) — a classifier that scores responses; trained on the
@@ -150,11 +151,16 @@ RLHF (Reinforcement Learning from Human Feedback) adds a preference signal on to
 3. **PPO optimisation** — update the SFT policy to maximise RM reward, subject to a KL
    divergence penalty:
 
-$$\mathcal{L}_{RLHF} = \mathbb{E}[r_\phi(x, y)] - \beta \cdot \text{KL}(\pi_\theta(y|x) \| \pi_{ref}(y|x))$$
+$$
+\mathcal{L}_{RLHF} = \mathbb{E}[r_\phi(x, y)] - \beta \cdot \text{KL}(\pi_\theta(y|x) \| \pi_{ref}(y|x))
+$$
 
-The KL term stops the model from producing high-reward gibberish that drifts from coherent text.
+> **In plain words:** maximise the score that the reward model $r_\phi$ gives to the answer, minus a fine for drifting away from the SFT model $\pi_{ref}$. $\beta$ sets the size of the fine, and the KL divergence measures the drift (Math & Optimization, ch. 7). Although it is
+> written as $\mathcal{L}$, this quantity is maximised.
 
-Step 2 in code: the reward model is a transformer with a scalar head, trained so that $r(x, y_w) > r(x, y_l)$ via the Bradley-Terry loss $-\log\sigma(r_w - r_l)$. We draw preference pairs (good response preferred over rambling) and check pairwise accuracy on fresh pairs:
+Without the fine, the model would find strange text that scores high and means nothing.
+
+Step 2 in code. The **reward model** reads a prompt and an answer and returns one number. The **Bradley-Terry** loss, $-\log\sigma(r_w - r_l)$, is small when the preferred answer (the winner, $w$) scores well above the rejected one (the loser, $l$):
 
 ```python
 def pref_batch():
@@ -189,28 +195,30 @@ held-out pairwise accuracy: 1.000
 mean reward  preferred: 17.63   rejected: -14.32
 ```
 
-PPO would then optimise the policy against this reward with the KL penalty; it is the unstable, expensive part that DPO removes.
+On fresh pairs it always picks the right one, with a wide gap (17.63 against $-14.32$). Good and bad are easy to tell apart in this toy world. With real answers and real people, 65–75% agreement is more typical.
+
+PPO (Reinforcement Learning, ch. 11) would now train the model against this score. That is the expensive and delicate part, and DPO removes it.
 
 ### Reward Hacking
 
-The policy often finds shortcuts that fool the RM without actually being helpful — longer
-responses, confident-sounding statements, flattery. This is called reward hacking. The KL
-penalty and periodic RM updates mitigate it but don't eliminate it.
+When a measure becomes a target, it stops being a good measure. The model discovers what the reward model likes, which isn't always what people need: longer answers, a confident tone, flattery. That is **reward hacking**. The KL fine and regular updates of the
+reward model reduce it, but don't eliminate it.
 
 ## DPO: Direct Preference Optimisation
 
-DPO (Rafailov et al. 2023) removes the separate RM and RL training. Instead, it works directly
-from preference pairs $(x, y_w, y_l)$ — preferred ($y_w$) and rejected ($y_l$) responses to
-prompt $x$.
+Can you skip the reward model? Yes. **DPO** (Rafailov et al., 2023) trains the language model directly on pairs: a prompt $x$, a preferred answer $y_w$ and a rejected answer $y_l$.
 
-The DPO loss is derived from the optimal RLHF solution and reduces to a binary classification:
+RLHF's objective has a known best solution, and from it one can derive a loss that looks like ordinary yes/no classification:
 
-$$\mathcal{L}_{DPO}(\pi_\theta) = -\mathbb{E}\left[\log \sigma\!\left(\beta \left[\log\frac{\pi_\theta(y_w|x)}{\pi_{ref}(y_w|x)} - \log\frac{\pi_\theta(y_l|x)}{\pi_{ref}(y_l|x)}\right]\right)\right]$$
+$$
+\mathcal{L}_{DPO}(\pi_\theta) = -\mathbb{E}\left[\log \sigma\!\left(\beta \left[\log\frac{\pi_\theta(y_w|x)}{\pi_{ref}(y_w|x)} - \log\frac{\pi_\theta(y_l|x)}{\pi_{ref}(y_l|x)}\right]\right)\right]
+$$
 
-Intuitively: increase the log-likelihood ratio of preferred over reference, decrease it for
-rejected. A frozen reference model $\pi_{ref}$ (usually the SFT model) prevents collapse.
+> **In plain words:** for each answer, how much more likely is it under the new model than under the frozen reference? That number should be larger for the preferred answer than for the rejected one. The loss falls as the gap grows.
 
-We start with the loss as a function of sequence log-probabilities, evaluated on a small synthetic batch:
+The reference $\pi_{ref}$, usually the SFT model, keeps the new model close to where it started.
+
+First the loss alone, with made-up log-probabilities:
 
 ```python
 def dpo_loss(policy_logps_w, policy_logps_l, ref_logps_w, ref_logps_l, beta=0.1):
@@ -237,7 +245,9 @@ print(f"DPO loss: {loss.item():.4f}")
 DPO loss: 0.6870
 ```
 
-At initialisation the policy equals the reference, so all log-ratios are 0 and the loss is $-\log\sigma(0) = \log 2 \approx 0.693$; training pushes it below that. Now the real thing: the policy starts as a copy of the SFT model, the reference is a frozen copy, and we optimise on preference pairs.
+At the start both models are identical, all ratios are 0, and the loss is $-\log\sigma(0) = \log 2 \approx 0.693$. Remember that number: a DPO loss that stays at 0.693 means that nothing is being learned. Here it's 0.687, a tiny step below.
+
+Now train for real. The policy starts as a copy of the SFT model, and the reference is a frozen copy:
 
 ```python
 def run_dpo(beta, steps=100, lr=3e-4):
@@ -270,17 +280,19 @@ SFT : P(good) = 0.775
 DPO : P(good) = 1.000  (final loss 0.0802, log-ratio of good response +0.26 nats)
 ```
 
-Preference data lets the policy go beyond the flawed demonstrations, with no reward model and no PPO.
+From 0.775 to 1.000. Imitation could not go past the teachers' 75%; comparisons could, because even people who write flawed answers can recognise the better of two.
 
 ## SimPO
 
-SimPO (Meng et al. 2024) removes the reference model entirely. It normalises log-probabilities
-by sequence length and adds a reward margin $\gamma$:
+**SimPO** (Meng et al., 2024) also drops the reference model. It compares the *average* log-probability per token, and demands that the preferred answer win by at least a margin $\gamma$:
 
-$$\mathcal{L}_{SimPO} = -\log \sigma\!\left(\frac{\beta}{|y_w|}\log\pi_\theta(y_w|x) - \frac{\beta}{|y_l|}\log\pi_\theta(y_l|x) - \gamma\right)$$
+$$
+\mathcal{L}_{SimPO} = -\log \sigma\!\left(\frac{\beta}{|y_w|}\log\pi_\theta(y_w|x) - \frac{\beta}{|y_l|}\log\pi_\theta(y_l|x) - \gamma\right)
+$$
 
-No reference model means lower memory and simpler training. Works well when the SFT model is
-already strong. In code it is one line different from DPO, and there is no reference model to keep in memory:
+> **In plain words:** the preferred answer's average score must beat the other's by at least $\gamma$. Dividing by the length $|y|$ stops long answers from being punished for having more tokens.
+
+Without a second model in memory, training is cheaper. Nothing holds the model near its starting point, though, so it relies on a good SFT model and careful settings.
 
 ```python
 def run_simpo(beta=2.0, gamma=0.5, steps=100, lr=3e-4, length=3):
@@ -301,6 +313,8 @@ print(f"SimPO: P(good) = {p_correct(simpo_policy):.3f}  (final loss {simpo_loss:
 SimPO: P(good) = 1.000  (final loss 0.00073)
 ```
 
+It reaches 1.000 as well. In this toy world both methods solve the task, so the result says nothing about which is better in general.
+
 ## When to Use Each
 
 | Method | Needs | Strength | Weakness |
@@ -310,8 +324,16 @@ SimPO: P(good) = 1.000  (final loss 0.00073)
 | DPO | preferences + ref model | stable, no RM | needs preference dataset |
 | SimPO | preferences only | no ref model needed | sensitive to data quality |
 
-Use SFT when you need a specific output style. Use DPO when you have preference data and want
-stability over RLHF. Use RLHF for frontier-scale alignment where reward modelling matters.
+In practice: start with SFT. Add DPO when you have preference pairs and want more. Full RLHF is for teams with the people and the compute to run it.
+
+## Recap in plain words
+
+- A pretrained model continues text. Alignment teaches it to answer.
+- SFT imitates good examples and gets no better than they are.
+- RLHF learns a score from human comparisons, then trains the model to score well without drifting too far.
+- DPO uses the comparisons directly: no reward model, no reinforcement learning.
+- SimPO also drops the reference model and compares averages per token.
+- Always use the model's own chat template.
 
 ## Try it Yourself
 
@@ -331,7 +353,10 @@ beta=0.50  final loss=0.00644  P(good)=1.000  log-ratio of good response=+0.26
 beta=1.00  final loss=0.00199  P(good)=0.999  log-ratio of good response=+0.26
 ```
 
-$\beta$ scales the log-ratios inside the sigmoid. In this run every $\beta$ ends with `P(good)` near 1, and the "+0.26 nats" in the last column is just the ceiling: moving from $P=0.775$ to $P=1$ is $\ln(1/0.775) \approx 0.26$. What differs is the final loss: with $\beta=0.01$ the loss stays near $\log 2$ (0.52) because the scaled margin is still small, while $\beta=1$ drives it to 0.002. Equivalently, a large $\beta$ saturates the sigmoid after a small move away from the reference, whereas a small $\beta$ keeps asking for a large margin and, with longer training or a higher learning rate, lets the policy drift far from the reference (the same sweep at `lr=1e-3` pushed `P(good)` *down* for small $\beta$, a known DPO failure mode where both chosen and rejected likelihoods fall). Try `lr=1e-3` yourself.
+All four values reach $P \approx 1$. The "+0.26" is the maximum possible: going from 0.775 to 1 is $\ln(1/0.775) \approx 0.26$. What differs is the final loss, from 0.517 at $\beta = 0.01$ to 0.002 at $\beta = 1$.
+
+A large $\beta$ is satisfied by a small step away from the reference. A small $\beta$ keeps asking for a bigger gap, so with longer training the model can drift far away. Try `lr=1e-3`: for small $\beta$, `P(good)` can go *down*, because the loss only cares about the
+gap, and both answers can become less likely while the gap grows. This is a known weakness of DPO.
 
 ## Exercise
 
@@ -340,12 +365,16 @@ log-probability than the rejected response, show mathematically that the DPO los
 lower than the initial value $\log 2 \approx 0.693$ when the reference model assigns equal log-probability to both. Then verify numerically with a toy dataset where
 `policy_logps_w > policy_logps_l` and `ref_logps_w == ref_logps_l`.
 
+> **Hint:** when the reference gives both answers the same log-probability, those two terms cancel. What is left inside $\sigma$, and what is its sign?
+
 <details>
 <summary>Solution</summary>
 
 When `ref_logps_w == ref_logps_l`, the DPO loss simplifies to:
 
-$$\mathcal{L} = -\log \sigma(\beta (\log\pi_\theta(y_w|x) - \log\pi_\theta(y_l|x)))$$
+$$
+\mathcal{L} = -\log \sigma(\beta (\log\pi_\theta(y_w|x) - \log\pi_\theta(y_l|x)))
+$$
 
 If `policy_logps_w > policy_logps_l`, the argument of $\sigma$ is positive, so $\sigma(\cdot) > 0.5$,
 meaning $-\log\sigma(\cdot) < \log 2 \approx 0.693$. The loss is below the random-baseline value.

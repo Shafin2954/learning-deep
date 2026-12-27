@@ -7,12 +7,13 @@ order: 6
 
 ## The inductive problem
 
-GCN is transductive: it requires all nodes and their features to be present during training.
-New nodes added after training cannot be embedded without retraining the entire model.
+A shop gets new customers every minute. You can't train a new model for each one. You need a rule that says how to compute the vector of *any* node from its features and neighbours.
 
-GraphSAGE (Hamilton et al., 2017) is **inductive**: it learns an aggregation *function* rather
-than per-node embeddings. Given a new node's features and neighborhood, the learned aggregator
-produces its embedding on the fly.
+GCN, as originally used, trains on the whole graph at once, test nodes included (**transductive**). Its weights can in principle be applied to new nodes too, but the method isn't designed for it, and it needs the entire graph in memory.
+
+**GraphSAGE** (Hamilton et al., 2017) is built for new nodes (**inductive**). It learns *how to summarise a neighbourhood*, and that skill works for nodes it has never seen.
+
+> **Picture it:** DeepWalk learns the address of every house by heart. GraphSAGE learns to read a map.
 
 The update rule for node $v$ at layer $k$:
 
@@ -24,20 +25,20 @@ $$
 h_v^{(k)} = \sigma\!\left(W^{(k)} \cdot \left[h_v^{(k-1)} \;\|\; h_{\mathcal{N}(v)}^{(k)}\right]\right)
 $$
 
-The key difference from GCN: GraphSAGE concatenates the node's own previous representation
-with the neighborhood aggregate, preserving the node's identity.
+> **In plain words:** first summarise the neighbours into one vector. Then put your own vector next to it ($\|$ means "attach"), multiply by learned weights, and apply $\sigma$.
+
+GCN mixes your own information with your neighbours'. GraphSAGE keeps them side by side, so the network can learn how much weight each one deserves.
 
 ## Neighbor sampling
 
-Training on the full neighborhood is expensive for high-degree nodes. GraphSAGE samples a
-fixed number of neighbors per layer:
+A celebrity has a million followers. You don't have to ask them all; a random sample gives a good impression. GraphSAGE looks at a fixed number of neighbours per layer (the **fanout**):
 
 - Layer 1: sample $K_1$ neighbors per node (the paper uses 25; the code below uses 10)
 - Layer 2: sample $K_2$ neighbors per node (the paper uses 10; the code below uses 5)
 
-This makes memory cost per mini-batch constant: $B \times K_1 \times K_2$ nodes maximum.
+So the cost of a batch has a fixed upper limit, about $B \times K_1 \times K_2$ nodes for $B$ starting nodes, however large the graph is.
 
-No `torch_geometric` here, so everything below is plain PyTorch. The data is a small synthetic citation graph: a stochastic block model with 5 classes of 60 nodes (same-class edge probability 0.06, cross-class 0.015) and 100 noisy bag-of-words features, with 10 labeled nodes per class for training.
+Everything here is plain PyTorch, on the same kind of made-up citation graph as in ch. 5: 5 fields with 60 papers each, 100 noisy word features, and 10 labelled papers per field.
 
 ```python
 import numpy as np
@@ -114,9 +115,13 @@ Seed nodes (labeled):             25
 Edge index shape:                 (2, 652)
 ```
 
+Starting from 25 labelled papers, the sample already covers 258 of the 300 nodes. On such a small graph sampling saves almost nothing. On a graph with a billion nodes, the same settings would still give a few hundred.
+
 ## Building GraphSAGE in plain PyTorch
 
-`SAGEConv` below implements the update rule directly: aggregate neighbors (mean or element-wise max), concatenate with the node's own vector, apply a linear map.
+`SAGEConv` is the formula above, line by line: summarise the neighbours (mean or maximum), attach your own vector, multiply by the weights.
+
+> **Watch out:** the loss counts only the starting nodes (**seeds**). The other nodes in the batch are there to supply information, and some of their own neighbours are missing.
 
 ```python
 import torch.nn as nn
@@ -201,10 +206,11 @@ print(f"GraphSAGE  Train: {accs['train']:.3f}  "
 GraphSAGE  Train: 1.000  Val: 0.730  Test: 0.687
 ```
 
+Test accuracy is 0.687, a little below GCN's 0.720 in ch. 5, on the same graph. With a graph that fits into memory, sampling brings no advantage. Its strength is what comes next.
+
 ## Inductive experiment: embedding unseen nodes
 
-The true test of inductiveness: train on 80% of nodes, then embed the remaining 20% using
-only their features and edges, with the model never having seen them (nor their edges) during training.
+Now the real test. Hide 20% of the nodes completely, with all their edges, and train on the rest. Then let the hidden nodes appear and compute their vectors:
 
 ```python
 torch.manual_seed(42)
@@ -241,7 +247,9 @@ print(f"Inductive: Train acc: {train_acc:.3f},  Test (unseen) acc: {test_acc:.3f
 Inductive: Train acc: 0.983,  Test (unseen) acc: 0.817
 ```
 
-The gap (0.983 train vs 0.817 test) is expected: test nodes were never seen during training, and neither were their edges. The unseen-node accuracy is far above random (1/5 = 0.2), and notably higher than the transductive test accuracy above, because this run trains on 240 labeled nodes instead of 50. What matters is that the same weights embed nodes that did not exist at training time.
+The model classifies 81.7% of nodes that didn't exist during training. No retraining was needed.
+
+Don't compare this with the 0.687 from before: here 240 nodes were labelled, there only 50.
 
 ## Aggregator variants
 
@@ -262,7 +270,15 @@ Aggregator=mean  test acc=0.713
 Aggregator=max   test acc=0.567
 ```
 
-Mean beats max here: with sparse, noisy bag-of-words features, averaging neighbors denoises, while an element-wise max picks up the loudest noise in any neighbor.
+The mean wins, 0.713 against 0.567. Averaging cancels noise. The maximum picks the most extreme value among all neighbours, and with noisy features that is mostly noise. On other data, where one striking neighbour matters, it can be the other way round.
+
+## Recap in plain words
+
+- GraphSAGE learns how to summarise a neighbourhood, not a fixed vector per node.
+- So it works for new nodes, without retraining.
+- It looks at a random sample of neighbours, so the cost per batch has a limit.
+- It keeps your own features next to the neighbours' summary instead of mixing them.
+- The mean cancels noise; the maximum looks for extremes. Try both.
 
 ## Try it Yourself
 
@@ -292,13 +308,15 @@ fanouts=(10, 5): nodes touched over training = 27027, test acc = 0.687
 fanouts=(3, 2): nodes touched over training = 14678, test acc = 0.667
 ```
 
-Smaller fanouts touch fewer nodes per batch (cheaper) at some cost in gradient quality.
+With fewer neighbours, the training touches about half as many nodes (14,678 instead of 27,027) and loses 2 percentage points. For large graphs that's often a good deal.
 
 ## Exercise
 
 Modify the `GraphSAGE` class usage to add a **third layer** (hidden $\to$ hidden $\to$ num_classes) and compare
 accuracy with the 2-layer version. Then increase the hidden dimension to 128. Report which
 change helps more on this graph and explain why.
+
+> **Hint:** the class already has `layers` and `hidden` parameters. Change one at a time, use several seeds, and remember the over-smoothing from ch. 5.
 
 <details>
 <summary>Solution</summary>

@@ -7,16 +7,15 @@ order: 9
 
 ## The task
 
-Given a graph at time $t$, predict which edges will appear at time $t+1$, or equivalently,
-which pairs of nodes should be connected that aren't yet. Applications: friend recommendation,
-knowledge graph completion, drug-target interaction prediction.
+"People you may know." Behind that box is a model that looks at a network and guesses which connections are missing or will come next. This is **link prediction**, and it's also used to recommend products, complete knowledge graphs (ch. 11), and suggest which drug could act on which protein.
 
-The standard formulation: learn a scoring function $s: V \times V \rightarrow \mathbb{R}$ such
-that $s(u,v) > s(u,w)$ whenever $(u,v)$ is a true edge and $(u,w)$ is not.
+You need a function that gives each pair of nodes a score, $s: V \times V \rightarrow \mathbb{R}$, so that real pairs score higher than others: $s(u,v) > s(u,w)$ if $u$ and $v$ are connected and $u$ and $w$ are not.
+
+> **Picture it:** a matchmaker. First they get to know every person (the **encoder**, a GNN). Then they judge how well two of them fit (the **decoder**, the scoring function).
 
 ## Scoring functions
 
-Given node embeddings $h_u, h_v \in \mathbb{R}^d$:
+The encoder gives you a vector for each node, $h_u, h_v \in \mathbb{R}^d$. There are several ways to judge how well two vectors fit:
 
 | Scorer | Formula | Parameters |
 |--------|---------|-----------|
@@ -25,16 +24,13 @@ Given node embeddings $h_u, h_v \in \mathbb{R}^d$:
 | Bilinear | $h_u^T W h_v$ | $W \in \mathbb{R}^{d \times d}$ |
 | Concatenation | $\text{MLP}([h_u \mathbin\Vert h_v])$ | MLP weights |
 
-The dot product is the most parameter-efficient and a strong default; the experiment in Try it Yourself compares it with a concatenation MLP.
+Start with the dot product. It learns nothing by itself, is fast, and lets you search millions of candidates with nearest-neighbour methods. In the Try it section you compare it with a small network.
 
 ## Negative sampling
 
-You have positive edges (real connections). You need negative examples (non-edges) for binary
-cross-entropy training. **Uniform random negative sampling**: for each positive edge $(u,v)$,
-sample $K$ random nodes $w$ and treat $(u,w)$ as negative (assuming the graph is sparse enough
-that randomly sampled pairs are unlikely to be true edges).
+Your data only contains connections that exist. To learn what a *bad* pair looks like, you need examples of pairs without a connection. In **negative sampling**, you draw $K$ random partners for each real edge and treat them as wrong. In a large sparse graph a random pair is almost never connected, so this works well.
 
-Everything below is plain PyTorch on a synthetic graph (`torch_geometric` is not installed and Cora would need a download): a stochastic block model with 5 communities of 60 nodes (within-community edge probability 0.12, across 0.01) and 100 noisy bag-of-words features.
+The graph is made up again: 5 communities with 60 nodes each, connected inside with probability 0.12 and across with 0.01, and 100 noisy features.
 
 ```python
 import numpy as np
@@ -93,9 +89,11 @@ Val  edges (pos):  71
 Test edges (pos):  142
 ```
 
+> **Watch out:** test edges must be hidden from the network. If the GNN may send messages along an edge that it is supposed to predict, the answer is in the question. That's why only the training edges are used for message passing here.
+
 ## Manual negative sampling
 
-A negative sampler draws random node pairs and rejects self-pairs and real edges. Real edges include the held-out validation and test edges, otherwise a "negative" could secretly be a positive.
+Draw random pairs and throw away those that are really connected, or that pair a node with itself. The held-out edges count as "really connected" too; otherwise you'd teach the model that a true connection is wrong.
 
 ```python
 A_full = torch.zeros(num_nodes, num_nodes, dtype=torch.bool)
@@ -125,6 +123,8 @@ test_neg = my_negative_sampling(test_pos.shape[1], A_full, gen)
 Sampled 100 negative edges
 Overlap with real edges: 0 (should be 0)
 ```
+
+None of the 100 pairs is a real edge, as it should be.
 
 ## Building the link predictor
 
@@ -167,9 +167,11 @@ print(f"Encoder + dot-product decoder: {n_params} parameters (the decoder adds n
 Encoder + dot-product decoder: 4288 parameters (the decoder adds none)
 ```
 
+4288 numbers to learn, all of them in the encoder. The dot product adds none.
+
 ## Training with negative sampling
 
-Each epoch draws fresh negatives, one per positive edge, and trains with binary cross-entropy.
+For every real edge, one invented one, drawn anew in each epoch. The loss is the usual one for yes/no questions (binary cross-entropy):
 
 ```python
 def train_lp(model, neg_fn=None, epochs=200, lr=0.01, seed=0):
@@ -193,6 +195,8 @@ print(f"Final training loss: {loss:.4f}")
 ```output
 Final training loss: 0.5558
 ```
+
+For comparison: a model that always says 50% has a loss of $\ln 2 \approx 0.693$. We're at 0.556.
 
 ## Evaluation: AUC-ROC and Average Precision
 
@@ -219,7 +223,19 @@ Val   AUC=0.7437  AP=0.6830
 Test  AUC=0.7657  AP=0.7290
 ```
 
-AUC around 0.77 is well above chance (0.5) but far from perfect: with 1216 training edges and noisy features, the encoder can only learn "same community tends to link", so it ranks many same-community non-edges above true edges. The validation and test numbers are close, as they should be when no tuning has been done on either.
+**AUC** has a plain meaning: take a real edge and a random non-edge; how often does the real one get the higher score? Here in 77% of cases, and guessing would give 50%. The model has learned "same community, probably connected". But inside a community most pairs are not connected either, and it can't tell which.
+
+**Average precision** (AP) looks more closely at the top of the list.
+
+> **Watch out:** these numbers use one non-edge per real edge. In reality, there are thousands of wrong candidates for each right one, so real recommendations will look much worse than an AUC of 0.77 suggests. For ranking tasks, also report MRR or Hits@k (ch. 11).
+
+## Recap in plain words
+
+- Link prediction gives each pair of nodes a score: how likely is a connection?
+- A GNN describes the nodes, and a scoring function compares two of them.
+- Non-edges have to be invented. Make sure that they aren't real edges.
+- Hide the edges you want to predict from the message passing.
+- AUC: how often does a real edge beat a random non-edge?
 
 ## Try it Yourself
 
@@ -238,11 +254,15 @@ decoder=dot  test AUC=0.7657
 decoder=mlp  test AUC=0.7861
 ```
 
+The small network is slightly better (0.786 against 0.766) but needs its own parameters and one evaluation per pair. With millions of candidates, the dot product is usually chosen for the first round.
+
 ## Exercise
 
 Implement **corrupted-head/tail negative sampling**: for each positive edge $(u,v)$, generate negatives by
 replacing $u$ with a random node (keeping $v$ fixed), and also by replacing $v$ (keeping $u$ fixed). Compare test AUC
 against uniform random negatives, using the same number of negatives per positive.
+
+> **Hint:** keep one end of each real edge and replace the other by a random node, half the time the head and half the time the tail. Throw away pairs that are real edges, as before.
 
 <details>
 <summary>Solution</summary>
@@ -275,5 +295,5 @@ uniform  mean test AUC over 3 seeds: 0.7390
 corrupt  mean test AUC over 3 seeds: 0.7494
 ```
 
-Corrupting the head or tail gives 0.7494 versus 0.7390 for uniform negatives, a gain of about 0.01 that is the same size as the seed-to-seed spread, so it is suggestive rather than conclusive. On a graph this small, a random pair is already almost always a plausible easy negative, and corrupted pairs are only slightly harder because they share one endpoint with a true edge. Harder negatives matter more on large graphs where uniform negatives are trivially easy.
+Corrupting the head or tail gives 0.7494 versus 0.7390 for uniform negatives, a gain of about 0.01 that is the same size as the seed-to-seed spread, so it is suggestive rather than conclusive. On a graph this small, a random pair is already almost always a plausible easy negative, and corrupted pairs are only slightly harder because they share one endpoint with a true edge. Harder negatives matter more on large graphs where uniform negatives are far too easy.
 </details>

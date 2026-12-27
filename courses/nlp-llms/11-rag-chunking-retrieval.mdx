@@ -7,8 +7,7 @@ order: 11
 
 ## The RAG Pipeline
 
-Retrieval-Augmented Generation (RAG) gives a language model access to an external knowledge
-base at inference time. The pipeline has four stages:
+A language model answers from memory. It doesn't know your documents, and when it doesn't know something it may make it up. **Retrieval-augmented generation** (RAG) turns the exam into an open-book exam: first find the relevant pages, then answer with them on the desk.
 
 ```
 Documents → Chunk → Embed → Index
@@ -16,13 +15,11 @@ Documents → Chunk → Embed → Index
 Query → Embed → Retrieve → Rerank → Generate
 ```
 
-Each stage has design choices that dominate quality.
+The top row happens once, in advance; the bottom row happens for every question. If the right page isn't found, even the best model can't answer, so most of this chapter is about finding.
 
 ## Chunking Strategies
 
-Chunking splits documents into pieces that fit in a retrieval window. Chunk size controls
-the precision/recall tradeoff: small chunks are precise but may lose context; large chunks
-carry context but dilute relevance signals.
+You don't search whole books; you search passages. Cutting documents into passages is **chunking**. Small chunks are precise but may lose their context ("It was founded in 1998": what was?). Large chunks keep the context, but the relevant sentence drowns among the others.
 
 ```python
 def fixed_size_chunk(text, chunk_size=200, overlap=50):
@@ -43,7 +40,9 @@ print(f"Chunks: {len(chunks)}, sizes: {[len(c.split()) for c in chunks]}")
 Chunks: 4, sizes: [200, 200, 200, 50]
 ```
 
-**Sentence-aware chunking** respects sentence boundaries (spaCy or NLTK in practice; a regex splitter is enough to see the idea):
+Three chunks of 200 words and a remainder of 50. Neighbouring chunks share 50 words (**overlap**), so that a sentence cut at one border is whole in the next chunk.
+
+**Sentence-aware chunking** never cuts through a sentence (use spaCy or NLTK in practice; a small regex shows the idea):
 
 ```python
 import re
@@ -71,14 +70,20 @@ for c in sentence_chunks(text):
 8 words | Large chunks keep context. Overlap hides boundary effects.
 ```
 
-Chunks never cut a sentence in half, at the cost of uneven sizes.
-**Semantic chunking** splits when the embedding similarity between consecutive sentences drops.
-**Parent-child chunking** stores large parent chunks in a document store and small child chunks
-in the retrieval index; retrieval returns the parent for full context.
+The sizes now vary (10, 9 and 8 words), and every chunk can be read on its own.
+
+Two more strategies are worth knowing:
+
+- **Semantic chunking** starts a new chunk where the topic changes, that is, where the similarity between neighbouring sentences drops.
+- **Parent-child chunking** searches in small chunks but hands the model the larger section around the hit. You get precise search and full context.
+
+> **Watch out:** there is no best chunk size. 200 to 500 tokens is a common start. Test two or three sizes with your own questions (ch. 14).
 
 ## Dense Retrieval
 
-Embed both documents and the query into a vector space, then find nearest neighbours. Pretrained sentence encoders and FAISS are not available here, so we use **latent semantic analysis (LSA)** as a stand-in dense encoder: TF-IDF followed by a truncated SVD, fitted on a synthetic background corpus of topical documents. LSA vectors are low-dimensional and capture word co-occurrence, which is the property that makes dense retrieval work (a neural encoder from ch. 7 would be better). Exact search over normalised vectors is a matrix product, which is what `faiss.IndexFlatIP` computes.
+**Dense retrieval** searches by meaning: turn the chunks and the question into vectors and take the nearest (ch. 7).
+
+Pretrained encoders and FAISS aren't available here, so we use **latent semantic analysis (LSA)** as a stand-in: TF-IDF, compressed to a few dimensions with a truncated SVD (Math & Optimization, ch. 3), fitted on made-up background texts. Words that appear together get similar vectors, which is the property we need. A neural encoder would do it better.
 
 ```python
 import numpy as np, random
@@ -129,13 +134,20 @@ Dense retrieval top-3:
   [0.3931] Adam optimiser combines momentum and RMSProp for adaptive learning rates.
 ```
 
+The question mentions neither "backpropagation" nor "chain rule", and that document still came first. Dense retrieval can find an answer that uses other words.
+
 ## BM25 (Sparse Retrieval)
 
-BM25 is a term-frequency ranking function. For term $t$ in document $d$:
+**BM25** searches by exact words. It's TF-IDF (ch. 3) with two repairs, and it has been the standard in search engines for decades. **Sparse** means that each document is described by the few words it contains.
 
-$$\text{BM25}(t, d) = \text{IDF}(t) \cdot \frac{(k_1+1) f_{td}}{f_{td} + k_1\left(1 - b + b\frac{|d|}{\text{avgdl}}\right)}$$
+$$
+\text{BM25}(t, d) = \text{IDF}(t) \cdot \frac{(k_1+1) f_{td}}{f_{td} + k_1\left(1 - b + b\frac{|d|}{\text{avgdl}}\right)}
+$$
 
-where $k_1=1.5$ and $b=0.75$ are standard defaults.
+> **In plain words:** rare words count more (the IDF). Repeating a word helps less and less: the tenth "gradient" adds almost nothing. And a word in a short document counts more than the same word in a long one.
+
+- $f_{td}$ is how often term $t$ occurs in document $d$, $|d|$ the document's length, and $\text{avgdl}$ the average length.
+- $k_1 = 1.5$ sets how fast repetitions stop helping; $b = 0.75$ sets how strongly length is corrected.
 
 ```python
 import math
@@ -184,16 +196,19 @@ BM25 top-3:
   [0.0000] Backpropagation computes gradients by applying the chain rule through computational graphs.
 ```
 
-Only the first document contains the exact query word "gradient"; "gradients" in the backpropagation document is a different token for BM25, and "neural", "networks" and "learn" appear in no document at all. Every other document scores exactly 0 and their order is arbitrary (ties). This is the **vocabulary mismatch** problem that dense retrieval (above) softens and that stemming (ch. 3) partly fixes.
+The query here is "neural networks learn gradient". Only one document scores above zero, because only one contains the exact word "gradient", and none contains "neural", "networks" or "learn". The backpropagation document says "gradients", with an s, and to BM25 that's a different word. Everything else is tied at 0, and the order of ties is arbitrary, so the Paris document is there by accident.
+
+This is **vocabulary mismatch**: question and answer use different words. Dense retrieval softens it, and stemming (ch. 3) helps a little. The other way round, BM25 is better at names, part numbers and error codes, where the exact string matters.
 
 ## Hybrid Search with RRF
 
-Reciprocal Rank Fusion (RRF) combines ranked lists from multiple retrievers without needing
-to normalise scores. For document $d$ appearing at rank $r_i$ in retriever $i$:
+Each method finds what the other misses, so use both: **hybrid search**. But their scores can't be added: cosine lies between $-1$ and 1, and BM25 can be 20. **Reciprocal rank fusion** (RRF) ignores the scores and uses only the positions in each list:
 
-$$\text{RRF}(d) = \sum_{i} \frac{1}{k + r_i(d)}$$
+$$
+\text{RRF}(d) = \sum_{i} \frac{1}{k + r_i(d)}
+$$
 
-where $k=60$ is a smoothing constant.
+> **In plain words:** every list gives a document points for its place, more for a better place. Add up the points. The constant $k = 60$ makes the differences between places small, so that a document which is quite good in both lists can beat one that is first in one and missing from the other.
 
 ```python
 def rrf(ranked_lists, k=60):
@@ -221,16 +236,17 @@ Hybrid RRF top-3:
   [0.0318] The capital of France is Paris, known for the Eiffel Tower.
 ```
 
-Hybrid search catches documents that score well in either vocabulary match (BM25) or semantic
-similarity (dense), reducing misses from either system alone. Here the two lists nearly tie at the top (0.0325 vs 0.0323), and the third place (the Paris document) comes only from BM25's arbitrary tie-breaking at score 0 plus a low dense rank: fusion is only as good as its inputs.
+The two relevant documents are on top, almost tied (0.0325 and 0.0323). Third is Paris, which only came along because of BM25's arbitrary ordering of zeros.
+
+> **Watch out:** drop documents with a BM25 score of 0 before you fuse. Otherwise, accidents earn points.
 
 ## Cross-Encoder Reranking
 
-A cross-encoder reads (query, document) jointly — no separate embedding step — and outputs a relevance
-score. Much more accurate than bi-encoders, but $O(N)$ forward passes per query (run only on
-the top-k retrieved documents, not the full corpus).
+So far, question and document were turned into vectors separately (a **bi-encoder**). A **cross-encoder** reads both together and judges how well they fit. That is much more accurate and much slower, because nothing can be computed in advance: it needs one pass of the model per document.
 
-`cross-encoder/ms-marco-MiniLM` cannot be downloaded here. As a stand-in we train a small **learned reranker on joint query-document features** (BM25 score, dense similarity, fraction of query words found in the document) with logistic regression on synthetic relevance labels. It shares the pointwise `score(query, doc)` interface and the "run only on the top-k" usage of a cross-encoder, but it is much weaker than a transformer that reads the text.
+> **Picture it:** hiring. First, someone skims a thousand CVs (retrieval). Then you interview the best ten (**reranking**). Interviewing all thousand would be more accurate, and impossible.
+
+A real cross-encoder can't be downloaded here. The stand-in is a logistic regression on three signals per question-document pair: the BM25 score, the dense similarity, and the share of question words that appear in the document. It's used in the same way, only on the best candidates, but is much weaker than a model that reads the text.
 
 ```python
 from sklearn.linear_model import LogisticRegression
@@ -271,7 +287,16 @@ After reranking:
   [-2.9503] The capital of France is Paris, known for the Eiffel Tower.
 ```
 
-Compare the order with the hybrid list above: the reranker sees all signals for each (query, document) pair at once, moves the backpropagation document ahead of gradient descent (agreeing with the dense retriever, not BM25) and gives the off-topic Paris document a clearly lower score.
+The learned weights show that it trusts the dense signal most (6.68). It moves the backpropagation document to first place and pushes the Paris document far down ($-2.95$). In a real system you would now give the top few to the language model.
+
+## Recap in plain words
+
+- RAG is an open-book exam: find the right passages, then answer from them.
+- Chunk size is a trade: small is precise, large keeps context. Overlap protects the borders.
+- Dense retrieval matches meaning; BM25 matches exact words. They fail in different places, so combine them.
+- RRF combines lists by position, so scores never have to be comparable.
+- A reranker is slow and accurate. Use it only on the few best candidates.
+- If retrieval misses the right passage, no model can repair it.
 
 ## Try it Yourself
 
@@ -299,13 +324,15 @@ Query: 'machine learning library'  -> top doc: 'NumPy provides fast array operat
 Query: 'array math'  -> top doc: 'NumPy provides fast array operations for scientifi'
 ```
 
-Try your own queries and check where LSA fails: words absent from the background corpus ("machine", "math") carry no signal at all, the out-of-vocabulary problem that neural encoders soften with subwords (ch. 2).
+The second answer is weak: "machine learning library" should find a machine-learning library, but it returned NumPy. Words that are missing from the background texts ("machine", "math") carry no signal at all. Neural encoders with subwords (ch. 2) soften this problem. Try your own questions and look for the failures.
 
 ## Exercise
 
 Implement a minimal two-stage retrieval pipeline: BM25 retrieval of top-10, followed by a
 reranker (the learned reranker above stands in for a cross-encoder) returning top-3. Test on a corpus of 20 sentences and one query.
 Measure whether the reranked top-3 differs from the raw BM25 top-3.
+
+> **Hint:** reuse the `BM25` class and the reranker from above. Take the ids of BM25's best 10, compute features only for those, sort by the reranker's score, and compare the two top-3 lists.
 
 <details>
 <summary>Solution</summary>

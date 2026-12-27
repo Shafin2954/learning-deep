@@ -7,26 +7,25 @@ order: 10
 
 ## The scaling problem
 
-Full-graph training requires loading the entire adjacency matrix and all node features into
-GPU memory. For a graph with $N$ nodes and $E$ edges:
+So far, the whole graph was in memory in every step. That works for thousands of nodes and not for billions.
 
-- GCN: $O(N \cdot d + E)$ memory per layer
-- ogbn-papers100M: 111M nodes, 1.6B edges — far too large to hold in one GPU's memory
+Per layer, a GCN needs memory for all node vectors and all edges, $O(N \cdot d + E)$. The benchmark graph ogbn-papers100M has 111 million papers and 1.6 billion citations: too much for one GPU.
 
-The solution: **mini-batch training** where each mini-batch contains a subgraph, not the
-full graph.
+The way out is the usual one, **mini-batches**. But you can't cut a graph into pieces as easily as a list of images, because every node needs its neighbours. The methods in this chapter differ in how they cut.
+
+> **Picture it:** you have to study a city and can only carry a few pages of the atlas. You can take the surroundings of a few addresses (neighbour sampling), one district at a time (Cluster-GCN), or the streets along a few random walks (GraphSAINT).
 
 ## Neighbor sampling (GraphSAGE-style)
 
-Fix a fanout $[K_1, K_2, \ldots, K_L]$ per layer. For each batch of seed nodes:
+Start from a few nodes and collect their surroundings, but only up to a fixed number of neighbours per step, the **fanout** $[K_1, K_2, \ldots, K_L]$ (ch. 6):
 
 1. For $L$-hop neighborhood: sample up to $K_L$ neighbors of each seed node
 2. For $(L-1)$-hop: sample up to $K_{L-1}$ neighbors of those nodes
 3. And so on, recursively until layer 1
 
-The resulting computation graph is a tree, not the full graph.
+The result is a small tree of nodes around each starting node, instead of the whole graph.
 
-`torch_geometric` is not installed here, so the samplers below are written in plain PyTorch on a synthetic graph: a stochastic block model with 5 classes of 200 nodes (1000 nodes in total) and 100 noisy bag-of-words features, with 10 labeled nodes per class. Memory is measured in bytes of tensors rather than wall-clock time, so every number reproduces exactly.
+The graph has 1000 nodes: 5 classes of 200, with 10 labels each. Memory is counted in bytes of data, not in seconds, so your results will be the same as these.
 
 
 ```python
@@ -109,20 +108,18 @@ Compression ratio: 1.7x
 Batch nodes: 796  (seed: 16)
 ```
 
-On a 1000-node graph a 2-hop batch around 16 seeds already reaches a good fraction of the graph, so the saving is modest (1.7x); the ratio grows with graph size because the batch size depends on the fanout, not on $N$.
+16 starting nodes pulled in 796 of the 1000 nodes. That is the **neighbour explosion**: 25 neighbours with 10 neighbours each make 250 nodes per starting node. On this small graph you save almost nothing (1.7 times). On a graph with a hundred million nodes, the batch would stay about the same size, and that's the point.
 
 ## Cluster-GCN
 
-Cluster-GCN (Chiang et al., 2019) partitions the graph into $C$ clusters using METIS, then
-trains on entire clusters as mini-batches. Within a cluster, all edges are preserved,
-avoiding the approximation of neighbor sampling.
+**Cluster-GCN** (Chiang et al., 2019) cuts the graph into districts with many connections inside and few between them. Then each district is a batch. The usual tool for cutting is METIS.
 
 Advantages:
 - No approximation error within a cluster
 - Fewer edges crossing cluster boundaries (METIS minimizes cut)
 - Works well with any GNN architecture
 
-METIS is not available here, so the next block uses a cheap stand-in: grow each cluster by breadth-first search, so that clusters are connected neighborhoods. You can see why the partition matters by counting how many edges survive inside clusters compared with a random partition.
+METIS isn't available here. Our replacement is simple: start at a node and collect neighbours until the district is full (breadth-first search). To see whether that is any good, count the edges that stay inside a district, and compare with a random division:
 
 ```python
 from collections import deque
@@ -214,16 +211,21 @@ print(f"ClusterGCN test accuracy: {test_accuracy(model):.3f}")
 ClusterGCN test accuracy: 0.936
 ```
 
+Two results. Our simple division keeps 25.5% of the edges, the random one 10.1%, and METIS would keep far more. And although three quarters of the edges are ignored in every step, the model gets 93.6% right.
+
+> **Watch out:** the edges that are cut are always the same ones, so the model never learns from them. The usual remedy is to put several random districts into each batch and restore the edges between them.
+
 ## GraphSAINT: importance sampling
 
-GraphSAINT samples subgraphs by nodes, edges, or random walks, then normalizes the loss to
-correct for sampling bias:
+**GraphSAINT** draws random pieces of the graph, for example along random walks. But walks visit popular nodes more often, so these would count too much. The remedy: divide each node's loss by how often it is drawn.
 
 $$
 \mathcal{L}_{\text{SAINT}} = \frac{1}{\lvert V_s\rvert} \sum_{v \in V_s} \frac{\ell(y_v, f(v))}{\lambda_v}
 $$
 
-where $\lambda_v$ is the probability of node $v$ being sampled (estimated by counting how often each node appears in a pre-sampled set of subgraphs). This makes the loss an unbiased estimator of the full-graph loss.
+> **In plain words:** if a node turns up twice as often as another, it counts half as much each time. Over many batches, every node has the same influence.
+
+$\lambda_v$ is the probability that node $v$ is in a sample. You estimate it by drawing many samples in advance and counting. On average, the loss then points in the same direction as the loss over the whole graph; only its size differs by a roughly constant factor.
 
 ```python
 def saint_rw_sample(num_roots, walk_length, gen):
@@ -279,9 +281,11 @@ print(f"GraphSAINT test accuracy: {test_accuracy(model_saint):.3f}")
 GraphSAINT test accuracy: 0.987
 ```
 
+The most popular nodes are in 64% of all samples and the quietest in 14%, a factor of more than 4. The division evens that out. GraphSAINT reaches 98.7% here, the best result so far, but on one graph and with one seed.
+
 ## Inference on large graphs
 
-Training uses sampling. But **inference** needs embeddings for all nodes. Two options:
+Sampling is fine for training, because small errors average out over many steps. When you use the model, there's only one try. Two ways to get exact results:
 
 1. **Full-graph pass** (if it fits in memory): load everything, run forward, done.
 2. **Layer-by-layer inference**: materialize embeddings layer by layer, loading neighbors
@@ -319,11 +323,13 @@ print(f"Full-graph vs mini-batch inference agreement: {agree:.4f}")
 Full-graph vs mini-batch inference agreement: 0.7890
 ```
 
-Agreement is only 0.79 here, much lower than the near-perfect agreement you would see on a model trained with the same sampler. The model was trained on cluster subgraphs, so it saw only a fraction of each node's edges, and the sampled evaluation neighborhoods look different from both. Train and infer with matching neighborhoods, or use exact layer-by-layer inference, when you need predictions to match.
+For one node in five, sampling gave a *different answer* from the exact calculation. The model was trained on districts and saw only a part of each node's edges, and the sample shows yet another part.
+
+> **Watch out:** with sampling at inference, the same customer can get different results on Monday and Tuesday although nothing has changed. Compute layer by layer over all neighbours when you need reliable answers.
 
 ## Scalability comparison
 
-Wall-clock time depends on the machine and is not reproducible, so compare the work each strategy does in one training epoch instead: how many node feature rows and edges it pushes through the network, and the largest single step (a proxy for peak memory).
+How do the methods compare? Seconds depend on the computer, so count the work instead: how many nodes and edges go through the network in one epoch, and how large is the largest step, which decides how much memory you need?
 
 ```python
 def sage_epoch_work(fanouts, batch_size=16, seed=0):
@@ -352,7 +358,23 @@ Neighbor [25, 10]      steps= 4  nodes/epoch= 2576  edges/epoch=  5351  largest 
 Neighbor [5, 5]        steps= 4  nodes/epoch= 1148  edges/epoch=  1450  largest step=373 nodes
 ```
 
-Full-graph training touches every edge in one step but needs the whole graph in memory (largest step 1000 nodes). Cluster-GCN processes the same 1000 nodes per epoch in ten steps of about 100 nodes, but only 2866 of the 11248 edges, because the cheap BFS partition keeps just 25% of edges inside clusters (a real METIS partition keeps far more); that discarded edge mass is the price of the small steps. Neighbor sampling with fanout [25, 10] revisits nodes shared between seeds (2576 node visits for 1000 distinct nodes, with a largest step of 796 nodes), while the tighter [5, 5] fanout cuts the largest step to 373 nodes. On a graph of this size full-graph training is the simplest choice; the sampled variants only pay off when the whole graph no longer fits in memory.
+Read the last column first, because memory is the reason for all this:
+
+- **The whole graph**: one step with all 1000 nodes. Every edge is used.
+- **Cluster-GCN**: ten steps with about 100 nodes each. Only 2866 of 11,248 edges are used, which is the price.
+- **Neighbour sampling [25, 10]**: 2576 node visits for 1000 nodes, because the surroundings overlap. The largest step is almost the whole graph.
+- **Neighbour sampling [5, 5]**: the largest step falls to 373 nodes.
+
+If your graph fits into memory, train on the whole graph. It's simpler and more exact.
+
+## Recap in plain words
+
+- A graph can't be cut into batches without losing something. Each method loses something else.
+- Neighbour sampling limits the neighbours per step. The number of nodes still grows quickly with depth.
+- Cluster-GCN trains on districts and ignores the edges between them.
+- GraphSAINT draws random pieces and corrects for popular nodes.
+- For final predictions, calculate exactly, layer by layer.
+- If the whole graph fits into memory, don't sample at all.
 
 ## Try it Yourself
 
@@ -371,11 +393,15 @@ fanout=[25, 10]  batch_nodes=751  seed_nodes=16
 fanout=[50, 25]  batch_nodes=822  seed_nodes=16
 ```
 
+From [5, 5] to [25, 10] the batch doubles; from [25, 10] to [50, 25] it hardly grows, because nearly the whole graph is already in it.
+
 ## Exercise
 
 Train a GraphSAGE-style mean-aggregator model on the synthetic graph using neighbor sampling with fanout `[10, 5]` and batch
 size 25. Then train the same model with full-graph training. Compare: (a) test accuracy,
 (b) work per epoch (nodes processed). At what graph size would mini-batch become strictly necessary?
+
+> **Hint:** reuse `sample_subgraph`, and compute the loss only on the starting nodes. Count the nodes in each batch to compare the work. For the last question, multiply nodes by features by 4 bytes.
 
 <details>
 <summary>Solution</summary>

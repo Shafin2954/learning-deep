@@ -7,31 +7,32 @@ order: 7
 
 ## Why [CLS] Is a Poor Sentence Embedding
 
-BERT's `[CLS]` token was trained with Next Sentence Prediction, not similarity. Two semantically
-opposite sentences often produce similar `[CLS]` vectors because BERT never learned to separate
-them in embedding space. When you measure cosine similarity of raw BERT `[CLS]` vectors, you
-get near-random rankings — often worse than averaging GloVe vectors. You will see this below with a
-small encoder we build ourselves: before contrastive training, every sentence pair looks almost identical.
+You want one vector per sentence, so that sentences with similar meaning lie close together. BERT gives you a `[CLS]` vector, and it's tempting to use that. Don't. BERT was trained to fill in blanks, and nobody
+ever asked it to put similar sentences near each other. Raw `[CLS]` vectors give poor rankings, often worse than averaging GloVe vectors (ch. 4). You'll see it below: before training, every pair of sentences
+looks almost identical.
 
-The fix is contrastive training: show the model pairs of similar and dissimilar sentences and
-push their embeddings apart.
+The fix is **contrastive training**: show the model which sentences belong together and which don't, and pull and push accordingly.
+
+> **Picture it:** arranging guests in a room. Everyone starts in one tight clump. You pull friends together and push strangers apart, again and again, until the groups are easy to see.
 
 ## Sentence-BERT (SBERT)
 
-SBERT (Reimers & Gurevych 2019) fine-tunes BERT on Natural Language Inference and STS (Semantic
-Textual Similarity) datasets with a siamese network. Two sentences pass through the same BERT
-encoder, their token embeddings are mean-pooled to produce fixed-size vectors $u$ and $v$, and
-the loss penalizes wrong similarity judgements.
+SBERT (Reimers & Gurevych, 2019) starts from BERT and trains it for exactly this. Two sentences go through the *same* network (a **siamese network**, like identical twins), each becomes one vector, and the loss
+punishes the model when similar sentences end up far apart. The training pairs come from datasets where people judged whether one sentence follows from, or means the same as, another.
 
 ### Mean Pooling
 
-Average all token embeddings (excluding padding) rather than taking `[CLS]`:
+How do you get one vector from many tokens? Take the average of all real tokens. That is **mean pooling**:
 
-$$\bar{h} = \frac{1}{T}\sum_{t=1}^{T} h_t \cdot m_t$$
+$$
+\bar{h} = \frac{1}{T}\sum_{t=1}^{T} h_t \cdot m_t
+$$
 
-where $m_t \in \{0,1\}$ is the attention mask.
+> **In plain words:** add up the vectors $h_t$ of the real tokens and divide by how many there are. The mask $m_t$ is 1 for a real token and 0 for padding, so padding adds nothing. $T$ counts the real tokens,
+> $T = \sum_t m_t$, not the padded length.
 
-Pretrained SBERT checkpoints cannot be downloaded in this course environment. Instead we train a **tiny sentence encoder with a contrastive objective** on synthetic data: sentences are bags of words drawn from a topic's vocabulary (finance, pets, machine learning, ...) and two sentences about the same topic are treated as a positive pair, much like NLI entailment pairs in SBERT. The size and data are toy, but the mechanism (siamese encoder, mean pooling, in-batch contrastive loss) is the real one.
+Pretrained SBERT models can't be downloaded here, so you train a **tiny sentence encoder** on made-up data. A sentence is a handful of words from one topic (finance, pets, machine learning and so on), and two sentences
+from the same topic count as a matching pair. The data is a toy; the method is the real one.
 
 ```python
 import re, random, numpy as np, torch, torch.nn as nn, torch.nn.functional as F
@@ -114,15 +115,19 @@ untrained, [CLS] pooling: off-diagonal range 0.95 to 0.98
 untrained, mean pooling:  off-diagonal range 0.33 to 0.74
 ```
 
-Before training, `[CLS]` vectors of unrelated sentences are nearly identical (cosine 0.95-0.98): nothing forces them to carry sentence meaning. Mean pooling already spreads them out a little because it averages token content.
+Before training, the `[CLS]` similarities of all pairs lie between 0.95 and 0.98, whether the sentences are related or not. A scale that says 0.95 for everything measures nothing. Mean pooling already does a little better
+(0.33 to 0.74), because it averages the words themselves.
 
 ### Contrastive training
 
-Each batch holds 48 sentences with random topics. The loss treats every other sentence of the same topic as a positive and everything else as a negative (a supervised version of the in-batch InfoNCE loss used by SBERT-style training):
+Each batch holds 48 sentences. For every sentence, those with the same topic are friends (**positives**) and all others are strangers (**negatives**):
 
 $$
 \mathcal{L}_i = -\frac{1}{|P(i)|}\sum_{p \in P(i)} \log \frac{\exp(u_i \cdot u_p / \tau)}{\sum_{k \neq i} \exp(u_i \cdot u_k / \tau)}
 $$
+
+> **In plain words:** for sentence $i$, what share of the total similarity goes to its friends $P(i)$? Make that share large. The **temperature** $\tau$ sets how strict the comparison is: a small $\tau$ makes even small differences in
+> similarity count a lot.
 
 ```python
 opt = torch.optim.Adam(model.parameters(), lr=2e-3)
@@ -156,11 +161,14 @@ similarity matrix after training (mean pooling):
  [0.03 0.23 0.89 0.07 1.  ]]
 ```
 
-Sentences 0, 1, 3 (finance) now have cosine 0.91-0.94 with each other and only 0.02-0.23 with sentences 2 and 4 (pets), which are close to each other (0.89). The tiny model has never seen those exact sentences.
+Now the matrix has structure. The finance sentences (0, 1, 3) score 0.91–0.94 with each other and at most 0.23 with the pet sentences (2 and 4), which score 0.89 with each other. The model never saw these exact sentences
+in training.
+
+The loss stays near 1.6 instead of going to 0, and that's expected: each sentence has several friends in the batch, and they have to share the probability.
 
 ## Embedding and normalising a batch
 
-`SentenceTransformer.encode(...)` in the `sentence-transformers` library wraps tokenize + encode + pool + normalize. Our `embed` does the same, so `embed(texts)` plays the role of `model.encode(texts, normalize_embeddings=True)`:
+In the `sentence-transformers` library, one call does it all: tokenize, encode, pool, and scale to length 1. Our `embed(texts)` plays the role of `model.encode(texts, normalize_embeddings=True)`:
 
 ```python
 embeddings = model.embed(docs).detach().numpy()
@@ -173,10 +181,11 @@ Shape: (10, 48)
 unit norms: True
 ```
 
+Ten sentences became ten vectors of 48 numbers, each of length 1.
+
 ## Semantic Search
 
-Given a query, rank documents by cosine similarity. With normalized vectors, cosine similarity
-is just the dot product:
+**Semantic search** ranks documents by meaning, not by shared words. Embed the query, compare it with every document, sort. Since all vectors have length 1, the cosine similarity is the plain dot product:
 
 ```python
 query = "how do neural networks learn?"
@@ -197,12 +206,13 @@ Top 3 matches:
   3. [0.9371] Gradient descent minimizes the loss function.
 ```
 
-The top three are all machine-learning documents; the exact order among them is not meaningful with a model this small.
+All three hits are about machine learning. Don't read anything into their exact order with a model this small.
 
 ## Approximate Nearest Neighbours (FAISS-style)
 
-Brute-force cosine search is $O(N \cdot d)$ per query — fine for thousands of docs, slow for
-millions. FAISS (Facebook AI Similarity Search) builds an index for sub-linear lookup. FAISS is not installed here, so we implement the two ideas it offers in NumPy: an exact flat inner-product index, and an IVF index that clusters vectors with k-means and only scans the `nprobe` closest clusters.
+Comparing the query with every document is fine for thousands and slow for hundreds of millions. **Approximate nearest neighbour** search skips most of the comparisons and accepts that it will now and then miss a result.
+
+FAISS is the best-known library for it. It isn't installed here, so you write its two basic ideas in NumPy: an exact search (**flat** index), and **IVF**, which groups the vectors into clusters and searches only the nearest ones.
 
 ```python
 class FlatIP:
@@ -229,7 +239,7 @@ Flat top-3:
   [0.9371] Gradient descent minimizes the loss function.
 ```
 
-For larger corpora use an inverted file (IVF): cluster first, search within the closest clusters.
+> **Picture it:** looking for a novel in a library. You don't check every shelf; you walk to "fiction" and look there. The risk is that the book stands under "travel". `nprobe` is the number of sections you are willing to check.
 
 ```python
 class IVFFlat:
@@ -266,12 +276,13 @@ nprobe=4: scanned 10/10 vectors, results [7, 1, 6]
 exact results:    [7, 1, 6]
 ```
 
-`nprobe` is the accuracy-versus-speed knob: more cells scanned means more vectors compared (cost) and a better chance of matching the exact answer. At `nprobe=nlist` it is exact. On this 10-vector toy even `nprobe=1` already returns the exact top 3, because the query's nearest neighbours happen to fall in one cluster; on millions of vectors the trade-off is real.
+With `nprobe=1` the index looked at 4 of the 10 vectors and still found the exact top 3. That was luck: all three neighbours sit in one cluster. With `nprobe=4`, all clusters, the search is always exact. On millions of vectors you
+measure how many true neighbours you lose and choose `nprobe` accordingly.
 
 ## MTEB and Model Selection
 
-The MTEB (Massive Text Embedding Benchmark) leaderboard at hf.co/spaces/mteb/leaderboard
-benchmarks models across 56 tasks (retrieval, clustering, STS, classification). Key models (scores are approximate and change as the leaderboard updates):
+Which model should you use? **MTEB** (Massive Text Embedding Benchmark) compares embedding models on dozens of tasks: search, clustering, similarity, classification. The scores below are approximate, and the leaderboard at
+hf.co/spaces/mteb/leaderboard changes all the time, so look there before you choose.
 
 | Model | Dim | MTEB avg | Notes |
 |---|---|---|---|
@@ -281,7 +292,17 @@ benchmarks models across 56 tasks (retrieval, clustering, STS, classification). 
 | `LaBSE` | 768 | — | 109 languages including Bengali |
 | `paraphrase-multilingual-mpnet-base-v2` | 768 | — | 50+ languages |
 
-For multilingual work (Bengali, Arabic, etc.) use `LaBSE` or `paraphrase-multilingual-mpnet-base-v2`.
+For Bengali, Arabic and other languages, start with `LaBSE` or `paraphrase-multilingual-mpnet-base-v2`, then test on your own data.
+
+> **Watch out:** many embedding models expect a prefix, such as `query: ` and `passage: ` for the E5 family. Leave it out and you get no error, only worse results. It's in the model card.
+
+## Recap in plain words
+
+- A sentence embedding is one vector per sentence. Raw BERT vectors are bad at it, because nobody trained them for it.
+- Contrastive training pulls matching sentences together and pushes the others apart.
+- Mean pooling averages the real tokens and skips the padding.
+- Semantic search is: embed, take dot products, sort.
+- For huge collections, search only the nearest clusters. More clusters means better results and more work.
 
 ## Try it Yourself
 
@@ -308,13 +329,16 @@ for i in range(len(sentences)):
 [0.066] 'Financial markets fell sharply' <-> 'The kitten napped on the lapto'
 ```
 
-Notice that sentences from the same topic cluster together (cosine 0.89-0.94) while unrelated ones are near zero (0.02-0.23). Real models give less extreme numbers for related sentences (typically 0.5-0.8) because their training pairs are far more varied than our topic bags. Try your own sentences, but remember words outside the toy vocabulary map to `[UNK]`.
+Pairs from the same topic score 0.89–0.94, unrelated pairs 0.02–0.23. Real models are less extreme: related sentences often get 0.5–0.8, and unrelated ones are rarely near 0. So don't copy a threshold from one model to another. Try your
+own sentences, but words outside the toy vocabulary become `[UNK]`.
 
 ## Exercise
 
 Build a small semantic FAQ retrieval system: given 8 FAQ questions and a user query,
 return the top-2 most relevant FAQs. The FAQs should include at least two clusters of related
 questions (e.g., billing questions, technical support questions). Use the encoder trained above.
+
+> **Hint:** embed the FAQs once and the query once. One matrix product gives all the scores, and `np.argsort(-scores)[:2]` picks the best two.
 
 <details>
 <summary>Solution</summary>
