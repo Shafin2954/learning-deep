@@ -7,32 +7,44 @@ order: 11
 
 ## Online Actor-Critic
 
-REINFORCE waits for the episode to end before updating. Actor-critic methods update at every
-step: the **critic** $V_w(s)$ provides a bootstrapped estimate of the advantage, replacing
-the Monte Carlo return $G_t$ with a TD signal.
+REINFORCE plays a whole episode before it learns anything. It would be better to have a coach at your side who says after every
+move whether it was better or worse than expected.
+
+That is an **actor-critic** method. The **actor** is the policy $\pi_\theta$, which chooses the moves. The **critic** $V_w(s)$ is a
+value estimate, which judges them. The critic's judgement replaces the full return $G_t$ with a one-step TD signal (ch. 6).
+
+> **Picture it:** an actor on stage and a critic in the front row. The critic can't act, and the actor can't see their own
+> performance. Both improve: the actor by listening, the critic by comparing predictions with what the audience really does.
 
 One-step actor-critic:
 - **Critic update**: $w \leftarrow w + \alpha_w \delta_t \nabla_w V_w(S_t)$, where $\delta_t = R_{t+1} + \gamma V_w(S_{t+1}) - V_w(S_t)$.
 - **Actor update**: $\theta \leftarrow \theta + \alpha_\theta \delta_t \nabla_\theta \log \pi_\theta(A_t|S_t)$.
 
-The TD error $\delta_t$ is an unbiased estimate of the advantage $A_t = Q(s,a) - V(s)$
-under the current policy. Using it in the actor update reduces variance vs MC returns without
-introducing bias (relative to the true gradient, which uses $Q$).
+> **In plain words:** $\delta_t$ is "what happened, plus how the future looks now, minus what I expected". Positive means a
+> pleasant surprise, so make that action likelier. The critic uses the same number to correct its expectation.
+
+If the critic were perfect ($V_w = V^\pi$), $\delta_t$ would be an unbiased estimate of the advantage $Q(s,a) - V(s)$. A real
+critic is still learning, so its mistakes leak into the actor's updates. That is the trade: much less noise than waiting for
+the full return, in exchange for some bias.
 
 ## A2C: Synchronous Advantage Actor-Critic
 
-A2C runs multiple environments in parallel (synchronous workers), averages their gradients,
-then updates once. This reduces variance further: the gradient estimate is based on $N$
-independent trajectories instead of 1.
+One player gives you one story at a time. Ask eight players to play at once and average what they learned, and the luck
+partly cancels out. **A2C** (advantage actor-critic) does this: several copies of the environment run in step, and their
+gradients are averaged into one update.
 
-The advantage estimator at step $t$ (for a rollout of length $T$):
+The advantage is estimated from a short stretch of $T$ steps (a **rollout**): use the real rewards you saw, then let the
+critic fill in the rest.
 
 $$
 \hat{A}_t = R_{t+1} + \gamma R_{t+2} + \cdots + \gamma^{T-t} V_w(S_{T}) - V_w(S_t)
 $$
 
-No `gymnasium` is required: the block below re-implements CartPole's physics in numpy behind the
-same `reset`/`step` interface, so the training loops are what you would write for `gym.make("CartPole-v1")`.
+> **In plain words:** add up the discounted rewards until the end of the rollout, add the critic's opinion of where you ended
+> up, and subtract the critic's opinion of where you started.
+
+As in ch. 10, the block below re-implements CartPole in numpy, with the same `reset`/`step` interface as
+`gym.make("CartPole-v1")`. To keep it short it uses one environment instead of many.
 
 ```python
 import torch
@@ -142,40 +154,50 @@ Update  800 (25632 steps): episodes=567  avg(last 20 eps)=105
 Update  939 (30080 steps): episodes=604  avg(last 20 eps)=122
 ```
 
-With one environment and 32-step rollouts the 20-episode average climbs from about 20 to about 120 over
-30,000 steps. That is clearly learning but nowhere near solved (500): one synchronous worker gives noisy
-gradients, which is exactly why A2C uses many parallel environments. Expect the curve to wobble
-from run to run.
+The average climbs from about 20 to about 120 over 30,000 steps. It is learning, but slowly and far from the maximum of 500.
+One environment gives noisy gradients, which is the reason A2C normally uses many.
 
 ## PPO: Proximal Policy Optimisation
 
-A2C takes a gradient step in the direction that increases returns — but large steps can
-collapse the policy. PPO constrains the policy update by clipping the probability ratio.
+Policies are fragile. One step that is too big can wreck a good policy, and then it collects bad data, and learning from bad
+data makes it worse. **PPO** (proximal policy optimisation) adds a speed limit: improve, but don't move far from the policy
+that collected the data.
 
-Define the ratio $r_t(\theta) = \pi_\theta(a_t|s_t) / \pi_{\theta_{\text{old}}}(a_t|s_t)$.
-The clipped surrogate objective:
+Measure how far you moved with the ratio $r_t(\theta) = \pi_\theta(a_t|s_t) / \pi_{\theta_{\text{old}}}(a_t|s_t)$: is this
+action now more likely (above 1) or less likely (below 1) than when it was taken? Then cap how much you can gain from moving
+it:
 
 $$
 L^{CLIP}(\theta) = \mathbb{E}_t\!\left[\min\!\left(r_t(\theta)\hat{A}_t,\; \text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon)\hat{A}_t\right)\right]
 $$
 
-If the advantage is positive (action was better than average): clip prevents $r_t$ from
-exceeding $1+\epsilon$, capping the benefit of taking the same good action again.
-If the advantage is negative: clip prevents $r_t$ from going below $1-\epsilon$, capping
-the cost of taking the bad action.
+> **In plain words:** with $\epsilon = 0.2$, once an action's probability has moved 20% in the good direction, moving it
+> further earns nothing, so the gradient for that action becomes zero.
 
-The resulting updates are bounded — PPO can't take a step so large that it breaks the policy.
+- **Good action** (positive advantage): you want the ratio to go up. Past $1+\epsilon$ there is no further reward for raising
+  it.
+- **Bad action** (negative advantage): you want the ratio to go down. Past $1-\epsilon$ there is no further reward for lowering
+  it.
+- The `min` makes this one-sided: if a step moved an action the *wrong* way, the full penalty still applies, so mistakes can
+  be undone.
+
+This is a brake, not a wall. It removes the reason to keep pushing, but nothing forbids the policy from overshooting, so
+implementations also watch the average change (the KL divergence) and stop early if it gets large. Because of the brake you
+can reuse one rollout for several rounds of updates, which plain policy gradients can't do safely.
 
 ### Generalised Advantage Estimation (GAE)
 
-GAE interpolates between TD(0) and MC advantage estimates using $\lambda$:
+You met this trade-off in ch. 7: trust the critic after one step (steady but possibly wrong) or wait for the real rewards
+(right on average but noisy)? **GAE** blends all the options with one dial, $\lambda$, exactly as TD($\lambda$) did for values:
 
 $$
 \hat{A}_t^{GAE} = \sum_{l=0}^{T-t} (\gamma\lambda)^l \delta_{t+l}, \quad \delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)
 $$
 
-At $\lambda=0$: one-step TD advantage (low variance, high bias). At $\lambda=1$: MC advantage
-(low bias, high variance). In practice $\lambda \in [0.9, 0.97]$ works well.
+> **In plain words:** add up all the future surprises, each one counting $\gamma\lambda$ times less than the one before.
+
+At $\lambda=0$ only the next surprise counts (low variance, high bias). At $\lambda=1$ all of them count and you are back to
+Monte Carlo (low bias, high variance). Values from 0.9 to 0.97 usually work well.
 
 ```python
 class PPONet(nn.Module):
@@ -190,13 +212,14 @@ class PPONet(nn.Module):
 
 env = CartPole(seed=1)
 net = PPONet(4, 2)
-optimizer = optim.Adam(net.parameters(), lr=1e-3)
+optimizer = optim.Adam(net.parameters(), lr=3e-4)
 
 # PPO hyperparameters
 gamma, lam = 0.99, 0.95
 clip_eps = 0.2
-n_epochs = 8
-n_steps  = 256  # rollout length
+n_epochs = 10
+minibatch = 64
+n_steps  = 512  # rollout length
 
 ep_rewards = []
 obs, _ = env.reset()   # the environment persists across rollouts
@@ -246,49 +269,60 @@ for iteration in range(100):
 
     # PPO update
     for _ in range(n_epochs):
-        dist, values = net(obs_t)
-        new_logp = dist.log_prob(act_t)
-        ratio = (new_logp - logp_t).exp()
-        surr1 = ratio * adv_t
-        surr2 = ratio.clamp(1-clip_eps, 1+clip_eps) * adv_t
-        actor_loss  = -torch.min(surr1, surr2).mean()
-        critic_loss = nn.MSELoss()(values, ret_t)
-        entropy     = dist.entropy().mean()
-        loss = actor_loss + 0.5 * critic_loss - 0.01 * entropy
-        optimizer.zero_grad()
-        loss.backward()
-        nn.utils.clip_grad_norm_(net.parameters(), 0.5)
-        optimizer.step()
+        for mb in torch.randperm(n_steps).split(minibatch):
+            dist, values = net(obs_t[mb])
+            new_logp = dist.log_prob(act_t[mb])
+            ratio = (new_logp - logp_t[mb]).exp()
+            surr1 = ratio * adv_t[mb]
+            surr2 = ratio.clamp(1-clip_eps, 1+clip_eps) * adv_t[mb]
+            actor_loss  = -torch.min(surr1, surr2).mean()
+            critic_loss = nn.MSELoss()(values, ret_t[mb])
+            entropy     = dist.entropy().mean()
+            loss = actor_loss + 0.5 * critic_loss - 0.01 * entropy
+            optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+            optimizer.step()
 
-    if iteration % 20 == 0 and ep_rewards:
+    if iteration % 20 == 0 or iteration == 99:
         print(f"Iter {iteration:3d}: avg reward (last 10 eps) = {np.mean(ep_rewards[-10:]):.0f}")
 
 ```
 
 ```output
-Iter   0: avg reward (last 10 eps) = 20
-Iter  20: avg reward (last 10 eps) = 86
-Iter  40: avg reward (last 10 eps) = 108
-Iter  60: avg reward (last 10 eps) = 102
-Iter  80: avg reward (last 10 eps) = 105
+Iter   0: avg reward (last 10 eps) = 24
+Iter  20: avg reward (last 10 eps) = 115
+Iter  40: avg reward (last 10 eps) = 138
+Iter  60: avg reward (last 10 eps) = 326
+Iter  80: avg reward (last 10 eps) = 364
+Iter  99: avg reward (last 10 eps) = 425
 ```
 
-In this budget (100 iterations of 256 steps, about 25,000 environment steps) PPO's 10-episode average
-rises quickly from about 20 to above 100 within 20 to 40 iterations, then plateaus near 100 rather than
-reaching the 500 cap; a bigger budget, a larger rollout, or tuned hyperparameters would be needed for
-that. The point to take away is the mechanism: the clipped ratio lets you take 8 gradient epochs on
-the same rollout without the policy being pushed arbitrarily far from the one that collected the data.
+The average climbs from 24 to 425 out of 500 in 100 rounds of 512 steps (about 51,000 environment steps). After a similar 25,000 steps
+(iteration 50) PPO is already well past what the actor-critic above managed in 30,000. The difference is reuse: every rollout is cut
+into minibatches of 64 and passed over 10 times, which gives 80 updates per rollout instead of one. The clipping is what makes that
+reuse safe.
+
+## Recap in plain words
+
+- The actor chooses, the critic judges. The critic's surprise after each step tells the actor what to do more or less of.
+- Using the critic instead of the full return means less noise but some bias, because the critic is still learning.
+- Many environments side by side make the averaged update steadier (A2C).
+- PPO removes the incentive to move an action's probability more than about 20% away from the policy that collected the data.
+- That brake lets PPO learn from the same data several times, which makes it efficient and fairly forgiving. It is why PPO is
+  the usual first choice.
+- GAE is a dial between "trust the critic" and "wait and see".
 
 ## Try it Yourself
 
 ```python
 # PPO as a function, so we can vary GAE lambda and the entropy coefficient.
 # (Reuses CartPole and PPONet from earlier on this page.)
-def ppo(lam=0.95, ent_coef=lambda it, n: 0.01, iters=40, seed=0, n_steps=256, gamma=0.99, clip_eps=0.2):
+def ppo(lam=0.95, ent_coef=lambda it, n: 0.01, iters=25, seed=0, n_steps=512, gamma=0.99, clip_eps=0.2):
     torch.manual_seed(seed)
     env = CartPole(seed=seed)
     net = PPONet(4, 2)
-    opt = optim.Adam(net.parameters(), lr=1e-3)
+    opt = optim.Adam(net.parameters(), lr=3e-4)
     ep_rewards, curve = [], []
     obs, _ = env.reset()
     ep_r = 0.0
@@ -316,32 +350,31 @@ def ppo(lam=0.95, ent_coef=lambda it, n: 0.01, iters=40, seed=0, n_steps=256, ga
         adv = torch.FloatTensor(adv)
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
         O, A, LP = torch.FloatTensor(np.array(O)), torch.LongTensor(A), torch.FloatTensor(LP)
-        for _ in range(8):
-            dist, vals = net(O)
-            ratio = (dist.log_prob(A) - LP).exp()
-            actor = -torch.min(ratio * adv, ratio.clamp(1 - clip_eps, 1 + clip_eps) * adv).mean()
-            loss = actor + 0.5 * nn.MSELoss()(vals, ret) - ent_coef(it, iters) * dist.entropy().mean()
-            opt.zero_grad(); loss.backward()
-            nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
+        for _ in range(10):
+            for mb in torch.randperm(n_steps).split(64):
+                dist, vals = net(O[mb])
+                ratio = (dist.log_prob(A[mb]) - LP[mb]).exp()
+                actor = -torch.min(ratio * adv[mb], ratio.clamp(1 - clip_eps, 1 + clip_eps) * adv[mb]).mean()
+                loss = actor + 0.5 * nn.MSELoss()(vals, ret[mb]) - ent_coef(it, iters) * dist.entropy().mean()
+                opt.zero_grad(); loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
         curve.append(np.mean(ep_rewards[-10:]) if ep_rewards else 0.0)
     return curve
 
 for lam in (0.0, 0.95, 1.0):
-    curve = ppo(lam=lam)
-    print(f"GAE lambda={lam:4.2f}: avg reward (last 10 eps) at iter 20 = {curve[20]:5.1f}, at iter 39 = {curve[-1]:5.1f}")
+    ends = [ppo(lam=lam, seed=seed)[-1] for seed in range(2)]
+    print(f"GAE lambda={lam:4.2f}: final avg reward per seed = {np.round(ends)}, mean = {np.mean(ends):.0f}")
 ```
 
 ```output
-GAE lambda=0.00: avg reward (last 10 eps) at iter 20 =  59.0, at iter 39 = 158.7
-GAE lambda=0.95: avg reward (last 10 eps) at iter 20 =  68.1, at iter 39 =  84.4
-GAE lambda=1.00: avg reward (last 10 eps) at iter 20 =  26.5, at iter 39 =  62.0
+GAE lambda=0.00: final avg reward per seed = [156. 137.], mean = 147
+GAE lambda=0.95: final avg reward per seed = [127. 112.], mean = 120
+GAE lambda=1.00: final avg reward per seed = [92. 93.], mean = 92
 ```
 
-Here $\lambda=0$ (one-step TD advantage) happened to learn fastest on this seed, ahead of
-$\lambda=0.95$ and $1$, which is the opposite of the usual rule of thumb that intermediate $\lambda$ wins.
-That is the nature of a single seed over 40 iterations: low-variance, biased advantages pay off early
-when the critic is learning quickly. Try other values of `lam`, more `iters`, or more seeds, and look
-for large, consistent gaps rather than small ones.
+On this small budget $\lambda=0$ comes out ahead (147), then 0.95 (120), then 1 (92). That is not the usual ranking: in most published
+experiments a value around 0.95 wins. CartPole is easy for the critic, so trusting it completely costs little here, and the noisy
+$\lambda=1$ suffers most. Two seeds are too few for firm conclusions. Raise `iters`, or add seeds, before you believe a small gap.
 
 ## Exercise
 
@@ -349,6 +382,9 @@ Add an **entropy schedule** to PPO: start with entropy coefficient 0.05 and deca
 over training. This encourages exploration early and exploitation later. Using the `ppo` function
 above, compare the first iteration at which the 10-episode average reaches 100 against a fixed
 entropy coefficient of 0.01, over 2 seeds.
+
+> **Hint:** `ppo` already accepts `ent_coef` as a function of the iteration and the total number of iterations. A straight line
+> from 0.05 down to a floor of 0.001 is one `max(...)` expression.
 
 <details>
 <summary>Solution</summary>
@@ -362,16 +398,14 @@ schedule = lambda it, n: max(0.001, 0.05 * (1 - it / n))
 fixed    = lambda it, n: 0.01
 
 for name, fn in [("fixed 0.01", fixed), ("schedule 0.05 -> 0.001", schedule)]:
-    firsts = [first_iter_reaching(ppo(ent_coef=fn, iters=40, seed=seed)) for seed in range(2)]
+    firsts = [first_iter_reaching(ppo(ent_coef=fn, seed=seed)) for seed in range(2)]
     print(f"{name:24s}: first iteration with avg >= 100 per seed = {firsts}")
 ```
 
 ```output
-fixed 0.01              : first iteration with avg >= 100 per seed = [None, None]
-schedule 0.05 -> 0.001  : first iteration with avg >= 100 per seed = [None, 36]
+fixed 0.01              : first iteration with avg >= 100 per seed = [12, 7]
+schedule 0.05 -> 0.001  : first iteration with avg >= 100 per seed = [9, 7]
 ```
 
-Read the result with care: two seeds is too few to separate the two settings unless the gap is
-large. The idea is that a large early entropy bonus keeps the policy stochastic while the critic is
-still poor, and the decay lets it sharpen later; whether that wins depends on the task and seed.
-</details>
+The schedule reaches 100 slightly earlier on one seed (iteration 9 against 12) and ties on the other. Two seeds are too few to call that a
+win. The idea behind the schedule is sound, though: be adventurous while the critic is still poor, and settle down once it can be trusted.

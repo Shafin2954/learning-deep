@@ -2,11 +2,12 @@
 """Run every ```python block of a chapter in one shared namespace (like the page's
 kernel session) and write the literal stdout into the ```output block that follows it.
 
-    python3 tools/fill_outputs.py courses/<slug>/NN-chapter.mdx [--check]
+    python3 tools/fill_outputs.py courses/<slug>/NN-chapter.mdx [--check | --missing]
 
 - A ```python block with no ```output after it gets one inserted.
 - Blocks run top to bottom, including solution blocks inside <details>.
 - Any exception aborts without writing, and prints which block failed.
+- --missing: only insert missing output blocks; leave the recorded ones as they are.
 - --check: run and report blocks whose recorded output differs, without writing.
 """
 import contextlib
@@ -43,6 +44,7 @@ def parse(lines):
 def main():
     path = sys.argv[1]
     check = "--check" in sys.argv
+    missing = "--missing" in sys.argv
     text = open(path, encoding="utf-8").read()
     lines = text.split("\n")
     blocks = parse(lines)
@@ -81,6 +83,8 @@ def main():
                 print(f"MISMATCH after python block ending line {e + 1}")
         print(f"{bad} mismatching output blocks")
         sys.exit(1 if bad else 0)
+    if missing:
+        edits = [x for x in edits if x[1] is None and x[2].strip()]
     for e, nxt, out in reversed(edits):
         new = ["```output"] + out.split("\n") + ["```"]
         if nxt:

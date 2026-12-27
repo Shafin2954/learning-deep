@@ -7,30 +7,40 @@ order: 12
 
 ## Continuous Action Spaces
 
-Robotic joints, vehicle throttle, financial portfolio weights — many real problems have
-continuous action spaces. Q-learning's $\arg\max_a Q(s,a)$ can't be computed analytically
-when $a \in \mathbb{R}^n$.
+A game controller has a few buttons. A steering wheel has infinitely many positions. Robot joints, throttles and portfolio
+weights are like the steering wheel: the action is a number, not a choice from a list. This is **continuous control**.
 
-Three solutions emerged:
-- **DDPG** (2015): deterministic actor + critic, Ornstein-Uhlenbeck noise for exploration.
-- **TD3** (2018): fixes DDPG's overestimation and instability with three targeted fixes.
-- **SAC** (2018): entropy-maximisation objective, stochastic actor, automatic temperature.
+DQN can't handle it. It picks the best action by comparing the values of all actions, and you can't list all the positions of
+a steering wheel. Finding $\arg\max_a Q(s,a)$ would mean solving an optimisation problem at every step.
+
+Three algorithms solve this, each building on the one before:
+- **DDPG** (2015): a second network learns to output the best action directly.
+- **TD3** (2018): DDPG with three repairs for its instability.
+- **SAC** (2018): a random policy that is paid for keeping its options open.
 
 ## DDPG: Deterministic Policy Gradient
 
-DDPG adapts DQN to continuous actions by maintaining a **deterministic actor** $\mu_\theta(s)$
-that directly outputs the action, and a **critic** $Q_\phi(s,a)$ that evaluates it.
+Let one network learn how good an action is, and train a second one to find the action the first one likes best. The second
+network answers "where is the maximum?" in a single pass, so you never have to search.
+
+The **actor** $\mu_\theta(s)$ outputs one action. It is **deterministic**: the same state always gives the same action. The
+**critic** $Q_\phi(s,a)$ scores it, exactly as in DQN.
 
 - **Critic update**: minimise $\mathcal{L} = (r + \gamma Q_{\phi^-}(s', \mu_{\theta^-}(s')) - Q_\phi(s,a))^2$.
 - **Actor update**: maximise $Q_\phi(s, \mu_\theta(s))$ via the deterministic policy gradient:
   $\nabla_\theta J \approx \nabla_a Q_\phi(s,a)|_{a=\mu_\theta(s)} \nabla_\theta \mu_\theta(s)$.
 
-Exploration uses **Ornstein-Uhlenbeck noise**: a temporally correlated noise process that
-stays near zero on average but produces smooth exploration trajectories.
+> **In plain words:** the actor asks the critic, "if I turned the wheel slightly more to the left, would you like it better?",
+> and moves that way. $\nabla_a Q$ is the critic's answer, and $\nabla_\theta \mu_\theta$ says how to change the actor's weights
+> to follow it.
 
-No `gymnasium` is required: the first block re-implements Pendulum's physics (a dozen lines of numpy)
-behind the same `reset`/`step` interface. The networks are smaller and the runs shorter than in
-a research setting so each block finishes in well under a minute on a CPU.
+A deterministic actor never tries anything new by itself, so you add noise to its actions while training. DDPG used
+**Ornstein-Uhlenbeck noise**, which drifts smoothly instead of jumping at every step, so the arm swings instead of
+trembling. (Later work found that plain Gaussian noise does equally well.)
+
+The task is **Pendulum**: swing a pole upright and hold it there with a weak motor. The reward is always negative (a cost for
+being away from vertical), so closer to 0 is better. The block below re-implements its physics in numpy behind the usual
+`reset`/`step` interface, with small networks and a short run.
 
 ```python
 import torch
@@ -152,38 +162,47 @@ Episode  40: reward= -117.0  avg(last 10)=-128.9
 Episode  49: reward= -233.0  avg(last 10)=-202.1
 ```
 
-Pendulum return starts near $-1200$ to $-1500$ per episode (the pole hangs down and is swung around). The 10-episode average first drops below $-200$ around episode 30 and reaches about $-129$ at episode 40, but slips back to about $-200$ by episode 49: DDPG on this short budget is competent but not stable.
+The return starts around $-1200$ to $-1500$ per episode, which is a pole hanging and swinging about. By episode 30 the
+10-episode average is $-139.7$: the pole goes up and mostly stays up. Then it slips back to $-202.1$ by episode 49. That
+wobble after success is typical of DDPG, and it is the problem TD3 was built to fix.
+
+> **Watch out:** `soft_update` moves the target networks 0.5% of the way towards the online ones at *every* step, instead of
+> copying everything now and then as DQN did. If you set `tau` near 1, the targets move with every update and you lose the
+> protection.
 
 ## TD3: Three Targeted Fixes
 
-DDPG suffers from Q-value overestimation (just like DQN), policy instability when the critic
-is inaccurate, and noisy gradients. TD3 fixes these with three changes:
+The actor is trained to find whatever the critic rates highly, including the critic's *mistakes*. If the critic wrongly thinks
+some odd action is wonderful, the actor will find it and exploit it. TD3 ("twin delayed DDPG") makes that harder in three
+ways.
 
 ### Fix 1: Twin Critics
 
-Train two critics $Q_{\phi_1}$, $Q_{\phi_2}$ and use the minimum as the target:
+Ask two judges and believe the more pessimistic one. Train two critics $Q_{\phi_1}$, $Q_{\phi_2}$, and use the smaller value in
+the target:
 
 $$
 y = r + \gamma \min_{i=1,2} Q_{\phi_i^-}(s', \pi_{\theta^-}(s') + \epsilon)
 $$
 
-The minimum discourages overestimation.
+A lucky overestimate now has to appear in both critics at once to do any damage. The result is a little too low instead of
+too high, and that is safer: the actor avoids undervalued actions, whereas it chases overvalued ones.
 
 ### Fix 2: Delayed Actor Updates
 
-Update the actor (and targets) every $d$ critic steps (typically $d=2$). This lets the
-critic stabilise before the actor chases it.
+Let the judges make up their minds before the actor reacts. Update the actor and the target networks only once every $d$
+critic updates (typically $d=2$).
 
 ### Fix 3: Target Policy Smoothing
 
-Add clipped noise to the target action:
+Similar actions should have similar values. So evaluate the next action with a little noise added, never more than $c$ in
+either direction:
 
 $$
 \tilde{a} = \pi_{\theta^-}(s') + \text{clip}(\mathcal{N}(0,\sigma), -c, c)
 $$
 
-This prevents the actor from exploiting sharp peaks in the critic and acts as a form of
-regularisation.
+This blurs the critic slightly. A narrow false peak disappears when you average around it, while a broad real peak survives.
 
 ```python
 # The TD3 target computed on the last DDPG minibatch (s, ac, rw, ns, d from above).
@@ -206,28 +225,38 @@ mean Q1=-81.13  mean Q2=-0.13  mean min(Q1,Q2)=-81.13
 TD3 target <= single-critic target on every sample: True
 ```
 
-(The second critic here is untrained and its estimates are near 0, so the minimum is mostly Q1; in real TD3 both critics are trained on the same data.) Taking the minimum of two estimates can only lower the target, which is how TD3 counteracts the
-upward bias that comes from maximising over noisy Q-values. (Fix 2, the delayed actor update, is a
-one-line `if step % 2 == 0:` in the training loop; see below.)
+The second critic here has never been trained, so its values sit near 0 and the minimum is always the first critic's
+$-81.13$. In real TD3 both are trained on the same data and trade places. The last line is the point that holds in general:
+taking the minimum can only lower the target, which pushes against the upward bias. (Fix 2 is a single
+`if step % 2 == 0:` in the training loop; see the Try it section.)
 
 ## SAC: Soft Actor-Critic
 
-SAC adds entropy to the objective: maximise reward *plus* entropy of the policy at every step:
+SAC changes the goal itself: get reward, *and* stay as unpredictable as you can while doing it. If two ways of doing the task
+are equally good, keep both instead of committing to one.
+
+"Unpredictable" is measured by the **entropy** $H$ of the policy (ch. 10), and the goal becomes reward plus entropy at every
+step:
 
 $$
 J(\pi) = \sum_t \mathbb{E}_{(s_t,a_t)\sim\rho_\pi}\bigl[r(s_t,a_t) + \alpha H(\pi(\cdot|s_t))\bigr]
 $$
 
-The temperature $\alpha$ controls the exploration-exploitation trade-off. SAC adjusts $\alpha$
-automatically to maintain a target entropy level $\bar{H}$ (typically $-\dim(A)$):
+> **In plain words:** at every step you earn the normal reward plus a bonus for keeping your options open. The
+> **temperature** $\alpha$ sets how big the bonus is: high means adventurous, zero means ordinary reinforcement learning.
+
+A good value of $\alpha$ depends on the scale of the rewards, so SAC tunes it by itself. You choose a target entropy $\bar{H}$
+(typically $-\dim(A)$, minus the number of action dimensions), and $\alpha$ rises when the policy is less random than that and
+falls when it is more random:
 
 $$
-\alpha \leftarrow \alpha - \eta \nabla_\alpha \mathbb{E}_{a \sim \pi}[-\log\pi(a|s) - \bar{H}]
+\alpha \leftarrow \alpha - \eta \nabla_\alpha \mathbb{E}_{a \sim \pi}\bigl[\alpha\,(-\log\pi(a|s) - \bar{H})\bigr]
 $$
 
-SAC uses a **stochastic actor** that outputs a Gaussian distribution $\mathcal{N}(\mu(s), \sigma(s))$
-and samples actions with the reparameterisation trick (like VAE). This gives exact gradient
-flow through the action sample.
+The actor is **stochastic**: it outputs the mean and spread of a Gaussian $\mathcal{N}(\mu(s), \sigma(s))$, and the action is
+sampled from it. To send gradients through a random sample, write it as $\mu + \sigma \cdot \varepsilon$ with $\varepsilon$ drawn
+separately. The randomness is then an input, and the path from $\mu$ and $\sigma$ to the action is ordinary arithmetic. This is
+the **reparameterisation trick**, the same one a VAE uses.
 
 ```python
 class SACActorNet(nn.Module):
@@ -264,6 +293,11 @@ log_prob: shape (1000,), mean -0.626
 entropy estimate -E[log_prob] = 0.626; target entropy = -dim(A) = -1
 ```
 
+All 1000 actions lie strictly between $-1$ and 1: the `tanh` squashes whatever the Gaussian produced into the allowed range
+(multiply by `max_action` to get torques). Squashing changes the probabilities, which is what the
+`- torch.log(1 - a.pow(2) + 1e-6)` line corrects. The entropy is 0.626, well above the target of $-1$, so automatic tuning would
+turn $\alpha$ down.
+
 ### Why SAC is the Default
 
 | | DDPG | TD3 | SAC |
@@ -272,12 +306,21 @@ entropy estimate -E[log_prob] = 0.626; target entropy = -dim(A) = -1
 | Exploration | OU noise (manual) | Target noise (manual) | Entropy bonus (automatic) |
 | Overestimation fix | No | Twin critics | Twin critics |
 | Temperature | N/A | N/A | Automatically tuned |
-| Typical Pendulum reward (rough, tuned runs from the literature) | -180 | -120 | -100 to -80 |
 | Hyperparameter sensitivity | High | Medium | Low |
 
-SAC's entropy objective removes the need to tune noise parameters, and its stochastic policy
-explores naturally. On most continuous control benchmarks (HalfCheetah, Ant, Humanoid), SAC
-matches or exceeds TD3 with less tuning.
+Because the entropy bonus takes care of exploration, there is no noise schedule to tune, and one set of hyperparameters works
+on many tasks. On the usual benchmarks (HalfCheetah, Ant, Humanoid) SAC matches or beats TD3 with less tuning. That is why it
+is the common first choice when real interaction is expensive; PPO (ch. 11) is the common choice when simulation is cheap.
+
+## Recap in plain words
+
+- When actions are numbers instead of buttons, you can't compare them all, so a second network learns to output the best one.
+- DDPG: the critic scores actions, the actor climbs the critic's score. It works, but it is unstable because the actor hunts
+  down the critic's mistakes.
+- TD3: ask two critics and believe the lower one, let the critics settle before moving the actor, and blur the target a
+  little.
+- SAC: reward plus a bonus for staying unpredictable, with the size of the bonus tuned automatically.
+- All three are off-policy: they reuse old experience from a replay buffer, so they need fewer real steps than PPO.
 
 ## Try it Yourself
 
@@ -346,19 +389,9 @@ Episode  49: avg(last 10)=-266.7
 final avg(last 10): DDPG -202.1   TD3 -266.7
 ```
 
-In this short, single-seed run TD3 is *behind* DDPG at the end of 50 episodes. The delayed actor update means
-it takes half as many actor steps, so it learns later (its average was still improving quickly at the end). TD3's
-advantage is stability over long training, which this budget cannot show; try 100 episodes and several seeds.
-
-```output
-Episode   0: avg(last 10)=-1062.2
-Episode  10: avg(last 10)=-1576.2
-Episode  20: avg(last 10)=-1316.4
-Episode  30: avg(last 10)=-1015.0
-Episode  40: avg(last 10)=-842.5
-Episode  49: avg(last 10)=-266.7
-final avg(last 10): DDPG -202.1   TD3 -266.7
-```
+In this short, single-seed run TD3 finishes *behind* DDPG ($-266.7$ against $-202.1$). It takes half as many actor steps, so
+it learns later, and its average was still improving fast at the end. TD3's advantage is stability over long training, which
+50 episodes can't show. Try 100 episodes and several seeds.
 
 ## Exercise
 
@@ -372,6 +405,10 @@ $$
 where $\bar{H} = -\dim(A)$. To isolate the mechanism, hold the actor fixed (the `SACActorNet` above)
 and update only $\log\alpha$ on batches of states. Print $\alpha$ after 0, 100, 300 and 1000 steps
 and check which way it moves, given the policy's entropy relative to the target.
+
+> **Hint:** ask which way $\alpha$ *should* go before you run it. The policy's entropy is about 0.63 and the target is $-1$: it is
+> already more random than required, so should the bonus grow or shrink? Optimising $\log\alpha$ instead of $\alpha$ keeps
+> $\alpha$ positive.
 
 <details>
 <summary>Solution</summary>

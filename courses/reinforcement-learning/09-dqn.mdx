@@ -7,31 +7,36 @@ order: 9
 
 ## From Linear to Neural Q-Functions
 
-Linear function approximation with tile coding works for low-dimensional continuous spaces.
-For high-dimensional inputs — raw pixels, text, joint positions — you need neural networks.
-Replace $w^T\phi(s)$ with a neural network $Q(s,a;\theta)$ trained by stochastic gradient
-descent on a loss derived from the TD target.
+Hand-made features work when a state is two or three numbers. For a screen full of pixels nobody can write good features
+by hand, so let a neural network find them. A **deep Q-network (DQN)** takes a state and outputs one value per action.
 
-The challenge: naive neural Q-learning diverges. Three instabilities work against you:
+You replace $w^T\phi(s)$ with a network $Q(s,a;\theta)$, where $\theta$ stands for all its weights, and train it to match
+the Q-learning target.
 
-1. **Temporal correlations**: consecutive transitions are highly correlated, violating the
-   i.i.d. assumption SGD needs.
-2. **Moving targets**: the TD target $r + \gamma\max_{a'}Q(s',a';\theta)$ uses $\theta$ itself,
-   so every update shifts the target, causing oscillations.
-3. **Distribution shift**: as the policy improves, the state distribution changes, destabilising
-   training.
+Doing this directly usually fails. Three things work against you:
 
-DQN introduced two fixes for (1) and (2) that made deep RL practical.
+1. **Correlated data**: consecutive steps look almost the same. SGD (ch. 10 of Math & Optimization) needs a varied sample;
+   a thousand near-copies teach the network about one situation and make it forget the rest.
+2. **Moving targets**: the target $r + \gamma\max_{a'}Q(s',a';\theta)$ is computed with the same weights you are changing,
+   so every update also moves the goalposts.
+3. **Distribution shift**: as the policy improves, the agent sees different states, so the training data keeps changing.
+
+DQN added one fix for problem 1 and one for problem 2, and together they made deep reinforcement learning practical.
 
 ## Experience Replay
 
-Store each transition $(s, a, r, s', \text{done})$ in a **replay buffer**. At each training
-step, sample a random **minibatch** of transitions from the buffer.
+Don't learn from an experience once and throw it away. Keep a diary of the last few thousand steps, and at each training
+step study a few random pages from it. The diary is the **replay buffer**; the random pages are a **minibatch** of stored
+transitions $(s, a, r, s', \text{done})$.
 
-Benefits:
-- Breaks temporal correlations (random samples are approximately i.i.d.).
-- Each transition can be reused multiple times (data efficiency).
-- Decouples data collection from learning rate.
+> **Picture it:** revising for an exam with shuffled flashcards. If you study all of chapter 1, then all of chapter 2, you
+> forget chapter 1. Shuffling keeps everything fresh, and each card gets used many times.
+
+This buys you two things:
+- Random samples are far less correlated than consecutive ones, which is what SGD needs.
+- Each real step is reused many times, so you need fewer of them.
+
+It works only because Q-learning is **off-policy** (ch. 6): it can learn from data collected by an older version of itself.
 
 ```python
 import numpy as np
@@ -70,19 +75,29 @@ print(f"Sampled batch shapes: s={s.shape}, a={a.shape}, r={r.shape}")
 Sampled batch shapes: s=(32, 4), a=(32,), r=(32,)
 ```
 
+The buffer held 200 transitions and returned 32 random ones, already stacked into arrays: 32 states of 4 numbers each, 32
+actions, 32 rewards. This is the format a network trains on.
+
 ## Target Network
 
-The second DQN fix: maintain a **target network** $Q(s,a;\theta^-)$ with parameters $\theta^-$
-that are a frozen copy of the online network. The loss becomes:
+Imagine learning archery while the target moves every time you shoot. The second fix nails the target down for a while.
+Keep two copies of the network: the **online network** $\theta$, which learns, and the **target network** $\theta^-$, a
+frozen copy used only to compute targets. The loss becomes:
 
 $$
 \mathcal{L}(\theta) = \left(r + \gamma \max_{a'} Q(s',a';\theta^-) - Q(s,a;\theta)\right)^2
 $$
 
-Every $C$ steps, copy $\theta \rightarrow \theta^-$. This stabilises the target for $C$ steps,
-preventing the moving-target oscillation.
+> **In plain words:** take the reward you got, add the discounted value of the best next action *according to the frozen
+> copy*, and compare with what the online network predicted. Square the difference.
+
+Every so often (every $C$ steps, or here every 10 episodes) copy $\theta$ into $\theta^-$ and carry on. Between copies, the
+network is solving an ordinary regression problem with fixed answers.
 
 ## DQN on CartPole
+
+**CartPole** is a pole balanced on a cart. Push left or right; you get $+1$ for every step the pole stays up, to a maximum of
+500. Four numbers describe the state: cart position and speed, pole angle and angular speed.
 
 No `gymnasium` is needed here: the block below re-implements CartPole's physics in numpy behind the
 same `reset`/`step` interface, so the training loop is exactly what you would write for `gym.make("CartPole-v1")`.
@@ -208,24 +223,29 @@ Episode  80: steps=254  eps=0.085  avg(last 20)=280
 Episode 100: steps=281  eps=0.050  avg(last 20)=265
 ```
 
-The 20-episode average climbs from about 10 steps to roughly 190 by episode 60 and to
-about 260 by the end of the 120 episodes (the cap is 500, so this is learning, not yet mastery;
-DQN returns are noisy and can dip after peaking). The $\varepsilon$ schedule anneals
-exploration from 1.0 to 0.05 as the policy improves. Note that `done` is stored as `terminated`
-only: a time-limit truncation is not a real terminal state, so the target should still bootstrap.
+Watch the last column. For 40 episodes almost nothing happens (about 10 to 29 steps): the agent is mostly acting at random
+($\varepsilon$ starts at 1.0) and filling its buffer. Then it takes off, to 193 by episode 60 and 280 by episode 80. It
+ends around 265 out of a possible 500, so it has learned but not mastered the task, and it dipped between episodes 80 and
+100. DQN curves are bumpy; that is normal.
+
+> **Watch out:** the code stores `terminated` (the pole fell), not `done`. If the episode ends only because the 500-step
+> clock ran out, the state wasn't bad and the target should still include the value of what comes next. Mixing the two up
+> teaches the agent that doing well leads to death.
 
 ## Double DQN
 
-Standard DQN overestimates Q-values: $\max_{a'}Q(s',a';\theta^-)$ both selects and evaluates
-the best action with the same (noisy) network, leading to upward bias.
+Ask ten people to guess a number and always believe the highest guess: you will be too optimistic. DQN does this. Its
+$\max_{a'}Q(s',a';\theta^-)$ uses the same noisy estimates both to *choose* the best action and to *say how good it is*, so
+an action that looks good by luck gets its lucky value written into the target. This is called **maximisation bias**.
 
-**Double DQN** decouples selection and evaluation:
+**Double DQN** splits the two jobs between the two networks you already have:
 
 $$
 \text{target} = r + \gamma Q\bigl(s', \arg\max_{a'} Q(s',a';\theta);\, \theta^-\bigr)
 $$
 
-Use the online network to pick the action, the target network to evaluate it. One code change:
+> **In plain words:** the online network picks the action; the target network says what it is worth. An action has to look
+> good to both to get a high value.
 
 ```python
 # Compare the standard and Double DQN targets on one sampled minibatch
@@ -249,22 +269,33 @@ mean double target:   11.126
 double <= standard on every sample: True
 ```
 
-The double target can never exceed the standard one, because the action chosen by the online network
-is evaluated by the target network, and the target network's own maximum is by definition at least as large.
-Whenever the two networks disagree on the best action, Double DQN gives the smaller (less optimistic) value.
+The double target is a little lower on average (11.126 against 11.155) and never higher on any sample. That is guaranteed:
+the target network's value for *some* action can't exceed its value for its *own* favourite action. The gap appears only
+where the two networks disagree, and here they mostly agree, because they were synced recently.
 
 ### Dueling DQN
 
-Dueling DQN separates the network into two streams:
-- **Value stream** $V(s;\theta)$: the value of being in state $s$.
-- **Advantage stream** $A(s,a;\theta)$: how much better action $a$ is than average.
+Often it hardly matters what you do; what matters is where you are. A pole about to fall is bad news whichever way you push.
+**Dueling DQN** builds that in, by splitting the network into two outputs:
 
 $$
 Q(s,a) = V(s) + \left(A(s,a) - \frac{1}{|A|}\sum_{a'} A(s,a')\right)
 $$
 
-The mean subtraction prevents the advantage from growing without bound. Dueling DQN learns
-$V(s)$ from all transitions (not just the chosen action), which stabilises training.
+> **In plain words:** value of an action = how good this state is, plus how much better this action is than the average one.
+
+Why subtract the mean? Because without it the split is ambiguous: you could add 5 to $V$ and take 5 off every $A$ and get
+the same $Q$. Forcing the advantages to average zero makes $V$ mean what it should. The gain is that every transition
+teaches $V(s)$, whichever action was taken.
+
+## Recap in plain words
+
+- DQN is Q-learning with a neural network in place of the table.
+- Learn from shuffled past experience (replay buffer), so the data is varied and reused.
+- Compute targets with a frozen copy (target network), so the goal stands still while you aim.
+- Taking a max over noisy guesses is too optimistic. Double DQN has one network choose and the other judge.
+- Dueling DQN separates "how good is this state" from "how much does the action matter".
+- One training run proves little. Compare averages over several seeds.
 
 ## Try it Yourself
 
@@ -342,6 +373,10 @@ the TD error. Use importance sampling weights $w_i = (N \cdot P(i))^{-\beta}$ to
 the sampling bias. Verify that your buffer samples high-priority transitions more often and that
 the weights down-weight them. (Plugging it into the DQN loop and comparing episodes-to-solve
 is a longer experiment; try it after this.)
+
+> **Hint:** keep a second array with one priority per stored transition. Turn it into probabilities, pass them to
+> `np.random.choice(..., p=...)`, and compute the weights from the same probabilities. New transitions get the current
+> highest priority, so each is seen at least once soon after it arrives.
 
 <details>
 <summary>Solution</summary>
