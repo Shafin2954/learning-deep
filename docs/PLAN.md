@@ -92,32 +92,32 @@ groupby/merge). *Uses:* ch. 1–11.
 ### 2. Math & Optimization for ML
 *Your math, re-aimed at ML, all runnable.*
 1. Vectors, norms, distances, dot/cosine ●
-2. Matrices as linear maps; rank, span, basis
-3. Matrix calculus: gradients, Jacobians, Hessians ●
+2. Matrices as linear maps; four subspaces, projection ●
+3. Linear systems & factorizations: LU, Cholesky, QR, least squares ●
 4. Eigen-decomposition & what it means for data ●
 5. SVD — the workhorse; low-rank approximation ●
 6. PCA from the math (eigen + SVD views) ●
-7. Positive-definiteness, quadratic forms
-8. Convex sets & functions; why convexity matters
-9. Gradient descent from scratch; learning rate ●
-10. Momentum, Nesterov, AdaGrad, RMSProp, Adam ●
-11. Constrained optimization & Lagrange multipliers ●
-12. Numerical stability: conditioning, log-sum-exp, float traps ●
+7. Positive-definiteness, quadratic forms ●
+8. Matrix calculus: gradients, Jacobians, Hessians, autodiff ●
+9. Convex sets & functions; why convexity matters ●
+10. Gradient descent: step sizes, rates, SGD noise ●
+11. Momentum, Nesterov, AdaGrad, RMSProp, Adam, AdamW ●
+12. Second-order methods: Newton, L-BFGS, conjugate gradient ●
+13. Constrained optimization: Lagrange, KKT, duality, proximal ●
+14. Numerical stability: conditioning, log-sum-exp, float traps ●
 
 **Under the Trench**
-- *KKT conditions* — Lagrange generalized to inequalities; behind SVM duals.
-- *Second-order/Newton & quasi-Newton (L-BFGS)* — curvature-aware steps; classic for small problems.
-- *Automatic differentiation internals* — forward vs reverse mode; the dual-number trick.
-- *Proximal & subgradient methods* — optimize non-smooth penalties like L1.
-- *Conjugate gradient* — solve big linear systems without inverting.
-- *Matrix factorizations (QR, Cholesky, LU)* — the numerical guts under "solve".
-- *Tensor/Einstein notation & contractions* — bookkeeping for higher-order arrays.
+- *Subnormals, interval arithmetic, stochastic rounding* — the edges of floating point.
+- *FP8/NF4 and mixed-precision refinement* — very few bits, used carefully.
+- *Krylov methods beyond CG* — MINRES, GMRES, LSQR, Lanczos.
+- *SDPs, mirror descent, Frank–Wolfe* — constrained methods beyond projection.
+- *Implicit differentiation & checkpointed reverse mode* — gradients through solvers; memory for time.
+- *Tensor contractions & einsum paths* — contraction order changes the cost.
 
-**Capstone — Optimization library from scratch.** Implement GD, momentum, Adam,
-backtracking line search, and Newton's method; solve linear + logistic regression
-and one Lagrange-constrained problem; verify every gradient numerically; reproduce
-PCA via both eigendecomposition and SVD. **No scipy.optimize / sklearn.** *Uses:*
-ch. 1–12.
+**Capstone — Numerical optimization library from scratch.** Factorizations, a randomized
+SVD, a tiny autodiff, and every optimizer of ch. 10–13 in pure NumPy; solve five ML
+problems and explain each solver's behaviour. **No scipy.optimize / sklearn in the
+library.** *Uses:* ch. 1–14.
 
 ---
 
