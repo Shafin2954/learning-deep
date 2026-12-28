@@ -245,6 +245,8 @@ def lint(path: Path, text: str, is_last_teaching: bool, is_capstone: bool) -> li
             if any(t.lower().startswith(bad.lower()) for t in h2):
                 problems.append(f"capstone has a '{bad}' section")
     else:
+        if h2 and h2[-1] == "References":  # optional, always last (rule 13)
+            h2 = h2[:-1]
         expected_tail = ["Try it Yourself", "Exercise"] + (["Under the Trench"] if is_last_teaching else [])
         if h2[-len(expected_tail):] != expected_tail:
             problems.append(f"tail sections {h2[-len(expected_tail):]} != {expected_tail}")

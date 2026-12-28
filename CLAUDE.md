@@ -176,8 +176,8 @@ Brief explanation of the key insight.
 </details>
 ```
 
-- `## Exercise` is **always the last section** in a teaching chapter, except in the course's
-  last teaching chapter where `## Under the Trench` follows it (see rule 8).
+- `## Exercise` ends the teaching part. Only `## Under the Trench` (rule 8, last teaching chapter) and
+  `## References` (rule 13) may follow it, in that order.
 - Include `<details><summary>Solution</summary>` when a code solution exists. Omit for
   open-ended/reflective exercises.
 
@@ -271,9 +271,27 @@ at puzzles: plain words first, then the precise version.
 - **Hint before the solution.** Exercises get a `> **Hint:** …` line above `<details>`.
 - Use short sentences and concrete numbers. No baby talk, and never "simply", "just",
   "obviously", or "trivially" — if it were obvious, the reader wouldn't need the page.
-- The only callout labels are **Picture it**, **In plain words**, **Watch out**, **Hint**.
+- The only callout labels are **Picture it**, **In plain words**, **Watch out**, **Hint**, **Check yourself**.
 - When rewriting an existing chapter, code, outputs, and math are kept verbatim: write a
   template with `@@B#@@` / `@@M#@@` placeholders and build it with `tools/eli5.py` (below).
+
+### 13. The low-load format (new and rewritten chapters)
+`math-optimization` ch. 1–4 are the model. Every new chapter, and every full rewrite, follows this:
+
+- **One topic per chapter.** Split a chapter that covers two. Aim for 1,000–1,900 words of prose and at most 9 concept
+  sections. This replaces the line target of rule 11.
+- **One new idea per paragraph**, in one to four short sentences.
+- **Number before symbol.** Work a tiny example by hand, then show the general formula.
+- **A picture for each big idea** that has a shape. Draw it in `tools/figures/<course>.py`, name the file after what it shows
+  (never after a chapter number), and link it as `![what the picture shows](/figures/<course>/<name>.png)`.
+- **Two to four `> **Check yourself:** …` questions** per chapter, each followed by
+  `<details><summary>Answer</summary>…</details>`. Each needs one thought, not a long calculation.
+- **Three-step exercise** under `## Exercise`: `### Warm-up: …` (by hand), `### Fill the gap: …` (code with `...`, in a fence
+  without a language), `### Challenge: …`. Each has a Hint and a Solution.
+- **`## References` is the last section.** Three to six numbered entries. Say what each is good for and whether it is free.
+  Prefer free, official pages. Give a DOI for papers, and cite the source of any research claim made in the chapter. Open
+  every link before you commit it. Never cite from memory alone.
+- The text stays our own. References are for depth and credit, never a source to copy from.
 
 ---
 
@@ -290,6 +308,9 @@ at puzzles: plain words first, then the precise version.
 - `python tools/run_chapter.py FILE_OR_DIR` — run every python block on the real kernel (one
   session per chapter, top to bottom) and diff against its `output` block; `--fix B12` /
   `--fix-all` pastes the real output. Needs the `environment/` stack installed.
+- `python tools/figures/<course>.py [NAME...]` — draw a course's explanatory figures.
+- `python tools/renumber_course.py courses/<slug> --from N --by K` — after splitting a chapter: renames files, fixes
+  `ch. N` references, and adds redirects from the old addresses (`web/redirects.json`).
 
 ---
 

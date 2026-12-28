@@ -10,43 +10,51 @@ or worked out why a training loss turned into `nan`.
 
 ## Chapters
 
-**Part 1 — Linear algebra**
-1. Vectors, norms, distances, and similarity
-2. Matrices as linear maps; the four subspaces, projection
-3. Linear systems: LU, Cholesky, QR, least squares
-4. Eigendecomposition: power iteration, spectral theorem, stability
-5. SVD and low-rank approximation; randomized SVD, LoRA
-6. PCA from the math; probabilistic and kernel PCA
-7. Positive definiteness, quadratic forms, Schur complements
+**Part 1 — Vectors**
+1. Vectors, dot products, and projections
+2. Norms: different rulers for the same vector
+3. Distance on real data: correlation, high dimensions, kernels
+4. Bases, coordinates, and Gram–Schmidt
 
-**Part 2 — Calculus and the shape of a loss**
-8. Matrix calculus: gradients, Jacobians, Hessians, autodiff
-9. Convex sets and functions; smoothness, strong convexity, duality's building blocks
+**Part 2 — Matrices**
+5. Matrices as linear maps; the four subspaces, projection
+6. Linear systems: LU, Cholesky, QR, least squares
+7. Eigendecomposition: power iteration, spectral theorem, stability
+8. SVD and low-rank approximation; randomized SVD, LoRA
+9. PCA from the math; probabilistic and kernel PCA
+10. Positive definiteness, quadratic forms, Schur complements
 
-**Part 3 — Optimization**
-10. Gradient descent: step sizes, convergence rates, SGD noise
-11. Momentum, Nesterov, AdaGrad, Adam, AdamW, schedules
-12. Second-order methods: Newton, BFGS, L-BFGS, conjugate gradient
-13. Constrained optimization: Lagrange, KKT, duality, proximal methods
+**Part 3 — Calculus and the shape of a loss**
+11. Matrix calculus: gradients, Jacobians, Hessians, autodiff
+12. Convex sets and functions; smoothness, strong convexity, duality's building blocks
 
-**Part 4 — Making it work on a real computer**
-14. Numerical stability: floats, overflow, log-sum-exp, mixed precision
+**Part 4 — Optimization**
+13. Gradient descent: step sizes, convergence rates, SGD noise
+14. Momentum, Nesterov, AdaGrad, Adam, AdamW, schedules
+15. Second-order methods: Newton, BFGS, L-BFGS, conjugate gradient
+16. Constrained optimization: Lagrange, KKT, duality, proximal methods
 
-*(Ch. 14 ends with an "Under the Trench" section on rarer topics.)*
+**Part 5 — Making it work on a real computer**
+17. Numerical stability: floats, overflow, log-sum-exp, mixed precision
+
+*(Ch. 17 ends with an "Under the Trench" section on rarer topics.)*
 
 **Capstone**
-15. A numerical optimization library from scratch
+18. A numerical optimization library from scratch
 
 ---
 
 ## Study notes
 
-- **Short on time?** Read 1, 2, 5, 8, 10, 11, 14. That is enough to follow the deep-learning courses.
-- Ch. 4–6 (eigen, SVD, PCA) tell one story from three angles. Read them close together.
-- Ch. 9–12 build on each other. The number to follow through all four is the condition number $\kappa$: plain gradient descent
+- **Short on time?** Read 1, 2, 5, 8, 11, 13, 14, 17. That is enough to follow the deep-learning courses.
+- **Ch. 1–4 use the newest format:** a picture for each big idea, "Check yourself" questions, three levels of exercise, and
+  references. The later chapters still use the older, denser one.
+- Try each "Check yourself" question before you open the answer.
+- Ch. 7–9 (eigen, SVD, PCA) tell one story from three angles. Read them close together.
+- Ch. 12–15 build on each other. The number to follow through all four is the condition number $\kappa$: plain gradient descent
   needs about $\kappa$ steps, momentum about $\sqrt\kappa$, and Newton doesn't care.
-- Ch. 13 is where the SVM, softmax, and lasso turn out to be the same idea. Read it before Classical ML ch. 9.
-- Ch. 14 is short on theory and saves the most debugging time. Come back to its checklist whenever you see `nan`.
+- Ch. 16 is where the SVM, softmax, and lasso turn out to be the same idea. Read it before Classical ML ch. 9.
+- Ch. 17 is short on theory and saves the most debugging time. Come back to its checklist whenever you see `nan`.
 - Skim a derivation the first time if it slows you down; the code and the "In plain words" notes carry the idea. Then come
   back and do it with a pencil.
 

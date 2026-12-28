@@ -31,9 +31,9 @@ const HOME_COURSES: Record<string, { tagline: string; chapters: number; badge: s
     badge: 'Ch 1 – 13',
   },
   'math-optimization': {
-    tagline: '14 chapters: linear algebra, SVD, PCA, matrix calculus, convexity, gradient descent, Adam, Newton, KKT, and numerical stability — all derived.',
-    chapters: 15,
-    badge: 'Ch 1 – 15',
+    tagline: '17 chapters: linear algebra, SVD, PCA, matrix calculus, convexity, gradient descent, Adam, Newton, KKT, and numerical stability — all derived.',
+    chapters: 18,
+    badge: 'Ch 1 – 18',
   },
   'probability-statistics': {
     tagline: '16 chapters: probability theory, MLE/MAP, confidence intervals, hypothesis testing, and Bayesian inference.',

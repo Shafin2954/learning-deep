@@ -71,7 +71,7 @@ scratch with PCA applied to real data.
 - Ch. 13 is the most practically important chapter. Read it carefully even if you already
   use XGBoost; the hyperparameter semantics are often misunderstood.
 - Ch. 14–16 share a theme: finding structure without labels. PCA in ch. 16 connects
-  back to the eigendecomposition in Math & Optimization (ch. 4–6).
+  back to the eigendecomposition in Math & Optimization (ch. 7–9).
 
 ---
 

@@ -18,7 +18,7 @@ PML 1-2, Sutton & Barto, BDA3, Kleppmann, original papers).
 | Course | Runs with real outputs | Plain-language layer |
 |---|---|---|
 | python-for-data-work | yes | yes |
-| math-optimization (15 chapters, rebuilt) | yes | yes |
+| math-optimization (18 chapters; ch. 1-4 in the low-load format) | yes | yes |
 | probability-statistics | yes | yes |
 | data-wrangling-eda | yes | yes |
 | classical-ml | yes | yes |
@@ -40,6 +40,13 @@ PML 1-2, Sutton & Barto, BDA3, Kleppmann, original papers).
 
 The fast-track courses (`foundations-for-llm`, `bengali-llm`, `tabular-kaggle`) are frozen. A rewrite of the
 first two exists on the branch `ccr-b10808ff-y3iti6` and is deliberately not merged.
+
+## Low-load rewrite of math-optimization (in progress)
+
+The format is CLAUDE.md rule 13. The old ch. 1 became ch. 1-4 and everything after it moved up by three. Next is
+ch. 5 (matrices), then in order. For each: split if it covers two topics, write the new files, run
+`tools/renumber_course.py`, draw the figures, fill the outputs, and check every reference link. When all are done, rewrite
+the capstone's chapter references, INDEX.md, PLAN.md, README.md and the count in `web/app/page.tsx` once more.
 
 ## What is left
 
