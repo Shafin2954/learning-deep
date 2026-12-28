@@ -13,7 +13,7 @@ A chapter is at the bar when it:
 Depth target: the best reference for the topic (CS229/231n/224n/285, d2l.ai, ESL/ISLR, Bishop, Murphy
 PML 1-2, Sutton & Barto, BDA3, Kleppmann, original papers).
 
-## Status per course (2026-12-27)
+## Status per course (2026-12-28)
 
 | Course | Runs with real outputs | Plain-language layer |
 |---|---|---|
@@ -34,17 +34,18 @@ PML 1-2, Sutton & Barto, BDA3, Kleppmann, original papers).
 | reinforcement-learning | yes | yes |
 | graph-ml | yes | yes |
 | recommender-systems | yes | yes (ch. 7-11: lighter, added around the existing text) |
-| bayesian-ml | yes | **not yet** |
-| system-design | yes | **not yet** |
-| mlops | yes | **not yet** |
+| bayesian-ml | yes | yes |
+| system-design | yes | yes |
+| mlops | yes | yes |
 
 The fast-track courses (`foundations-for-llm`, `bengali-llm`, `tabular-kaggle`) are frozen. A rewrite of the
 first two exists on the branch `ccr-b10808ff-y3iti6` and is deliberately not merged.
 
-## What is left, in order
+## What is left
 
-1. Plain-language layer for bayesian-ml, system-design, mlops (about 52 chapters).
-2. More figures: only python 12, classical-ml 3-4 and data-wrangling 4-13 have rendered plots so far.
+1. More figures: only python 12, classical-ml 3-4 and data-wrangling 4-13 have rendered plots so far.
+2. The plain-language layer in bayesian-ml, system-design, mlops and recommender-systems 7-11 was added around the
+   existing text (openers, analogies, equations in words, recaps, hints). The paragraphs in between are still dense.
 
 ## Tools
 
