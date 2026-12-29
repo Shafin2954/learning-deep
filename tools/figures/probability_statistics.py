@@ -287,6 +287,84 @@ def clt_error():
     ax.set_xlabel("sample size $n$"); ax.set_ylabel("largest CDF error"); ax.set_xticks([10, 100, 1000], ["10", "100", "1,000"]); ax.set_yticks([.003, .01, .03, .1, .3], ["0.003", "0.01", "0.03", "0.1", "0.3"]); ax.minorticks_off(); ax.set_ylim(.002, .6); return fig
 
 
+@figure
+def sd_and_se():
+    from scipy import stats
+    x = np.linspace(-3, 23, 600); fig, ax = plt.subplots(figsize=(7, 3.8)); f = stats.norm.pdf(x, 10, 4); g = stats.norm.pdf(x, 10, .8); ax.fill_between(x, f, color=BLUE, alpha=.25, lw=0); ax.plot(x, f, color=BLUE, lw=2); ax.plot(x, g, color=ORANGE, lw=2.2); ax.fill_between(x, g, color=ORANGE, alpha=.15, lw=0)
+    for w, y in ((4, .06), (.8, .3)): ax.annotate("", xy=(10 + w, y), xytext=(10, y), arrowprops=dict(arrowstyle="<|-|>", color=INK, lw=1.2, shrinkA=0, shrinkB=0, mutation_scale=9 if w < 1 else 13))
+    ax.axvline(10, color=MUTED, lw=.9); label(ax, (14.3, .06), "standard deviation $\\sigma = 4$", va="center"); label(ax, (11.2, .3), "standard error $4/\\sqrt{25} = 0.8$", va="center"); ax.set_xlabel("weight (kg)"); ax.set_ylabel("density"); ax.set_xlim(-3, 23); ax.set_ylim(0, .53); return fig
+
+
+@figure
+def t_densities():
+    from scipy import stats
+    x = np.linspace(-5, 5, 600); fig, (a, b) = plt.subplots(1, 2, figsize=(9.4, 3.8), width_ratios=[1.4, 1])
+    for ax, r in ((a, x), (b, np.linspace(2, 6, 300))):
+        for d, c in ((1, AQUA), (4, ORANGE), (30, BLUE)): ax.plot(r, stats.t.pdf(r, d), color=c, lw=2.2)
+        ax.plot(r, stats.norm.pdf(r), color=INK, lw=1.4, ls=(0, (4, 3))); ax.set_ylim(0); ax.set_xlabel("$t$")
+    a.set_xlim(-5, 5); b.set_xlim(2, 6); a.set_ylabel("density"); label(b, (4.1, .022), "1 df"); label(b, (4.4, .0085), "4 df"); label(b, (2.75, .055), "30 df"); label(b, (2.75, .048), "normal (dashed)"); b.plot([2.08, 2.7], [.0535, .0565], color=MUTED, lw=.8); b.plot([2.14, 2.7], [.041, .0485], color=MUTED, lw=.8); a.set_title("whole curve"); b.set_title("upper tail"); return fig
+
+
+@figure
+def chi_squared_densities():
+    from scipy import stats
+    x = np.linspace(.03, 40, 1500); fig, ax = plt.subplots(figsize=(7, 3.8))
+    for k, c, p in ((1, MUTED, (1.2, .36)), (3, BLUE, (3.1, .2)), (9, ORANGE, (10.2, .1)), (20, AQUA, (22, .063))): ax.plot(x, stats.chi2.pdf(x, k), color=c, lw=2.2); label(ax, p, f"$k = {k}$")
+    ax.set_ylim(0, .45); ax.set_xlim(0, 40); ax.set_xlabel("sum of $k$ squared standard normal values"); ax.set_ylabel("density"); return fig
+
+
+@figure
+def anova_groups():
+    r = np.random.default_rng(12); e = r.normal(0, 1, (3, 20)); e -= e.mean(1, keepdims=True); jit = r.uniform(-.16, .16, (3, 20)); fig, axes = plt.subplots(1, 2, figsize=(9, 3.7), sharey=True)
+    for ax, m, t in zip(axes, ((-.15, .2, -.05), (-1.2, .1, 1.4)), ("equal population means", "different population means")):
+        for g in range(3): ax.plot(g + jit[g], e[g] + m[g], "o", ms=5, color=BLUE, alpha=.65, mew=0); ax.plot([g - .3, g + .3], [m[g]] * 2, color=ORANGE, lw=3)
+        ax.axhline(np.mean(m), color=MUTED, lw=1, ls=(0, (4, 3))); ax.set_xticks(range(3), ["group A", "group B", "group C"]); ax.set_title(t); ax.set_xlim(-.55, 2.55); ax.grid(axis="x", visible=False)
+    axes[0].set_ylabel("result"); return fig
+
+
+@figure
+def likelihood_coin():
+    p = np.linspace(.001, .999, 800); fig, ax = plt.subplots(figsize=(6.8, 3.8))
+    for n, k, c in ((10, 7, BLUE), (100, 70, ORANGE)): l = k * np.log(p) + (n - k) * np.log(1 - p); ax.plot(p, np.exp(l - l.max()), color=c, lw=2.2)
+    ax.axvline(.7, color=MUTED, lw=1, ls=(0, (4, 3))); label(ax, (.27, .42), "7 heads in 10"); label(ax, (.27, .84), "70 heads in 100"); ax.plot([.475, .655], [.85, .66], color=MUTED, lw=.8); ax.set_xlabel("probability of heads $p$"); ax.set_ylabel("likelihood / maximum"); ax.set_xlim(0, 1); ax.set_ylim(0, 1.06); return fig
+
+
+@figure
+def bias_variance_targets():
+    r = np.random.default_rng(3); fig, axes = plt.subplots(1, 4, figsize=(9.8, 2.8)); t = np.linspace(0, 2 * np.pi, 200)
+    for ax, (b, s, n) in zip(axes, ((0, .28, "low bias, low variance"), (0, .85, "low bias, high variance"), (1.3, .28, "high bias, low variance"), (1.3, .85, "high bias, high variance"))):
+        for R in (1, 2, 3): ax.plot(R * np.cos(t), R * np.sin(t), color="#cfd6de", lw=1)
+        q = r.normal(0, s, (45, 2)) + b * np.array([.8, .6]); ax.plot(q[:, 0], q[:, 1], "o", ms=4, color=BLUE, alpha=.7, mew=0); ax.plot(0, 0, "+", ms=13, mew=2.2, color=ORANGE); ax.set_xlim(-3.3, 3.7); ax.set_ylim(-3.3, 3.7); ax.set_aspect("equal"); ax.axis("off"); ax.set_title(n, fontsize=10.5)
+    return fig
+
+
+@figure
+def interval_coverage():
+    from scipy import stats
+    r = np.random.default_rng(21); x = r.normal(10, 4, (50, 20)); m = x.mean(1); h = stats.t.ppf(.975, 19) * x.std(1, ddof=1) / np.sqrt(20); miss = np.abs(m - 10) > h; print("misses", miss.sum()); fig, ax = plt.subplots(figsize=(8, 3.6))
+    for i in range(50): c = ORANGE if miss[i] else BLUE; ax.plot([i, i], [m[i] - h[i], m[i] + h[i]], color=c, lw=2.4 if miss[i] else 1.6, solid_capstyle="round"); ax.plot(i, m[i], "o", ms=4, color=c)
+    ax.axhline(10, color=INK, lw=1.2); ax.set_xticks([0, 9, 19, 29, 39, 49], ["1", "10", "20", "30", "40", "50"]); ax.set_xlim(-1, 50); ax.set_xlabel("sample"); ax.set_ylabel("interval for the mean"); ax.grid(axis="x", visible=False); return fig
+
+
+@figure
+def wald_wilson_coverage():
+    from scipy import stats
+    n = 30; k = np.arange(n + 1); q = k / n; z = 1.96; h = z * np.sqrt(q * (1 - q) / n); D = 1 + z * z / n; c = (q + z * z / 2 / n) / D; H = z / D * np.sqrt(q * (1 - q) / n + z * z / 4 / n / n); p = np.linspace(.004, .996, 1500); M = stats.binom.pmf(k[:, None], n, p); f = lambda lo, hi: (M * ((lo[:, None] <= p) & (p <= hi[:, None]))).sum(0); fig, ax = plt.subplots(figsize=(7.4, 3.9)); ax.plot(p, f(q - h, q + h), color=ORANGE, lw=1.5); ax.plot(p, f(c - H, c + H), color=BLUE, lw=1.5); ax.axhline(.95, color=INK, lw=1, ls=(0, (4, 3))); ax.set_ylim(.6, 1.01); ax.set_xlim(0, 1); ax.set_xlabel("true proportion $p$"); ax.set_ylabel("coverage"); label(ax, (.1, .74), "Wald"); label(ax, (.42, .985), "Wilson"); label(ax, (.44, .905), "nominal 95% (dashed)", fontsize=10); return fig
+
+
+@figure
+def bootstrap_scheme():
+    r = np.random.default_rng(2); fig, ax = plt.subplots(figsize=(9, 3.9)); ax.set_xlim(0, 18); ax.set_ylim(0, 7.6); ax.axis("off"); t = np.linspace(0, 1, 200); from scipy import stats
+    ax.fill_between(.3 + 4 * t, 3, 3 + 1.05 * stats.gamma.pdf(t * 9, 2.4), color="#d3e4fa", lw=0); ax.fill_between(.3 + 4 * t, 3, 3 + 6 * stats.gamma.pdf(t * 9, 2.4), color="#d3e4fa", lw=0); ax.plot(.3 + 4 * t, 3 + 6 * stats.gamma.pdf(t * 9, 2.4), color=BLUE, lw=1.8); ax.text(2.3, 2.3, "population $F$\n(unknown)", ha="center", va="top", color=INK)
+    v = np.sort(np.round(r.gamma(2.4, 1, 8), 1)); cx = 6.6 + np.arange(8) * .5; ax.scatter(cx, [3.8] * 8, s=95, color=BLUE, zorder=4); ax.text(8.35, 2.3, "sample, gives $\\hat\\theta$", ha="center", va="top", color=INK)
+    for y, lab in ((6.2, "$\\hat\\theta^*_1$"), (4.6, "$\\hat\\theta^*_2$"), (1.4, "$\\hat\\theta^*_B$")):
+        i = np.sort(r.integers(0, 8, 8)); u, c = np.unique(i, return_counts=True)
+        for a, b in zip(u, c):
+            for q in range(b): ax.scatter(12.4 + a * .5, y - .25 + q * .33, s=70, color=ORANGE, zorder=4)
+        ax.text(17, y, lab, fontsize=14, va="center", color=INK); ax.annotate("", xy=(12, y), xytext=(10.7, 3.8), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=1.4))
+    ax.text(14.2, 3, "⋮", fontsize=18, ha="center", va="center", color=MUTED); ax.annotate("", xy=(6.2, 3.8), xytext=(4.5, 3.8), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=1.4)); ax.text(5.35, 4.15, "once", ha="center", color=MUTED, fontsize=10); ax.text(10.4, 5.6, "$B$ times", ha="center", color=MUTED, fontsize=10); ax.text(14.2, .35, "resamples with replacement", ha="center", color=INK); return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:

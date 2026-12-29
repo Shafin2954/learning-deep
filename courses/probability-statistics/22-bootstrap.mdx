@@ -1,0 +1,320 @@
+---
+course: probability-statistics
+chapter: 22-bootstrap
+title: "The Bootstrap"
+order: 22
+---
+
+## Statistics without a formula
+
+The mean has a simple standard error. What is the standard error of a median, of the ratio of two means, or of the F1 score
+of a classifier? Formulas exist for some of these and are complicated, and for others there are none.
+
+If we could draw new samples from the population, we would not need a formula. We would compute the statistic on a thousand
+samples and look at its spread, as in the simulations of the previous chapters. In reality we have one sample. The
+**bootstrap**, introduced by Bradley Efron in 1979 [1], replaces the unknown population by the best available substitute,
+which is the sample itself.
+
+The procedure has three steps.
+
+1. Draw $n$ values from the sample *with replacement*. This is called a **bootstrap sample**. Some observations occur in it
+   several times and others not at all.
+2. Compute the statistic on the bootstrap sample.
+3. Repeat this $B$ times, for example $B = 10{,}000$, and use the spread of the results.
+
+Writing $\hat\theta$ for the statistic of the original sample and $\hat\theta^*_1, \dots, \hat\theta^*_B$ for those of the
+bootstrap samples, the bootstrap standard error is the standard deviation of the $\hat\theta^*_b$.
+
+![The path from the population to the sample and from the sample to bootstrap samples](/figures/probability-statistics/bootstrap-scheme.png)
+*Figure 1. The bootstrap imitates the step from population to sample by a step from the sample to resamples.*
+
+## Why resampling works
+
+Drawing from the sample with replacement means drawing from a distribution that gives probability $1/n$ to each observation.
+The CDF of this distribution is the empirical CDF $\hat F$ of Chapter 4, and we saw there that $\hat F$ approaches the true
+$F$ as $n$ grows. If $\hat F$ is close to $F$, then samples from $\hat F$ behave approximately like samples from $F$. The
+deviations $\hat\theta^* - \hat\theta$ then have nearly the same distribution as $\hat\theta - \theta$, the error we wish to
+know.
+
+This is known as the plug-in principle. It creates no new information about $\theta$. The bootstrap values are centred at
+$\hat\theta$, not at $\theta$, and a larger $B$ does not improve the estimate. It only reduces the additional noise of the
+simulation. The information comes from the $n$ observations, and if they are few or unrepresentative the bootstrap inherits
+the defect.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+incomes = rng.lognormal(10, 0.8, 200)                       # one sample of 200 incomes
+B = 10_000
+idx = rng.integers(0, 200, size=(B, 200))                   # B resamples, as rows of indices
+boot_mean = incomes[idx].mean(axis=1)
+boot_median = np.median(incomes[idx], axis=1)
+
+print(f"mean   {incomes.mean():8.0f}: bootstrap SE {boot_mean.std(ddof=1):6.0f}, formula {incomes.std(ddof=1) / np.sqrt(200):6.0f}")
+print(f"median {np.median(incomes):8.0f}: bootstrap SE {boot_median.std(ddof=1):6.0f}")
+
+fresh = np.median(rng.lognormal(10, 0.8, (B, 200)), axis=1)  # possible only in a simulation
+print(f"true sd of the median over new samples: {fresh.std():6.0f}")
+```
+
+```output
+mean      29407: bootstrap SE   1578, formula   1575
+median    22895: bootstrap SE   1734
+true sd of the median over new samples:   1568
+```
+
+For the mean, the bootstrap reproduces the formula. For the median it supplies a value for which we had no simple formula,
+and the last line shows that the value has the right size.
+
+## Bootstrap intervals
+
+The simplest confidence interval takes the middle 95% of the bootstrap values, from the $2.5\%$ quantile to the $97.5\%$
+quantile of the $\hat\theta^*_b$. This is the **percentile interval**. It can be asymmetric, which suits skewed statistics,
+and it transforms correctly: the interval for $\log\theta$ is the logarithm of the interval for $\theta$.
+
+The percentile interval is inaccurate if $\hat\theta$ is biased or if its spread depends on $\theta$. Efron's **BCa
+interval** (bias-corrected and accelerated) adjusts for both by choosing other quantiles than $2.5\%$ and $97.5\%$ [2]. The
+bias correction is found from the share of bootstrap values below $\hat\theta$, and the acceleration from the effect of
+leaving out one observation at a time. SciPy uses BCa by default.
+
+```python
+from scipy import stats
+
+data = rng.lognormal(0, 1, 40)
+print(f"sample mean {data.mean():.2f}, true mean {np.exp(0.5):.2f}")
+for method in ("percentile", "BCa"):
+    ci = stats.bootstrap((data,), np.mean, method=method, n_resamples=9999, rng=1).confidence_interval
+    print(f"{method:<11} [{ci.low:.2f}, {ci.high:.2f}]")
+half = stats.t.ppf(0.975, 39) * data.std(ddof=1) / np.sqrt(40)
+print(f"t interval  [{data.mean() - half:.2f}, {data.mean() + half:.2f}]")
+```
+
+```output
+sample mean 1.54, true mean 1.65
+percentile  [0.89, 2.38]
+BCa         [1.00, 2.65]
+t interval  [0.75, 2.32]
+```
+
+BCa shifts the interval upwards for these right-skewed data, since a sample that happens to contain few large values
+underestimates both the mean and its uncertainty.
+
+## Checking the coverage
+
+Does the bootstrap keep its promise of 95%? We can examine this with data whose true mean is known. The program repeats the
+complete procedure 1,000 times for lognormal samples.
+
+```python
+def intervals(x, B, rng):
+    n = len(x)
+    boot = np.sort(x[rng.integers(0, n, (B, n))].mean(axis=1))
+    pct = np.quantile(boot, [0.025, 0.975])
+    z0 = stats.norm.ppf((boot < x.mean()).mean())                     # bias correction
+    jack = (x.sum() - x) / (n - 1)                                    # leave-one-out means
+    d = jack.mean() - jack
+    acc = (d**3).sum() / (6 * (d**2).sum()**1.5)                      # acceleration
+    z = stats.norm.ppf([0.025, 0.975])
+    bca = np.quantile(boot, stats.norm.cdf(z0 + (z0 + z) / (1 - acc * (z0 + z))))
+    return pct, bca
+
+truth, rng = np.exp(0.5), np.random.default_rng(2)
+for n in (20, 100):
+    hit = np.zeros(3)
+    for _ in range(1000):
+        x = rng.lognormal(0, 1, n)
+        half = stats.t.ppf(0.975, n - 1) * x.std(ddof=1) / np.sqrt(n)
+        ci = [*intervals(x, 1000, rng), (x.mean() - half, x.mean() + half)]
+        hit += [lo <= truth <= hi for lo, hi in ci]
+    print(f"n = {n:>3}: percentile {hit[0] / 1000:.3f}, BCa {hit[1] / 1000:.3f}, t {hit[2] / 1000:.3f}")
+```
+
+```output
+n =  20: percentile 0.865, BCa 0.877, t 0.870
+n = 100: percentile 0.924, BCa 0.934, t 0.925
+```
+
+For 20 observations all three intervals fall well short, and the percentile interval is not better than the t interval. The
+bootstrap does not remove the need for data. For 100 observations the coverage improves, and BCa has a small advantage. The
+differences between two such percentages carry a standard error of about one percentage point.
+
+## Resampling must follow the design
+
+The bootstrap imitates the way the data were collected. If the observations are independent, we resample observations. If the
+independent units are groups, we must resample groups.
+
+Suppose two classifiers are evaluated on the same test set. Their errors are correlated, since hard examples are hard for
+both. The correct procedure draws *examples* and keeps the two predictions for each example together. This **paired
+bootstrap** gives the uncertainty of the difference directly.
+
+```python
+rng = np.random.default_rng(3)
+n = 1000
+hard = rng.random(n)                                     # difficulty shared by both models
+a_ok = hard + 0.1 * rng.standard_normal(n) < 0.86
+b_ok = hard + 0.1 * rng.standard_normal(n) < 0.89
+
+idx = rng.integers(0, n, (10_000, n))
+paired = b_ok[idx].mean(axis=1) - a_ok[idx].mean(axis=1)
+other = rng.integers(0, n, (10_000, n))
+unpaired = b_ok[other].mean(axis=1) - a_ok[idx].mean(axis=1)
+print(f"accuracies {a_ok.mean():.3f} and {b_ok.mean():.3f}, difference {b_ok.mean() - a_ok.mean():.3f}")
+print("paired   95% interval:", np.quantile(paired, [0.025, 0.975]).round(3), f" SE {paired.std():.4f}")
+print("unpaired 95% interval:", np.quantile(unpaired, [0.025, 0.975]).round(3), f" SE {unpaired.std():.4f}")
+```
+
+```output
+accuracies 0.868 and 0.896, difference 0.028
+paired   95% interval: [0.009 0.047]  SE 0.0098
+unpaired 95% interval: [0.    0.057]  SE 0.0144
+```
+
+The paired analysis recognizes that both models succeeded and failed on largely the same examples, and its standard error is
+smaller. The unpaired analysis throws this information away.
+
+The same principle applies to repeated measurements of the same patient, where patients are resampled, and to time series,
+where whole blocks of consecutive values are drawn so that the dependence within a block is preserved.
+
+## When the bootstrap fails
+
+The argument above requires that $\hat\theta$ depend smoothly on the empirical distribution. The maximum of a sample does
+not. The maximum of a bootstrap sample equals the sample maximum whenever that observation is drawn, which happens with
+probability $1 - (1 - 1/n)^n \approx 0.63$. The bootstrap distribution has a large spike at one point and looks nothing like
+the true sampling distribution, for any $n$. Extreme quantiles suffer from the same defect to a lesser degree.
+
+Heavy tails are a second problem. If the variance is infinite, the bootstrap for the mean is not valid. Finally, with fewer
+than about 20 observations the empirical distribution is a crude substitute for the population, and no interval should be
+trusted without further assumptions.
+
+## Summary
+
+The bootstrap estimates the sampling distribution of a statistic by drawing samples with replacement from the data. The
+standard deviation of the resampled statistics estimates the standard error, and their quantiles give confidence intervals.
+The BCa interval corrects for bias and changing spread and is usually preferable to the percentile interval.
+
+The method works for almost any smooth statistic and needs no formula, but it adds no information beyond the sample.
+Resampling must respect the structure of the data, with pairs, groups or blocks kept together. It fails for the maximum and
+for very heavy tails, and it is unreliable for very small samples.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(4)
+x = rng.uniform(0, 1, 50)
+idx = rng.integers(0, 50, (20_000, 50))
+
+boot_max = x[idx].max(axis=1)
+print(f"sample maximum {x.max():.4f}; share of resamples with the same maximum: {(boot_max == x.max()).mean():.3f}")
+true_max = rng.uniform(0, 1, (20_000, 50)).max(axis=1)
+print(f"sd of the maximum: bootstrap {boot_max.std():.4f}, truth {true_max.std():.4f}")
+print("different values taken by the bootstrap maximum:", len(np.unique(boot_max)))
+```
+
+```output
+sample maximum 0.9842; share of resamples with the same maximum: 0.636
+sd of the maximum: bootstrap 0.0067, truth 0.0192
+different values taken by the bootstrap maximum: 10
+```
+
+The bootstrap distribution consists of a few isolated points. Replace the maximum by the 75% quantile and compare the two
+standard deviations again.
+
+## Exercise
+
+### 1. What a resample contains
+
+What is the probability that a given observation is missing from a bootstrap sample of size $n$? Evaluate it for large $n$.
+
+<details>
+<summary>Solution</summary>
+
+Each of the $n$ draws misses it with probability $1 - 1/n$, so the answer is $(1 - 1/n)^n \to e^{-1} \approx 0.37$. About 37%
+of the observations are left out of each resample. Random forests use these left-out cases as a built-in test set, the
+out-of-bag sample.
+</details>
+
+### 2. Number of resamples
+
+A colleague obtains a wide interval with $B = 1{,}000$ and proposes $B = 1{,}000{,}000$ to make it narrower. What will
+happen?
+
+<details>
+<summary>Solution</summary>
+
+The width will hardly change. It reflects the uncertainty due to the sample size $n$. A larger $B$ only makes the computed
+quantiles more stable from run to run. To narrow the interval we need more data.
+</details>
+
+### 3. A confidence interval for a correlation
+
+Complete the function, which computes a percentile interval for the correlation between two columns.
+
+```
+import numpy as np
+
+def bootstrap_corr(x, y, B, rng):
+    n = len(x)
+    idx = rng.integers(0, n, (B, n))
+    bx, by = x[idx], y[...]
+    bx = bx - bx.mean(axis=1, keepdims=True)
+    by = by - by.mean(axis=1, keepdims=True)
+    r = ...
+    return np.quantile(r, [0.025, 0.975])
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def bootstrap_corr(x, y, B, rng):
+    n = len(x)
+    idx = rng.integers(0, n, (B, n))
+    bx, by = x[idx], y[idx]
+    bx = bx - bx.mean(axis=1, keepdims=True)
+    by = by - by.mean(axis=1, keepdims=True)
+    r = (bx * by).sum(axis=1) / np.sqrt((bx**2).sum(axis=1) * (by**2).sum(axis=1))
+    return np.quantile(r, [0.025, 0.975])
+
+rng = np.random.default_rng(5)
+x = rng.normal(size=60)
+y = 0.7 * x + rng.normal(0, 0.7, 60)
+print(f"r = {np.corrcoef(x, y)[0, 1]:.3f}, 95% interval {bootstrap_corr(x, y, 10_000, rng).round(3)}")
+```
+
+```output
+r = 0.789, 95% interval [0.698 0.859]
+```
+
+The same row of indices must be used for both columns. Resampling them separately would destroy the correlation and produce
+an interval around zero.
+</details>
+
+### 4. The bootstrap for the mean without simulation
+
+Show that for the mean the bootstrap standard error, in the limit $B \to \infty$, equals
+$\sqrt{\frac{1}{n}\sum(x_i - \bar x)^2}\,/\sqrt n$. How does it differ from the usual estimate?
+
+<details>
+<summary>Solution</summary>
+
+A bootstrap sample consists of $n$ independent draws from the distribution with probability $1/n$ on each $x_i$. This
+distribution has variance $\frac{1}{n}\sum(x_i - \bar x)^2$, and the mean of $n$ draws has that variance divided by $n$. The
+usual formula has $n - 1$ in place of the first $n$, so the bootstrap value is too small by the factor $\sqrt{(n-1)/n}$. For
+$n = 10$ this is about 5%.
+</details>
+
+## References
+
+1. B. Efron, "Bootstrap methods: another look at the jackknife", *The Annals of Statistics* 7 (1979), 1–26,
+   [doi:10.1214/aos/1176344552](https://doi.org/10.1214/aos/1176344552). The original paper. Free.
+2. B. Efron, "Better bootstrap confidence intervals", *Journal of the American Statistical Association* 82 (1987), 171–185,
+   [doi:10.1080/01621459.1987.10478410](https://doi.org/10.1080/01621459.1987.10478410). The derivation of the BCa interval.
+3. B. Efron and T. Hastie, [*Computer Age Statistical Inference*](https://hastie.su.domains/CASI/), Chapters 10 and 11. The
+   jackknife, the bootstrap and bootstrap confidence intervals. Free PDF.
+4. SciPy documentation,
+   [`scipy.stats.bootstrap`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.bootstrap.html). Options of the
+   function used above, including paired resampling. Free.
