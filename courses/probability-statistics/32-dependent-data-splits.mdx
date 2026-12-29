@@ -1,0 +1,294 @@
+---
+course: probability-statistics
+chapter: 32-dependent-data-splits
+title: "Cross-Validation for Dependent Data"
+order: 32
+---
+
+## The question behind the split
+
+A hospital has ten X-ray images from each of 200 patients. A model trained to detect a disease reaches an accuracy of 98% in
+ordinary cross-validation and 75% on the patients of the next month. The images were divided at random, so that nearly every
+patient had images in the training folds and in the held-out fold. The model had learned to recognize patients.
+
+Random division is correct when the examples are independent and future examples come from the same distribution. If either
+condition fails, the held-out data are easier than the data on which the model will be used. The guiding rule is that the
+division should imitate the use of the model. The held-out fold must stand in the same relation to the training data as the
+future does to the past.
+
+![Random, grouped and time-ordered divisions of the same data](/figures/probability-statistics/split-schemes.png)
+*Figure 1. Three ways to divide 24 examples from 6 groups. Orange is held out, blue is used for training, and grey is not used.*
+
+## Rare classes
+
+The first adjustment is a mild one and concerns independent data. If 5% of the examples are positive and a fold has 20
+examples, it contains one positive on average. By the binomial distribution, 36% of such folds contain none, and a measure
+such as recall is then undefined. **Stratified** cross-validation divides each class separately, so that every fold has
+nearly the same class proportions.
+
+```python
+import numpy as np
+from sklearn.model_selection import KFold, StratifiedKFold
+
+y = np.repeat([0, 1], [95, 5])
+for name, splitter in (("random", KFold(5, shuffle=True, random_state=2)),
+                       ("stratified", StratifiedKFold(5, shuffle=True, random_state=2))):
+    counts = [int(y[test].sum()) for _, test in splitter.split(np.zeros((100, 1)), y)]
+    print(f"{name:<11} positives per fold: {counts}")
+```
+
+```output
+random      positives per fold: [1, 0, 3, 1, 0]
+stratified  positives per fold: [1, 1, 1, 1, 1]
+```
+
+Stratification removes a source of noise and introduces no bias worth mentioning. It is a sensible default for
+classification, and it can be applied to regression by forming classes from ranges of the target.
+
+## Groups
+
+In many datasets several rows belong to the same person, shop, device or document. Rows of one group resemble each other in
+ways that are not covered by the features we intend to use. A flexible model may learn the characteristics of each group and
+use them for the held-out rows of the same group. This works in the validation and fails for new groups.
+
+**Group cross-validation** assigns whole groups to folds, so that no group appears on both sides.
+
+```python
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import GroupKFold, cross_val_score
+
+rng = np.random.default_rng(0)
+patients, visits = 60, 8
+g = np.repeat(np.arange(patients), visits)
+fixed = rng.standard_normal((patients, 3))[g]                # age, height, ...: constant per patient
+varying = rng.standard_normal((len(g), 2))
+level = rng.normal(0, 3, patients)[g]                        # personal level, unrelated to any feature
+y = varying[:, 0] + level + rng.normal(0, 1, len(g))
+X = np.c_[fixed, varying]
+
+model = RandomForestRegressor(100, random_state=0)
+random = cross_val_score(model, X, y, cv=KFold(5, shuffle=True, random_state=0), scoring="r2")
+grouped = cross_val_score(model, X, y, cv=GroupKFold(5), groups=g, scoring="r2")
+print(f"R^2 with random folds:  {random.mean():.2f}")
+print(f"R^2 with whole patients held out: {grouped.mean():.2f}")
+```
+
+```output
+R^2 with random folds:  0.73
+R^2 with whole patients held out: -0.19
+```
+
+The personal level is unrelated to all features, and for a new patient it cannot be predicted. The forest uses the three
+constant features as a fingerprint of the patient, and random folds reward it for that. With whole patients held out the
+score falls below zero, which means that predicting the overall mean would be better for new patients.
+
+Which division is right depends on the application. If the model will be used for *future visits of the same patients*,
+knowledge about the patient is legitimate, and the folds should separate earlier from later visits. If it will be used for
+new patients, groups must be kept together. Roberts and co-authors give a systematic account for data with structure in time,
+space and hierarchy, with examples from ecology [1].
+
+## Time order
+
+For forecasting, the training data must precede the test data. **Forward validation** uses an expanding window. The model is
+trained on the first part of the series and tested on the next block, then trained on both and tested on the following block,
+and so on. A shuffled division would train on Tuesday and Thursday and test on Wednesday, a task that never occurs in use.
+
+How much harm shuffling does depends on the process. We compare a series whose level drifts like a random walk with a
+stationary series that fluctuates around a fixed mean. In both, the forecast uses the calendar time and the value of the
+previous day.
+
+```python
+from sklearn.model_selection import TimeSeriesSplit
+
+def series(kind, n, rng):
+    e, x = rng.standard_normal(n), np.zeros(n)
+    for t in range(1, n):
+        x[t] = (1.0 if kind == "random walk" else 0.6) * x[t - 1] + e[t]
+    return x
+
+def rmse(cv, X, y):
+    s = cross_val_score(RandomForestRegressor(50, min_samples_leaf=5, random_state=0), X, y, cv=cv,
+                        scoring="neg_mean_squared_error")
+    return np.sqrt(-s.mean())
+
+rng = np.random.default_rng(1)
+print("series         shuffled   forward   true future error")
+for kind in ("random walk", "stationary"):
+    r = np.zeros(3)
+    for _ in range(12):
+        x = series(kind, 481, rng)
+        X, y = np.c_[np.arange(480), x[:-1]], x[1:]
+        past, fut = slice(0, 400), slice(400, 480)
+        m = RandomForestRegressor(50, min_samples_leaf=5, random_state=0).fit(X[past], y[past])
+        true = np.sqrt(((y[fut] - m.predict(X[fut]))**2).mean())
+        r += [rmse(KFold(5, shuffle=True, random_state=0), X[past], y[past]), rmse(TimeSeriesSplit(5), X[past], y[past]), true]
+    print("{:<14} {:8.2f} {:9.2f} {:12.2f}".format(kind, *(r / 12)))
+```
+
+```output
+series         shuffled   forward   true future error
+random walk        1.06      4.04         2.94
+stationary         1.05      1.07         1.06
+```
+
+For the drifting series the shuffled score is far too optimistic. A held-out day lies between training days whose values are
+close to its own, whereas the real future lies outside the range seen so far. Forward validation warns of the problem. In
+this example it is even pessimistic, because its first rounds train on short histories.
+
+For the stationary series the shuffled score is close to the truth. Bergmeir, Hyndman and Koo proved that ordinary
+cross-validation is valid for autoregressive models with uncorrelated errors [2], and it uses the data more efficiently. In
+practice one rarely knows that a series is stationary, and forward validation is the safer habit.
+
+## Overlap and gaps
+
+Even forward validation can leak. Suppose that the target is the return over the *next 20 days* and the model is evaluated on
+the day after the end of the training period. The targets of the last 20 training days contain values from the test period.
+The remedy is a **gap**: the examples between the training and the test block whose targets reach into the test period are
+removed. The `gap` parameter of `TimeSeriesSplit` does this.
+
+The same kind of overlap occurs in space, when neighbouring map tiles are divided at random, and in text, when almost
+identical documents fall on both sides. Duplicates should be found before any division is made. In all cases the remedy is to
+hold out blocks that are larger than the range of the dependence.
+
+## Reading a suspicious score
+
+A leak rarely announces itself. Some signs deserve attention. The validation score is much better than previous work on the
+same problem. A single feature, such as a record number or a time stamp, has an unexpectedly high importance. The score falls
+sharply when the division is changed from random to grouped or time-ordered. The last comparison is cheap, and the difference
+between the two scores measures how much of the performance rests on recognizing groups or neighbours.
+
+## Summary
+
+Cross-validation estimates future performance only if the held-out data relate to the training data as future data will.
+Stratified folds keep class proportions equal and reduce noise. When rows form groups and the model is meant for new groups,
+whole groups must be held out.
+
+For forecasting, training data should precede test data, with a gap if targets or features overlap in time. Shuffled folds
+can be harmless for stationary series and are badly misleading for series that drift. Comparing the scores of different
+divisions is a simple test for leakage.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import GroupKFold, KFold, cross_val_score
+
+rng = np.random.default_rng(5)
+groups, size = 40, 10
+g = np.repeat(np.arange(groups), size)
+X = np.c_[rng.standard_normal((groups, 4))[g], rng.standard_normal((400, 4))]
+for spread in (0.0, 1.0, 3.0):
+    y = X[:, 4] + rng.normal(0, spread, groups)[g] + rng.standard_normal(400)
+    for name, m in (("ridge", Ridge(1.0)), ("forest", RandomForestRegressor(60, random_state=0))):
+        a = cross_val_score(m, X, y, cv=KFold(5, shuffle=True, random_state=0)).mean()
+        b = cross_val_score(m, X, y, cv=GroupKFold(5), groups=g).mean()
+        print(f"group effect {spread}, {name:<6}: random folds R^2 {a:5.2f}, grouped {b:5.2f}")
+```
+
+```output
+group effect 0.0, ridge : random folds R^2  0.42, grouped  0.39
+group effect 0.0, forest: random folds R^2  0.30, grouped  0.32
+group effect 1.0, ridge : random folds R^2  0.24, grouped  0.09
+group effect 1.0, forest: random folds R^2  0.35, grouped  0.02
+group effect 3.0, ridge : random folds R^2  0.24, grouped -0.16
+group effect 3.0, forest: random folds R^2  0.88, grouped -0.45
+```
+
+The gap between the two divisions grows with the group effect and is larger for the forest, which can isolate single groups.
+Remove the four constant features from `X` and see what remains of the gap.
+
+## Exercise
+
+### 1. Choosing the division
+
+Which division suits each case? (a) Predicting tomorrow's electricity demand from past years. (b) Detecting tumours in images
+from five hospitals, for use in a sixth. (c) Classifying independent e-mails, 3% of which are fraudulent.
+
+<details>
+<summary>Solution</summary>
+
+(a) Forward validation with test blocks after the training period. (b) Groups by hospital: train on four, test on the fifth,
+five times. (c) Stratified folds, after removing duplicates. If fraud changes over time, a time-ordered split is better.
+</details>
+
+### 2. Empty folds
+
+A dataset of 1,000 rows has 8 positives and is divided at random into 10 folds of 100. What is the expected number of
+positives per fold, and what is approximately the probability that a given fold has none?
+
+<details>
+<summary>Solution</summary>
+
+The expected number is $0.8$. Each positive lies in the given fold with probability $0.1$, so the probability of none is
+about $0.9^8 \approx 0.43$. Even with stratification two folds would have no positive case. Fewer folds, or repeated 5-fold
+cross-validation, are appropriate here.
+</details>
+
+### 3. A splitter for forward validation
+
+Complete the generator with an expanding training window, test blocks of equal size at the end of the series, and a gap.
+
+```
+import numpy as np
+
+def forward_splits(n, folds, test_size, gap=0):
+    for j in range(folds):
+        test_start = n - (folds - j) * test_size
+        train = np.arange(0, ...)
+        test = np.arange(..., ...)
+        yield train, test
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.model_selection import TimeSeriesSplit
+
+def forward_splits(n, folds, test_size, gap=0):
+    for j in range(folds):
+        test_start = n - (folds - j) * test_size
+        yield np.arange(0, test_start - gap), np.arange(test_start, test_start + test_size)
+
+ref = TimeSeriesSplit(4, test_size=10, gap=5).split(np.zeros(100))
+for (a, b), (c, d) in zip(forward_splits(100, 4, 10, gap=5), ref):
+    same = np.array_equal(a, c) and np.array_equal(b, d)
+    print(f"train 0-{a[-1]}, test {b[0]}-{b[-1]}, same as scikit-learn: {same}")
+```
+
+```output
+train 0-54, test 60-69, same as scikit-learn: True
+train 0-64, test 70-79, same as scikit-learn: True
+train 0-74, test 80-89, same as scikit-learn: True
+train 0-84, test 90-99, same as scikit-learn: True
+```
+</details>
+
+### 4. The effective number of observations
+
+A dataset has $m$ groups with $r$ rows each. Rows of one group have correlation $\rho$. Use formula (5) of Chapter 12 to find
+the variance of the overall mean, and express it as $\sigma^2/n_{\text{eff}}$. Evaluate $n_{\text{eff}}$ for 200 patients
+with 10 images and $\rho = 0.8$.
+
+<details>
+<summary>Solution</summary>
+
+The mean of one group has variance $\sigma^2\big(\rho + (1 - \rho)/r\big) = \sigma^2\big(1 + (r - 1)\rho\big)/r$. Dividing by
+$m$ gives $n_{\text{eff}} = mr/\big(1 + (r - 1)\rho\big)$. Here it is $2000/8.2 \approx 244$, not far from the number of
+patients. A confidence interval that treats the 2,000 images as independent is too short by a factor of almost three.
+</details>
+
+## References
+
+1. D. R. Roberts et al., "Cross-validation strategies for data with temporal, spatial, hierarchical, or phylogenetic
+   structure", *Ecography* 40 (2017), 913–929, [doi:10.1111/ecog.02881](https://doi.org/10.1111/ecog.02881). A comprehensive
+   guide to blocked divisions. Free.
+2. C. Bergmeir, R. J. Hyndman and B. Koo, "A note on the validity of cross-validation for evaluating autoregressive time
+   series prediction", *Computational Statistics & Data Analysis* 120 (2018), 70–83,
+   [doi:10.1016/j.csda.2017.11.003](https://doi.org/10.1016/j.csda.2017.11.003). When shuffled folds are acceptable for time
+   series.
+3. scikit-learn User Guide, [Cross-validation](https://scikit-learn.org/stable/modules/cross_validation.html). Pictures of
+   all splitters, including the stratified and grouped versions. Free.

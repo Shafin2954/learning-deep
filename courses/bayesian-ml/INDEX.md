@@ -59,5 +59,5 @@ Three habits the course is built around:
 - **Check the model, then compare it.** Posterior predictive checks ask whether a model is wrong;
   PSIS-LOO asks which of several wrong models predicts best. They are different questions.
 
-Prerequisites: Probability & Statistics (especially ch. 16, Bayesian inference basics), Math &
+Prerequisites: Probability & Statistics (especially ch. 27–29, Bayesian inference basics), Math &
 Optimization (gradients, Cholesky, eigenvalues), and PyTorch basics from DL Foundations.

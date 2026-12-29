@@ -43,8 +43,8 @@ first two exists on the branch `ccr-b10808ff-y3iti6` and is deliberately not mer
 
 ## Book-style rewrite (CLAUDE.md rule 13)
 
-Done for all of math-optimization: 31 teaching chapters, one topic each, with figures and checked references. It is the
-model for the other courses, which are still in the style of rule 12. Per chapter: split if it covers two topics, write
+Done for all of math-optimization (31 teaching chapters) and probability-statistics (34 teaching chapters), one topic each,
+with figures and checked references. They are the model for the other courses, which are still in the style of rule 12. Per chapter: split if it covers two topics, write
 connected prose, draw the figures in `tools/figures/<course>.py`, fill the outputs, and open every reference link. When a
 split changes numbers, run `tools/renumber_course.py` and update the capstone, INDEX.md, PLAN.md, README.md,
 `web/app/page.tsx`, and the references from other courses.

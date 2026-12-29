@@ -460,6 +460,53 @@ def kfold_diagram():
     ax.plot([6.35, 6.5, 6.5, 6.35], [.1, .1, 4.9, 4.9], color=MUTED, lw=1.2); ax.text(6.62, 2.5, "average", va="center", color=INK); return fig
 
 
+@figure
+def split_schemes():
+    from matplotlib.patches import Rectangle
+    r = np.random.default_rng(4); fig, axes = plt.subplots(3, 1, figsize=(8.6, 5.4)); n = 24; T, H, U = "#cfe1f8", ORANGE, "#e9ecef"; perm = r.permutation(n)
+    def draw(ax, rows, t):
+        ax.axis("off"); ax.set_xlim(-4.6, 24.2); ax.set_ylim(-.9, 4.9); ax.text(-4.6, 4.45, t, color=INK, fontsize=11.5)
+        for i, row in enumerate(rows):
+            ax.text(-.4, 3 - i + .45, f"round {i + 1}", ha="right", va="center", color=MUTED, fontsize=9.5)
+            for j, c in enumerate(row): ax.add_patch(Rectangle((j + .04, 3 - i + .08), .92, .78, color=c, lw=0))
+        for q in range(0, 25, 4): ax.plot([q, q], [-.05, 4.05], color=INK, lw=.9)
+    draw(axes[0], [[H if j in perm[i::4] else T for j in range(n)] for i in range(4)], "random folds: every group is split")
+    G = [(0,), (1,), (2,), (3,)]; gs = [(0, 4), (1, 5), (2,), (3,)]; draw(axes[1], [[H if j // 4 in g else T for j in range(n)] for g in gs], "whole groups held out")
+    draw(axes[2], [[T if j < 8 + 4 * i else H if j < 12 + 4 * i else U for j in range(n)] for i in range(4)], "forward validation: training precedes testing"); axes[2].annotate("", xy=(24, -.5), xytext=(0, -.5), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=1.1)); axes[2].text(12, -.62, "time", ha="center", va="top", color=MUTED, fontsize=10); return fig
+
+
+@figure
+def reliability_diagrams():
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.naive_bayes import GaussianNB
+    r = np.random.default_rng(0)
+
+    def make(n): z = r.standard_normal((n, 4)); X = np.repeat(z, 5, axis=1) + .5 * r.standard_normal((n, 20)); return X, (r.random(n) < 1 / (1 + np.exp(-z @ [2.2, -1.6, 1.3, .9]))).astype(int)
+    (a, c), (b, d) = make(6000), make(6000); fig, axes = plt.subplots(2, 3, figsize=(9.8, 4.9), height_ratios=[3, 1], sharex=True)
+    for k, (m, t) in enumerate(((LogisticRegression(max_iter=2000), "logistic regression"), (GaussianNB(), "naive Bayes"), (RandomForestClassifier(100, random_state=0, n_jobs=-1), "random forest"))):
+        p = m.fit(a, c).predict_proba(b)[:, 1]; i = np.minimum((p * 10).astype(int), 9); n = np.bincount(i, minlength=10); q = np.bincount(i, p, 10) / n; f = np.bincount(i, d, 10) / n; ax = axes[0, k]; ax.plot([0, 1], [0, 1], color=MUTED, lw=1.2, ls=(0, (4, 3))); ax.plot(q, f, "o-", color=BLUE, lw=2, ms=5); ax.set_title(t); ax.set_ylim(0, 1); ax.set_xlim(0, 1); h = axes[1, k]; h.bar(np.arange(10) / 10 + .05, n, width=.09, color="#a9c9f3"); h.set_ylim(0, 2600); h.grid(axis="x", visible=False); h.set_xlabel("predicted probability"); h.set_xticks([0, .5, 1]); h.set_yticks([0, 1000, 2000], ["0", "1,000", "2,000"] if k == 0 else [])
+        if k: ax.set_yticklabels([])
+    axes[0, 0].set_ylabel("observed frequency"); axes[1, 0].set_ylabel("cases"); return fig
+
+
+@figure
+def calibration_maps():
+    from sklearn.isotonic import IsotonicRegression
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.naive_bayes import GaussianNB
+    r = np.random.default_rng(0)
+    def make(n): z = r.standard_normal((n, 4)); X = np.repeat(z, 5, axis=1) + .5 * r.standard_normal((n, 20)); return X, (r.random(n) < 1 / (1 + np.exp(-z @ [2.2, -1.6, 1.3, .9]))).astype(int)
+    lg = lambda p: np.log(np.clip(p, 1e-6, 1 - 1e-6) / (1 - np.clip(p, 1e-6, 1 - 1e-6)))
+    (A, a), (C, c), (T, t) = make(6000), make(2000), make(20000); m = GaussianNB().fit(A, a); pc, pt = m.predict_proba(C)[:, 1], m.predict_proba(T)[:, 1]; pl = LogisticRegression().fit(lg(pc)[:, None], c); iso = IsotonicRegression(out_of_bounds="clip").fit(pc, c); g = np.linspace(.0005, .9995, 1200); fig, (x, y) = plt.subplots(1, 2, figsize=(9.6, 4.2))
+    x.plot([0, 1], [0, 1], color=MUTED, lw=1.2, ls=(0, (4, 3))); x.plot(g, iso.predict(g), color=ORANGE, lw=1.8); x.plot(g, pl.predict_proba(lg(g)[:, None])[:, 1], color=BLUE, lw=2.4); x.set_title("learned functions"); x.set_xlabel("probability announced by naive Bayes"); x.set_ylabel("calibrated probability"); label(x, (.62, .33), "isotonic regression"); label(x, (.12, .62), "Platt scaling"); x.plot([.74, .7], [.38, float(iso.predict([.7])[0]) - .01], color=MUTED, lw=.8); x.plot([.24, .27], [.61, float(pl.predict_proba([[lg(.27)]])[0, 1]) + .01], color=MUTED, lw=.8)
+    y.plot([0, 1], [0, 1], color=MUTED, lw=1.2, ls=(0, (4, 3)))
+    for p, k in ((pt, MUTED), (pl.predict_proba(lg(pt)[:, None])[:, 1], BLUE)): i = np.minimum((p * 10).astype(int), 9); n = np.bincount(i, minlength=10); y.plot(np.bincount(i, p, 10) / n, np.bincount(i, t, 10) / n, "o-", color=k, lw=2, ms=5)
+    y.set_title("reliability on test data"); y.set_xlabel("predicted probability"); y.set_ylabel("observed frequency"); label(y, (.08, .5), "before"); label(y, (.34, .19), "after"); y.plot([.265, .335], [.255, .215], color=MUTED, lw=.8)
+    for q in (x, y): q.set_xlim(0, 1); q.set_ylim(0, 1); q.set_aspect("equal")
+    return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:

@@ -139,41 +139,41 @@ library.** *Uses:* ch. 1–31.
 ---
 
 ### 3. Probability, Statistics & Inference
-*The stats pillar everything else stands on.*
-1. Probability axioms, conditional, Bayes ●
-2. Random variables, expectation, variance, moments
-3. Discrete distributions (Bernoulli→NegBin, Poisson) ●
-4. Continuous distributions (Normal, Exp, Gamma, Beta) ●
-5. Joint, marginal, covariance, correlation ●
-6. MGF / PGF / CGF and what they buy you
-7. Limit theorems: LLN, CLT (simulated) ●
-8. Sampling distributions & standard error
-9. Estimation: MLE & MAP from scratch ●
-10. Confidence intervals & the bootstrap ●
-11. Hypothesis testing; p-values; power; effect size
-12. Multiple testing & false discovery rate
-13. Bias–variance decomposition (simulated) ●
-14. Cross-validation theory (k-fold/stratified/group/time)
-15. Probability calibration & reliability curves ●
-16. Bayesian inference: priors, posteriors, conjugacy ●
+*The stats pillar everything else stands on.* Written in the book style of CLAUDE.md rule 13, one topic per chapter.
+
+*Probability:* 1. Probability and events · 2. Conditional probability and independence · 3. Bayes' theorem ·
+4. Random variables · 5. Expectation and variance
+*Distributions:* 6. Bernoulli, binomial, geometric · 7. Poisson · 8. Normal · 9. Exponential and gamma ·
+10. Transformations
+*Several variables:* 11. Joint distributions · 12. Covariance and correlation · 13. Conditional expectation ·
+14. Moment generating functions
+*Large samples:* 15. Law of large numbers · 16. Central limit theorem · 17. Standard error and t · 18. Chi-squared and F
+*Estimation:* 19. Maximum likelihood · 20. Bias, efficiency, Fisher information · 21. Confidence intervals ·
+22. Bootstrap
+*Testing:* 23. Hypothesis tests and p-values · 24. Comparing two groups · 25. Power and effect size ·
+26. Multiple testing
+*Bayesian inference:* 27. Beta–binomial · 28. Normal means, rates, prediction · 29. MAP and regularization
+*Evaluating models:* 30. Bias–variance · 31. Cross-validation · 32. Dependent data · 33. Measuring calibration ·
+34. Calibrating classifiers
 
 **Under the Trench**
 - *Exponential family & sufficiency* — the unifying form behind most distributions.
-- *Delta method* — variance of a transformed estimator.
-- *EM algorithm as a general tool* — MLE with latent variables.
-- *Fisher information & Cramér–Rao bound* — the best variance you can hope for.
-- *Concentration inequalities (Hoeffding, Chernoff)* — finite-sample tail bounds.
+- *Delta method in several dimensions* — covariance of a transformed estimator.
+- *EM algorithm* — MLE with latent variables.
+- *Fisher information matrix* — the several-parameter version and the natural gradient.
+- *Sub-Gaussian concentration* — finite-sample tail bounds beyond Hoeffding.
 - *Copulas* — model dependence separately from marginals.
 - *Survival analysis (Kaplan–Meier, Cox)* — time-to-event with censoring.
 - *Extreme value theory* — modeling the tails / rare maxima.
-- *Permutation & rank tests* — assumption-light alternatives to t/ANOVA.
+- *Sequential testing* — tests that stay valid under repeated looks.
+- *Conformal prediction* — prediction sets with guaranteed coverage.
 
 **Capstone — Inference toolkit.** Implement MLE for several distributions, a
 bootstrap-CI engine, permutation tests, a conjugate Bayesian updater, and a
 calibration/reliability analysis — **all from scratch** — then write a correct,
 caveated statistical analysis of a real dataset (e.g., dengue vs climate:
 Spearman vs Pearson, contingency tests). **No statsmodels for the core.** *Uses:*
-ch. 1–16.
+ch. 1–34.
 
 ---
 

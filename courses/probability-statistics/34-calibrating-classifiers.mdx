@@ -1,0 +1,362 @@
+---
+course: probability-statistics
+chapter: 34-calibrating-classifiers
+title: "Calibrating Classifiers"
+order: 34
+---
+
+## A correction learned from data
+
+The naive Bayes classifier of the last chapter announces 99% where 90% would be right, and 14% where 34% would be right. The
+deviations are systematic, and what is systematic can be corrected. We look for a function $g$ that translates the announced
+probability or score $s$ of the model into a better probability $g(s)$.
+
+This is a small learning problem with a single feature, the score, and the label $y$ as the target. The ideal solution is
+$g(s) = P(Y = 1 \mid s)$. The function should be increasing, so that the ranking of the cases by the model is preserved. The
+classifier itself is not touched, and for this reason the method is called **post-hoc calibration**.
+
+One rule must be observed. The function $g$ may not be fitted to the data on which the model was trained. A flexible model
+fits its training data almost perfectly, so its training scores are far more extreme than its scores on new data. A
+correction learned from them would answer the wrong question. We need a separate **calibration set**, or out-of-fold
+predictions from the cross-validation of Chapter 31.
+
+## Platt scaling
+
+The simplest choice is a logistic function with two parameters,
+
+$$
+g(s) = \frac{1}{1 + e^{-(a s + b)}} . \tag{1}
+$$
+
+It is known as **Platt scaling** after John Platt, who introduced it for support vector machines, whose scores are not
+probabilities. The parameters are found by maximum likelihood, that is, by logistic regression with $s$ as the only feature.
+
+When the model already outputs a probability $\hat p$, its log-odds $s = \log\frac{\hat p}{1 - \hat p}$ are the natural
+input. With $a = 1$ and $b = 0$ the prediction then stays as it is. A slope below 1 moves all probabilities towards the
+middle and corrects overconfidence, and a slope above 1 corrects underconfidence. The intercept $b$ shifts the log-odds of
+all cases by the same amount, which is what a changed base rate requires.
+
+**Temperature scaling** is the special case $b = 0$, $a = 1/T$ with a single parameter $T$. For classifiers with many
+classes, all scores before the softmax are divided by the same $T$. The class with the highest probability remains the same,
+so accuracy does not change. Guo and co-authors found this one parameter sufficient for many neural networks [1].
+
+## Isotonic regression
+
+Platt scaling assumes the shape (1). **Isotonic regression** assumes only that $g$ is increasing. Among all increasing
+functions it chooses the one with the smallest squared error on the calibration set,
+
+$$
+\min_{g_1 \le g_2 \le \cdots \le g_n}\; \sum_{i=1}^{n} (y_i - g_i)^2 , \tag{2}
+$$
+
+where the cases are sorted by their score. Zadrozny and Elkan proposed it for calibration [2].
+
+The solution is a step function, found by the **pool adjacent violators** algorithm. We go through the sorted cases and start
+with every label as its own block. Whenever a block has a larger mean than the block to its right, the two are merged into
+one block with their common mean. This is repeated until the means increase from left to right.
+
+**Example 1.** Let the labels in order of the score be $0, 1, 0, 0, 1, 1$. The second and third violate the order and are
+merged into a block with mean $1/2$. The fourth label, 0, is smaller, and merging gives the block $1, 0, 0$ with mean $1/3$.
+The result is $0, \frac13, \frac13, \frac13, 1, 1$.
+
+```python
+import numpy as np
+
+def pool_adjacent_violators(y):
+    blocks = []                                     # each block: [sum, count]
+    for v in y:
+        blocks.append([float(v), 1])
+        while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] >= blocks[-1][0] / blocks[-1][1]:
+            total, count = blocks.pop()
+            blocks[-1][0] += total
+            blocks[-1][1] += count
+    return np.concatenate([np.full(c, s / c) for s, c in blocks])
+
+print(pool_adjacent_violators([0, 1, 0, 0, 1, 1]).round(3))
+```
+
+```output
+[0.    0.333 0.333 0.333 1.    1.   ]
+```
+
+The example also reveals a weakness. The two highest cases receive the probability 1, on the evidence of two observations.
+With small calibration sets isotonic regression overfits, and it produces zeros and ones that are severely punished by the
+cross-entropy loss.
+
+## Both methods at work
+
+We take the data of Chapter 33, train naive Bayes and the random forest, and calibrate them on 2,000 separate cases.
+
+```python
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
+from sklearn.naive_bayes import GaussianNB
+
+def make_data(n, rng):
+    z = rng.standard_normal((n, 4))
+    X = np.repeat(z, 5, axis=1) + 0.5 * rng.standard_normal((n, 20))
+    return X, (rng.random(n) < 1 / (1 + np.exp(-z @ [2.2, -1.6, 1.3, 0.9]))).astype(int)
+
+def logit(p):
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return np.log(p / (1 - p))
+
+def ece(p, y, m=10):
+    b = np.minimum((p * m).astype(int), m - 1)
+    return sum(abs((y[b == k] - p[b == k]).sum()) for k in range(m)) / len(p)
+
+rng = np.random.default_rng(0)
+(Xtr, ytr), (Xcal, ycal), (Xte, yte) = (make_data(n, rng) for n in (6000, 2000, 20_000))
+
+print("                          ECE    Brier   accuracy")
+for name, model in (("naive Bayes", GaussianNB()), ("forest", RandomForestClassifier(100, random_state=0, n_jobs=-1))):
+    model.fit(Xtr, ytr)
+    pc, pt = model.predict_proba(Xcal)[:, 1], model.predict_proba(Xte)[:, 1]
+    platt = LogisticRegression().fit(logit(pc)[:, None], ycal)
+    iso = IsotonicRegression(out_of_bounds="clip").fit(pc, ycal)
+    out = {"uncalibrated": pt, "Platt": platt.predict_proba(logit(pt)[:, None])[:, 1], "isotonic": iso.predict(pt)}
+    for kind, q in out.items():
+        print(f"{name:<12} {kind:<13} {ece(q, yte):.3f}   {((q - yte)**2).mean():.4f}   {((q > 0.5) == yte).mean():.3f}")
+    print(f"{'':12} slope {platt.coef_[0, 0]:.2f}, intercept {platt.intercept_[0]:.2f}")
+```
+
+```output
+                          ECE    Brier   accuracy
+naive Bayes  uncalibrated  0.096   0.1342   0.827
+naive Bayes  Platt         0.007   0.1203   0.828
+naive Bayes  isotonic      0.020   0.1220   0.827
+             slope 0.39, intercept -0.05
+forest       uncalibrated  0.029   0.1267   0.821
+forest       Platt         0.011   0.1257   0.821
+forest       isotonic      0.011   0.1262   0.820
+             slope 1.14, intercept -0.03
+```
+
+Both methods remove most of the calibration error. The fitted slopes agree with the diagnosis of Chapter 33. The slope for
+naive Bayes is far below 1, because the model counts its evidence several times, and the slope for the forest is above 1. The
+accuracy hardly changes. The improvement lies in the numbers and not in the decisions at the threshold of one half.
+
+![Calibration functions learned by Platt scaling and isotonic regression for naive Bayes](/figures/probability-statistics/calibration-maps.png)
+*Figure 1. The functions learned for naive Bayes from 2,000 cases, and the reliability of the classifier on test data before and after Platt scaling. (Simulated data.)*
+
+## Choosing between them
+
+Platt scaling has a bias if the true correction does not have the logistic shape, and little variance. Isotonic regression
+can take every increasing shape and has more variance. This is the trade-off of Chapter 30, and the size of the calibration
+set decides. We repeat the calibration of naive Bayes with sets of different sizes.
+
+```python
+model = GaussianNB().fit(Xtr, ytr)
+pt = model.predict_proba(Xte)[:, 1]
+print("calibration cases   log loss: Platt   isotonic")
+for n in (50, 200, 1000, 10_000):
+    r = np.zeros(2)
+    for _ in range(20):
+        Xc, yc = make_data(n, rng)
+        pc = model.predict_proba(Xc)[:, 1]
+        q1 = LogisticRegression().fit(logit(pc)[:, None], yc).predict_proba(logit(pt)[:, None])[:, 1]
+        q2 = np.clip(IsotonicRegression(out_of_bounds="clip").fit(pc, yc).predict(pt), 0.001, 0.999)
+        r += [-np.where(yte == 1, np.log(q), np.log(1 - q)).mean() / 20 for q in (q1, q2)]
+    print(f"{n:>17}   {r[0]:15.4f}   {r[1]:8.4f}")
+```
+
+```output
+calibration cases   log loss: Platt   isotonic
+               50            0.3910     0.4885
+              200            0.3796     0.4173
+             1000            0.3762     0.3864
+            10000            0.3754     0.3767
+```
+
+For small sets Platt scaling is clearly better. The difference vanishes as the set grows, and with very many cases isotonic
+regression wins if the shape is not logistic. As a rule of thumb, isotonic regression should have at least about a thousand
+calibration cases. In the program the isotonic probabilities are kept away from 0 and 1, since otherwise a single mistake
+would make the loss infinite.
+
+## Calibration in practice
+
+Setting aside a calibration set costs training data. The usual alternative is cross-validation. Each fold is scored by a
+model trained on the other folds, all out-of-fold scores together serve to fit $g$, and the final model is trained on
+everything. The class `CalibratedClassifierCV` in scikit-learn implements this and a variant that averages the calibrated
+models of all folds.
+
+The calibrated probabilities must be evaluated on data that were used neither for training nor for calibration. A reliability
+diagram drawn from the calibration set itself looks better than the truth, especially for isotonic regression.
+
+Post-hoc calibration has limits. It cannot repair a poor ranking, since an increasing function leaves the order unchanged. It
+corrects the average over all cases and does not guarantee calibration within subgroups. It also belongs to the distribution
+from which the calibration set was drawn. Under changed conditions the correction is out of date and should be learned again
+from recent data.
+
+## Summary
+
+Post-hoc calibration learns an increasing function from scores to probabilities on data that were not used for training.
+Platt scaling fits a logistic function with two parameters, and temperature scaling uses one. Isotonic regression fits an
+arbitrary increasing step function by merging neighbouring blocks that violate the order.
+
+Platt scaling is preferable for small calibration sets and isotonic regression for large ones when the distortion has an
+unusual shape. Calibration changes the probabilities and leaves the ranking of the cases as it was. It must be checked on
+fresh data and repeated when conditions change.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(1)
+n = 4000
+score = rng.normal(0, 2, n)                                    # log-odds announced by a model
+y = rng.random(n) < 1 / (1 + np.exp(-(0.5 * score - 1.0)))     # reality: half as sure, lower base rate
+
+cal, test = slice(0, 2000), slice(2000, None)
+g = LogisticRegression().fit(score[cal, None], y[cal])
+print(f"slope {g.coef_[0, 0]:.2f}, intercept {g.intercept_[0]:.2f}")
+
+def log_loss(p, y):
+    return -np.where(y, np.log(p), np.log(1 - p)).mean()
+
+before = 1 / (1 + np.exp(-score[test]))
+after = g.predict_proba(score[test, None])[:, 1]
+print(f"average prediction {before.mean():.3f} -> {after.mean():.3f}, observed share {y[test].mean():.3f}")
+print(f"log loss {log_loss(before, y[test]):.3f} -> {log_loss(after, y[test]):.3f}")
+```
+
+```output
+slope 0.45, intercept -1.03
+average prediction 0.498 -> 0.292, observed share 0.290
+log loss 0.702 -> 0.518
+```
+
+Platt scaling recovers the slope and the shift that were built into the data. Replace the line for `y` by a relation that is
+increasing but not logistic, for instance a step at zero, and compare with isotonic regression.
+
+## Exercise
+
+### 1. Pooling by hand
+
+Apply the pool adjacent violators algorithm to the labels $0, 0, 1, 0, 1, 1, 0, 1$, sorted by score.
+
+<details>
+<summary>Solution</summary>
+
+The third and fourth labels form a block with mean $1/2$. The fifth and sixth are 1, and the seventh is 0. Merging the
+seventh with the sixth gives $1/2$, which is below the fifth, so all three merge with mean $2/3$. This is above $1/2$, and
+the last label is 1. The result is $0, 0, \frac12, \frac12, \frac23, \frac23, \frac23, 1$.
+</details>
+
+### 2. Reading the parameters
+
+Platt scaling on the log-odds returns $a = 1.8$ and $b = 0$ for one model, and $a = 1.0$ and $b = -1.1$ for another. Describe
+the original errors of both models.
+
+<details>
+<summary>Solution</summary>
+
+The first is underconfident. Its log-odds must be stretched by the factor $1.8$, so an announced 70% becomes 82%. The second
+separates degrees of certainty correctly, but its probabilities are too high throughout. The odds must be multiplied by
+$e^{-1.1} \approx 1/3$. This happens when the positive class was more frequent in training than in use.
+</details>
+
+### 3. Temperature scaling
+
+Complete the function, which finds the temperature for a classifier with several classes by minimizing the cross-entropy on a
+calibration set.
+
+```
+import numpy as np
+from scipy import optimize
+
+def log_softmax(z):
+    return z - np.logaddexp.reduce(z, axis=1, keepdims=True)
+
+def fit_temperature(scores, labels):
+    def loss(log_t):
+        return ...
+    return np.exp(optimize.minimize_scalar(loss, bounds=(-3, 3), method="bounded").x)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from scipy import optimize
+
+def log_softmax(z):
+    return z - np.logaddexp.reduce(z, axis=1, keepdims=True)
+
+def fit_temperature(scores, labels):
+    def loss(log_t):
+        logp = log_softmax(scores / np.exp(log_t))
+        return -logp[np.arange(len(labels)), labels].mean()
+    return np.exp(optimize.minimize_scalar(loss, bounds=(-3, 3), method="bounded").x)
+
+rng = np.random.default_rng(2)
+true_scores = rng.normal(0, 1.5, (5000, 6))
+labels = (true_scores + rng.gumbel(size=true_scores.shape)).argmax(axis=1)   # sample from the softmax
+T = fit_temperature(3.0 * true_scores, labels)                                # a model three times too sure
+print(f"temperature {T:.2f}")
+```
+
+```output
+temperature 3.01
+```
+
+Adding Gumbel noise and taking the largest value is a way of sampling from softmax probabilities. The scores were inflated by
+the factor 3, and the fitted temperature undoes this. Searching on the logarithmic scale keeps $T$ positive.
+</details>
+
+### 4. Why the mean solves the block
+
+Show that among all constants $c$ the mean of the labels in a block minimizes $\sum (y_i - c)^2$. Explain why two
+neighbouring blocks with decreasing means must receive the same value in the solution of (2).
+
+<details>
+<summary>Solution</summary>
+
+The first part is Exercise 4 of Chapter 5. For the second, let the left block have the mean $m_1$ and the right block the
+smaller mean $m_2$. The order requires $c_1 \le c_2$. If $c_1 < c_2$, then either $c_1 < m_1$ or $c_2 > m_2$, because
+$c_1 \ge m_1 > m_2 \ge c_2$ would contradict the order. In the first case $c_1$ could be raised a little, in the second $c_2$
+lowered a little, and the squared error would decrease without violating the order. In the best solution the values are
+therefore equal.
+</details>
+
+## Under the Trench
+
+Rare and advanced topics you should at least know the name of. You won't need them daily, but you'll stop being surprised
+when you meet them.
+
+- **Exponential family and sufficiency** — most standard distributions have the form
+  $h(x)\exp(\eta(\theta)^\top T(x) - A(\theta))$, and the statistic $T(x)$ carries all the information about $\theta$.
+- **Delta method in several dimensions** — the covariance of $g(\hat\theta)$ is approximately $J\,\Sigma\,J^\top$, where $J$
+  is the Jacobian of $g$ and $\Sigma$ the covariance of $\hat\theta$.
+- **EM algorithm** — maximum likelihood with hidden variables, alternating between computing their expected values and
+  re-estimating the parameters; the likelihood never decreases.
+- **Fisher information matrix** — the version for several parameters; its inverse bounds the covariance of unbiased
+  estimators, and it defines the natural gradient.
+- **Sub-Gaussian concentration** — generalizes Hoeffding's inequality to all variables whose tails are no heavier than normal
+  ones; the basis of bounds in learning theory.
+- **Copulas** — describe the dependence between variables separately from their marginal distributions, including the
+  tendency to take extreme values together.
+- **Survival analysis** — Kaplan–Meier curves and Cox regression for times to an event when many observations are censored.
+- **Extreme value theory** — limiting distributions for maxima, which take the place of the central limit theorem when we ask
+  about the largest flood in a century.
+- **Sequential testing** — tests that remain valid when the data are inspected repeatedly, such as Wald's sequential test and
+  confidence sequences.
+- **Conformal prediction** — turns any model into one with prediction sets of guaranteed coverage, assuming only exchangeable
+  data.
+
+## References
+
+1. C. Guo, G. Pleiss, Y. Sun and K. Q. Weinberger, "On calibration of modern neural networks", *ICML 2017*,
+   [arXiv:1706.04599](https://arxiv.org/abs/1706.04599). Comparison of calibration methods and temperature scaling. Free.
+2. B. Zadrozny and C. Elkan, "Transforming classifier scores into accurate multiclass probability estimates", *Proceedings of
+   KDD 2002*, 694–699, [doi:10.1145/775047.775151](https://doi.org/10.1145/775047.775151). Isotonic regression for
+   calibration.
+3. A. Niculescu-Mizil and R. Caruana, "Predicting good probabilities with supervised learning", *Proceedings of ICML 2005*,
+   625–632, [doi:10.1145/1102351.1102430](https://doi.org/10.1145/1102351.1102430). Platt scaling and isotonic regression for
+   ten learning methods, and the influence of the size of the calibration set.
+4. scikit-learn User Guide, [Probability calibration](https://scikit-learn.org/stable/modules/calibration.html).
+   `CalibratedClassifierCV` and calibration curves with examples. Free.

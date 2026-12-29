@@ -61,7 +61,7 @@ All of them are live.
 |---|--------|-------|----------|--------|
 | 1 | Python for Data Work | Foundations | 13 | ✅ Live |
 | 2 | Math & Optimization | Foundations | 32 | ✅ Live |
-| 3 | Probability & Statistics | Foundations | 17 | ✅ Live |
+| 3 | Probability & Statistics | Foundations | 35 | ✅ Live |
 | 4 | Data Wrangling & EDA | Foundations | 15 | ✅ Live |
 | 5 | Classical ML | Core ML | 17 | ✅ Live |
 | 6 | Time Series Forecasting | Core ML | 13 | ✅ Live |

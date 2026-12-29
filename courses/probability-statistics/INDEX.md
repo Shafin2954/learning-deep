@@ -1,75 +1,109 @@
 # Probability, Statistics & Inference
 
-The mathematical pillar that everything else in ML stands on. Not a survey — every result
-is derived, simulated, and connected to what you'll actually do with it in a model or
-competition. Bayesian and frequentist perspectives are both given their due.
+Probability describes what data look like when we know the process that generates them. Statistics works in the other
+direction and asks what the data tell us about the process. This course treats both, up to the questions that arise when
+machine-learning models are evaluated: how good is this model, how sure are we, and can its probabilities be trusted?
+Results are derived, checked by simulation, and illustrated with figures. Every chapter treats one topic and ends with a
+summary, exercises with solutions, and annotated references, most of them free.
 
-Pitched at: solid calculus and linear algebra, first exposure to probability may be rusty.
-No statistics prerequisites assumed.
-
-**In plain words:** probability is the maths of not knowing for sure, and statistics is how
-you learn from data anyway. This course goes from "what does 30% chance mean?" (ch. 1–6) to
-why averages behave predictably (ch. 7–8), how to estimate things and say how sure you are
-(ch. 9–10), how to test claims without fooling yourself (ch. 11–12), and the ideas machine
-learning leans on every day — bias vs variance, cross-validation, calibrated probabilities,
-and Bayesian updating (ch. 13–16). Every result is simulated with real code, and every
-output on the page is what that code actually prints.
+The course assumes basic calculus (derivatives and simple integrals) and some Python. Vectors and matrices appear only in
+a few places.
 
 ---
 
 ## Chapters
 
-**Part 1 — Foundations of probability**
-1. Probability axioms, conditional probability, and Bayes' theorem ●
-2. Random variables, expectation, variance, and moments
-3. Discrete distributions: Bernoulli → Poisson ●
-4. Continuous distributions: Normal, Exponential, Gamma, Beta ●
-5. Joint distributions, marginals, covariance, and correlation ●
+**Part 1: Probability**
+1. Probability and events
+2. Conditional probability and independence
+3. Bayes' theorem
+4. Random variables and their distributions
+5. Expectation and variance
 
-**Part 2 — Tools**
-6. MGF / PGF / CGF — what they buy you ●
-7. Limit theorems: LLN and CLT (simulated) ●
-8. Sampling distributions and standard error ●
+**Part 2: Distributions**
 
-**Part 3 — Inference**
-9. Estimation: MLE & MAP from scratch ●
-10. Confidence intervals & the bootstrap ●
-11. Hypothesis testing, p-values, power, effect size ●
-12. Multiple testing & false discovery rate ●
+6. Successes in repeated trials: Bernoulli, binomial, geometric
+7. The Poisson distribution
+8. The normal distribution
+9. Waiting times: exponential and gamma
+10. Transforming random variables
 
-**Part 4 — ML-facing statistics**
-13. Bias–variance decomposition (simulated) ●
-14. Cross-validation theory: k-fold, stratified, group, time-series ●
-15. Probability calibration & reliability curves ●
+**Part 3: Several variables**
 
-**Part 5 — Bayesian view**
-16. Bayesian inference: priors, posteriors, conjugacy ●
-   *(Under the Trench section here)*
+11. Joint, marginal, and conditional distributions
+12. Covariance and correlation
+13. Conditional expectation
+14. Moment generating functions
 
-**Capstone** — inference toolkit from scratch + rigorous real-data analysis.
+**Part 4: Large samples**
 
-`●` = ships runnable code.
+15. The law of large numbers
+16. The central limit theorem
+17. Standard error and the t-distribution
+18. Chi-squared and F distributions
+
+**Part 5: Estimation**
+
+19. Maximum likelihood estimation
+20. Bias, efficiency, and Fisher information
+21. Confidence intervals
+22. The bootstrap
+
+**Part 6: Testing**
+
+23. Hypothesis tests and p-values
+24. Comparing two groups
+25. Power and effect size
+26. Multiple testing
+
+**Part 7: Bayesian inference**
+
+27. Bayesian inference for a proportion
+28. Bayesian means, rates, and predictions
+29. MAP estimation and regularization
+
+**Part 8: Evaluating models**
+
+30. The bias–variance decomposition
+31. Cross-validation
+32. Cross-validation for dependent data
+33. Measuring calibration
+34. Calibrating classifiers (ends with an "Under the Trench" section on rarer topics)
+
+**Capstone**
+
+35. An inference toolkit from scratch
 
 ---
 
 ## Study notes
 
-- Ch. 1–5 are the bedrock. Spend extra time on ch. 5 (joint distributions) — dependence
-  and independence are the most misunderstood concepts in the whole curriculum.
-- Ch. 9 (MLE) is load-bearing for everything in deep learning: cross-entropy loss *is*
-  negative log-likelihood under an MLE lens.
-- Ch. 13–14 (bias-variance, CV) appear again in Course 5 (Classical ML) and Course 4
-  (Data Wrangling). Read them here for the theoretical basis.
-- Ch. 16 (Bayesian) is a preview of Course 16 (Bayesian & Probabilistic ML). The conjugate
-  models here are the simplest cases — the full MCMC/VI treatment comes later.
+- **The shortest useful path** is 1 to 6, 8, 12, 15 to 17, 19, 21 to 23, 27, 30 and 31. It is enough to follow the
+  machine-learning courses.
+- Chapters 15 to 17 form the bridge between the two halves of the course. Every interval and every test later on rests on
+  the standard error introduced there.
+- Chapter 19 explains where the loss functions of machine learning come from, and Chapter 29 does the same for
+  regularization. They are worth reading together.
+- Chapters 23 to 26 should be read as a unit. A p-value without knowledge of power and of the number of tests is easily
+  misread.
+- Chapters 30 to 34 can be read early by anyone who already trains models, with earlier chapters looked up as needed.
+- Chapter 14 is the most technical one. It may be skipped at first, since later chapters use only its results.
+- Many statements about statistical methods are checked by simulation. Changing the assumptions in these programs is the
+  best way to learn where a method stops working.
 
-## Prerequisites
+## Environment
 
-Calculus (integration, differentiation), basic linear algebra (vectors, matrices). The
-`tabular-kaggle` fast-track or equivalent ML exposure is helpful but not required.
+`numpy`, `scipy` and `scikit-learn`. `docker compose up` starts the kernel on port 8000.
 
 ## Reference anchors
 
-DeGroot & Schervish, *Probability and Statistics* (4th ed.) — the rigorous foundations.
-Casella & Berger, *Statistical Inference* (2nd ed.) — the graduate reference.
-All code is independent of those texts; content is written for this course and this audience.
+Each chapter lists its own references. The following books and courses accompany the whole course.
+
+- J. K. Blitzstein and J. Hwang, [*Introduction to Probability*](http://probabilitybook.net). Free online version.
+- C. M. Grinstead and J. L. Snell, [*Introduction to Probability*](https://math.dartmouth.edu/~prob/prob/prob.pdf). Free PDF.
+- J. Orloff and J. Bloom, [*Introduction to Probability and
+  Statistics*](https://ocw.mit.edu/courses/18-05-introduction-to-probability-and-statistics-spring-2022/), MIT
+  OpenCourseWare. Free notes and problems.
+- B. Efron and T. Hastie, [*Computer Age Statistical Inference*](https://hastie.su.domains/CASI/). Free PDF.
+- A. Gelman et al., [*Bayesian Data Analysis*](https://sites.stat.columbia.edu/gelman/book/). Free PDF for non-commercial
+  use.

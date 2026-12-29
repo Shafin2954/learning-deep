@@ -36,9 +36,9 @@ const HOME_COURSES: Record<string, { tagline: string; chapters: number; badge: s
     badge: 'Ch 1 – 32',
   },
   'probability-statistics': {
-    tagline: '16 chapters: probability theory, MLE/MAP, confidence intervals, hypothesis testing, and Bayesian inference.',
-    chapters: 17,
-    badge: 'Ch 1 – 17',
+    tagline: '34 short chapters: probability, distributions, limit theorems, estimation, the bootstrap, testing, Bayesian inference, cross-validation, and calibration, with figures and references.',
+    chapters: 35,
+    badge: 'Ch 1 – 35',
   },
   'data-wrangling-eda': {
     tagline: '14 chapters: EDA workflow, missing data, feature engineering, leakage, and leak-proof sklearn Pipelines.',
