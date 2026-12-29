@@ -174,6 +174,119 @@ def qq_plots():
     axes[0].set_ylabel("sample value"); return fig
 
 
+@figure
+def poisson_process():
+    r = np.random.default_rng(5); g = r.exponential(.5, 4000); t = np.cumsum(g); u = t[t < 30]; fig, (a, b) = plt.subplots(2, 1, figsize=(7.4, 4.4), height_ratios=[1, 3.2]); a.vlines(u, 0, 1, color=BLUE, lw=1.8); a.axhline(0, color=INK, lw=1); a.set_yticks([]); a.set_xlim(0, 30); a.set_ylim(0, 1.15); a.grid(False); a.set_title(f"{len(u)} arrivals in 30 minutes", fontsize=11); a.spines["left"].set_visible(False); a.set_xlabel("minutes")
+    x = np.linspace(0, 3, 300); b.hist(g, bins=np.arange(0, 3.01, .1), density=True, color="#a9c9f3"); b.plot(x, 2 * np.exp(-2 * x), color=ORANGE, lw=2.2); label(b, (.62, 1.1), "density $2e^{-2t}$"); b.set_xlabel("gap between arrivals (minutes)"); b.set_ylabel("density"); b.set_xlim(0, 3); return fig
+
+
+@figure
+def gamma_shapes():
+    from scipy import stats
+    x = np.linspace(.001, 3, 600); fig, ax = plt.subplots(figsize=(6.8, 3.8))
+    for k, c, p in ((1, BLUE, (.1, 1.02)), (3, ORANGE, (.02, .5)), (20, AQUA, (1.22, 1.45))): ax.plot(x, stats.gamma.pdf(x, k, scale=1 / k), color=c, lw=2.2)
+    label(ax, (.04, 1.05), "shape 1"); label(ax, (1.75, .42), "shape 3"); label(ax, (1.22, 1.45), "shape 20"); ax.set_xlim(0, 3); ax.set_ylim(0, 1.9); ax.set_xlabel("time, in units of the mean"); ax.set_ylabel("density"); return fig
+
+
+@figure
+def change_of_variables():
+    from scipy import stats
+    q = stats.norm.ppf(np.linspace(0, 1, 9)[1:-1]) * .7; S = np.r_[-1.75, q, 1.6]; x = np.linspace(-1.9, 1.65, 300); fig, ax = plt.subplots(figsize=(7, 5)); ax.plot(x, np.exp(x), color=INK, lw=1.8)
+    f = lambda t: stats.norm.pdf(t, 0, .7); g = lambda y: f(np.log(y)) / y; H = 1.5
+    for i in range(8):
+        c = "#7fb1ee" if i % 2 else "#cfe1f8"; t = np.linspace(S[i], S[i + 1], 60); y = np.exp(t); ax.fill_between(t, -.25 - H * f(t), -.25, color=c, lw=0); ax.fill_betweenx(y, -2.2 - H * g(y), -2.2, color=c, lw=0)
+    for v in q: ax.plot([v, v, -2.2], [-.25, np.exp(v), np.exp(v)], color="#b5bcc5", lw=.8, zorder=1)
+    ax.plot(x, -.25 - H * f(x), color=BLUE, lw=1.8); y = np.linspace(.12, 5, 400); ax.plot(-2.2 - H * g(y), y, color=BLUE, lw=1.8)
+    label(ax, (.55, 3.3), "$y = e^x$", fontsize=12); label(ax, (.75, -.85), "density of $X$"); label(ax, (-3.5, 2.6), "density of $Y$"); ax.set_xlim(-3.7, 1.7); ax.set_ylim(-1.2, 5); ax.axis("off"); return fig
+
+
+@figure
+def inverse_transform():
+    x = np.linspace(0, 4, 300); F = 1 - np.exp(-x); u = (np.arange(20) + .5) / 20; fig, ax = plt.subplots(figsize=(6.6, 4)); ax.plot(x, F, color=INK, lw=1.8); q = -np.log(1 - u)
+    for a, b in zip(u, q): ax.plot([0, b, b], [a, a, 0], color="#a9c9f3", lw=1)
+    ax.scatter(q, np.zeros(20), color=ORANGE, s=26, zorder=6, clip_on=False); ax.scatter(np.zeros(20), u, color=BLUE, s=26, zorder=6, clip_on=False); label(ax, (2.6, .82), "CDF $F(x)$"); ax.set_xlabel("sample $x = F^{-1}(u)$"); ax.set_ylabel("uniform value $u$"); ax.set_xlim(0, 4); ax.set_ylim(0, 1.03); ax.grid(False); return fig
+
+
+@figure
+def joint_normal():
+    from scipy import stats
+    g = np.linspace(-3, 3, 200); X, Y = np.meshgrid(g, g); r = .7; Z = np.exp(-(X**2 - 2 * r * X * Y + Y**2) / (2 * (1 - r * r))); fig, (a, b) = plt.subplots(1, 2, figsize=(9.4, 4.2), width_ratios=[1.05, 1])
+    a.contour(X, Y, Z, levels=[.05, .2, .4, .6, .8, .95], colors=BLUE, linewidths=1.3); a.set_aspect("equal"); a.set_xlim(-3, 3.9); a.set_ylim(-3, 3.9); f = stats.norm.pdf(g); a.fill_between(g, 3.05, 3.05 + 2 * f, color="#d3e4fa"); a.plot(g, 3.05 + 2 * f, color=BLUE, lw=1); a.fill_betweenx(g, 3.05, 3.05 + 2 * f, color="#d3e4fa"); a.plot(3.05 + 2 * f, g, color=BLUE, lw=1)
+    for x0, c in ((-1, AQUA), (1.5, ORANGE)): a.plot([x0, x0], [-3, 3], color=c, lw=2); d = stats.norm(r * x0, np.sqrt(1 - r * r)); b.plot(g, d.pdf(g), color=c, lw=2.2)
+    b.plot(g, f, color=MUTED, lw=1.4, ls=(0, (4, 3))); label(b, (-2.9, .47), "given $x = -1$"); label(b, (1.55, .5), "given $x = 1.5$"); label(b, (-2.95, .16), "marginal"); b.set_ylim(0, .62); a.set_xlabel("$x$"); a.set_ylabel("$y$"); b.set_xlabel("$y$"); b.set_ylabel("density"); a.set_xticks(range(-3, 4)); a.set_yticks(range(-3, 4)); return fig
+
+
+@figure
+def same_marginals():
+    r = np.random.default_rng(3); n = 700; u = r.random(n); v = r.random(n); fig, axes = plt.subplots(1, 3, figsize=(9.4, 3.3)); w = (u + .12 * r.standard_normal(n)); w = np.argsort(np.argsort(w)) / n; t = np.abs(2 * u - 1)
+    for ax, y, n_ in zip(axes, (v, w, t), ("independent", "rising together", "a V-shaped curve")): ax.plot(u, y, "o", ms=2.6, color=BLUE, alpha=.75, mew=0); ax.set_title(n_); ax.set_aspect("equal"); ax.set_xlabel("$x$"); ax.set_xticks([0, .5, 1]); ax.set_yticks([0, .5, 1])
+    axes[0].set_ylabel("$y$"); return fig
+
+
+@figure
+def correlation_scatter():
+    r = np.random.default_rng(8); fig, axes = plt.subplots(1, 4, figsize=(9.8, 2.9)); 
+    for ax, p in zip(axes, (-.9, 0, .5, .95)): x = r.standard_normal(300); y = p * x + np.sqrt(1 - p * p) * r.standard_normal(300); ax.plot(x, y, "o", ms=2.8, color=BLUE, alpha=.8, mew=0); ax.set_title(f"ρ = {p}".replace("-", "−")); ax.set_xlim(-3.3, 3.3); ax.set_ylim(-3.3, 3.3); ax.set_aspect("equal"); ax.set_xticks([-2, 0, 2]); ax.set_yticks([-2, 0, 2])
+    return fig
+
+
+@figure
+def anscombe():
+    x = [10, 8, 13, 9, 11, 14, 6, 4, 12, 7, 5]; D = [(x, [8.04, 6.95, 7.58, 8.81, 8.33, 9.96, 7.24, 4.26, 10.84, 4.82, 5.68]), (x, [9.14, 8.14, 8.74, 8.77, 9.26, 8.10, 6.13, 3.10, 9.13, 7.26, 4.74]), (x, [7.46, 6.77, 12.74, 7.11, 7.81, 8.84, 6.08, 5.39, 8.15, 6.42, 5.73]), ([8] * 7 + [19] + [8] * 3, [6.58, 5.76, 7.71, 8.84, 8.47, 7.04, 5.25, 12.50, 5.56, 7.91, 6.89])]; fig, axes = plt.subplots(2, 2, figsize=(7.4, 5), sharex=True, sharey=True)
+    for ax, (a, b), n in zip(axes.flat, D, "I II III IV".split()): ax.plot([3, 20], [4.5, 13], color=MUTED, lw=1.3); ax.scatter(a, b, s=34, color=ORANGE, zorder=4); ax.text(3.4, 12.2, n, fontsize=12)
+    axes[0, 0].set_ylim(2, 14); return fig
+
+
+@figure
+def regression_function():
+    r = np.random.default_rng(4); x = r.uniform(0, 10, 700); m = lambda x: 3 + 2.2 * np.sin(x / 2.2) + .25 * x; y = m(x) + r.normal(0, .35 + .09 * x); g = np.linspace(0, 10, 300); fig, ax = plt.subplots(figsize=(7, 3.9)); ax.plot(x, y, "o", ms=3, color="#a9c9f3", mew=0); ax.plot(g, m(g), color=ORANGE, lw=2.6)
+    from scipy import stats
+    for a in (2, 5, 8): s = .35 + .09 * a; t = np.linspace(-3 * s, 3 * s, 100); ax.fill_betweenx(m(a) + t, a, a + .55 * stats.norm.pdf(t, 0, s), color=BLUE, alpha=.55, lw=0, zorder=4); ax.plot([a, a], [m(a) - 3 * s, m(a) + 3 * s], color=INK, lw=1, zorder=5); ax.scatter(a, m(a), color=INK, s=26, zorder=6)
+    label(ax, (2.6, 6.75), "conditional mean"); ax.set_xlabel("$x$"); ax.set_ylabel("$y$"); ax.set_xlim(0, 10); return fig
+
+
+@figure
+def regression_to_mean():
+    r = np.random.default_rng(6); x = r.standard_normal(900); y = .6 * x + .8 * r.standard_normal(900); fig, ax = plt.subplots(figsize=(5.4, 4.9)); ax.plot(x, y, "o", ms=3, color="#a9c9f3", mew=0); t = np.array([-3.2, 3.2]); ax.plot(t, t, color=MUTED, lw=1.4, ls=(0, (4, 3))); ax.plot(t, .6 * t, color=ORANGE, lw=2.6)
+    ax.annotate("", xy=(2, 1.22), xytext=(2, 1.98), arrowprops=dict(arrowstyle="-|>", color=INK, lw=1.8)); label(ax, (.35, 2.75), "first test +2.0,\nsecond +1.2 on average", va="center", fontsize=10); ax.plot([1.4, 1.95], [2.45, 1.75], color=MUTED, lw=.8); ax.set_aspect("equal"); ax.set_xlim(-3.3, 3.3); ax.set_ylim(-3.3, 3.3); ax.set_xlabel("first test (standard units)"); ax.set_ylabel("second test (standard units)"); return fig
+
+
+@figure
+def cumulant_functions():
+    t = np.linspace(-2, .8, 400); fig, ax = plt.subplots(figsize=(6.6, 4)); e = -np.log(1 - t)
+    for y, c in ((t + t * t / 2, BLUE), (np.exp(t) - 1, ORANGE), (e, AQUA)): ax.plot(t, y, color=c, lw=2.2)
+    ax.plot([-1.2, .9], [-1.2, .9], color=MUTED, lw=1.1, ls=(0, (4, 3))); ax.scatter(0, 0, color=INK, s=30, zorder=6); label(ax, (-1.95, .12), "normal"); label(ax, (-1.95, -.7), "Poisson"); label(ax, (-1.95, -1.3), "exponential"); label(ax, (-.62, -1.12), "slope at 0 = mean = 1", fontsize=10); ax.set_xlabel("$t$"); ax.set_ylabel("$K(t)$"); ax.set_xlim(-2, .85); ax.set_ylim(-1.45, 1.7); return fig
+
+
+@figure
+def running_averages():
+    r = np.random.default_rng(10); n = np.arange(1, 5001); fig, ax = plt.subplots(figsize=(7, 3.8)); ax.fill_between(n, .5 - 1 / np.sqrt(n), .5 + 1 / np.sqrt(n), color="#e3eefc", lw=0)
+    for k in range(5): ax.plot(n, np.cumsum(r.integers(0, 2, 5000)) / n, color=BLUE, lw=1.1, alpha=.85)
+    ax.axhline(.5, color=INK, lw=1.2); ax.set_xscale("log"); ax.set_xlim(5, 5000); ax.set_ylim(.05, .95); ax.set_xticks([10, 100, 1000, 5000], ["10", "100", "1,000", "5,000"]); ax.minorticks_off(); ax.set_xlabel("number of tosses $n$ (log scale)"); ax.set_ylabel("share of heads"); label(ax, (90, .68), "$0.5 \\pm 2\\sigma/\\sqrt{n}$"); return fig
+
+
+@figure
+def cauchy_average():
+    r = np.random.default_rng(163); n = np.arange(1, 20001); fig, ax = plt.subplots(figsize=(7, 3.6)); ax.plot(n, np.cumsum(r.standard_cauchy(20000)) / n, color=ORANGE, lw=1.6); ax.plot(n, np.cumsum(r.standard_normal(20000)) / n, color=BLUE, lw=1.6)
+    ax.set_xlim(0, 20000); ax.set_xticks(range(0, 20001, 5000), ["0", "5,000", "10,000", "15,000", "20,000"]); ax.set_xlabel("number of draws"); ax.set_ylabel("running average"); label(ax, (12600, -.45), "normal"); return fig
+
+
+@figure
+def clt_exponential():
+    from scipy import stats
+    z = np.linspace(-3.5, 3.5, 700); fig, axes = plt.subplots(1, 4, figsize=(10, 2.9), sharey=True)
+    for ax, n in zip(axes, (1, 2, 5, 30)): f = np.sqrt(n) * stats.gamma.pdf(n + z * np.sqrt(n), n); ax.fill_between(z, f, color="#a9c9f3", lw=0); ax.plot(z, stats.norm.pdf(z), color=ORANGE, lw=2); ax.set_title(f"n = {n}"); ax.set_xticks([-2, 0, 2]); ax.set_xlabel("$z$")
+    axes[0].set_ylim(0, 1.02); axes[0].set_ylabel("density"); return fig
+
+
+@figure
+def clt_error():
+    from scipy import stats
+    z = np.linspace(-6, 6, 60001); N = np.unique(np.geomspace(5, 3000, 40).astype(int)); fig, ax = plt.subplots(figsize=(6.8, 3.9)); P = stats.norm.cdf(z); b = lambda n, p: np.abs(stats.binom.cdf(np.floor(n * p + z * np.sqrt(n * p * (1 - p)) + 1e-9), n, p) - P).max()
+    for f, c, t, y in ((lambda n: b(n, .02), ORANGE, "Bernoulli, p = 0.02", .4), (lambda n: b(n, .5), AQUA, "Bernoulli, p = 0.5", .086), (lambda n: np.abs(stats.gamma.cdf(n + z * np.sqrt(n), n) - P).max(), BLUE, "exponential", .0145)): v = [f(n) for n in N]; ax.loglog(N, v, color=c, lw=2.2); label(ax, (130 if y > .3 else (330 if y > .05 else 14), {.4: .26, .086: .036, .0145: .0145}[y]), t, va="center", fontsize=10.5)
+    ax.set_xlabel("sample size $n$"); ax.set_ylabel("largest CDF error"); ax.set_xticks([10, 100, 1000], ["10", "100", "1,000"]); ax.set_yticks([.003, .01, .03, .1, .3], ["0.003", "0.01", "0.03", "0.1", "0.3"]); ax.minorticks_off(); ax.set_ylim(.002, .6); return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:
