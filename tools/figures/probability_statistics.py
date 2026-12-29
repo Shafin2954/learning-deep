@@ -365,6 +365,101 @@ def bootstrap_scheme():
     ax.text(14.2, 3, "⋮", fontsize=18, ha="center", va="center", color=MUTED); ax.annotate("", xy=(6.2, 3.8), xytext=(4.5, 3.8), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=1.4)); ax.text(5.35, 4.15, "once", ha="center", color=MUTED, fontsize=10); ax.text(10.4, 5.6, "$B$ times", ha="center", color=MUTED, fontsize=10); ax.text(14.2, .35, "resamples with replacement", ha="center", color=INK); return fig
 
 
+@figure
+def permutation_null():
+    r = np.random.default_rng(0); h = r.hypergeometric(60, 340, 200, 20000); d = (h - 30) * 2 / 200; u, c = np.unique(np.round(d, 3), return_counts=True); fig, ax = plt.subplots(figsize=(7, 3.7)); ax.bar(u, c / 20000, width=.0078, color=[ORANGE if abs(v) >= .0599 else "#a9c9f3" for v in u]); ax.axvline(.06, color=INK, lw=1.4); ax.text(.063, .098, "observed\n0.06", va="top", color=INK); ax.set_xlabel("difference between the groups"); ax.set_ylabel("share of shuffles"); ax.grid(axis="x", visible=False); ax.set_xlim(-.135, .135); print("tail", (abs(d) >= .0599).mean()); return fig
+
+
+@figure
+def welch_student():
+    v = ((.05, .05), (.052, .05), (.29, .05), (.001, .05))
+    from scipy import stats
+    r = np.random.default_rng(0); D = ((20, 1, 20, 1), (20, 1, 20, 3), (10, 3, 40, 1), (40, 3, 10, 1)); V = []
+    for a, s, b, t in D: x, y = r.normal(0, s, (60000, a)), r.normal(0, t, (60000, b)); V.append([(stats.ttest_ind(x, y, axis=1, equal_var=e).pvalue < .05).mean() for e in (True, False)])
+    V = np.array(V); fig, ax = plt.subplots(figsize=(8, 3.8)); p = np.arange(4)
+    for k, (c, n) in enumerate(((ORANGE, "Student"), (BLUE, "Welch"))):
+        ax.bar(p + (k - .5) * .36, V[:, k], width=.34, color=c)
+        for i in range(4): ax.text(i + (k - .5) * .36, V[i, k] + .006, f"{V[i, k]:.3f}", ha="center", fontsize=9.5, color=INK)
+    ax.text(1.82, .325, "Student", ha="center", color=INK); ax.text(2.18, .088, "Welch", ha="center", color=INK); ax.axhline(.05, color=INK, lw=1, ls=(0, (4, 3)), zorder=5); ax.set_xticks(p, [f"n = {a}, {b}\nsd = {s}, {t}" for a, s, b, t in D]); ax.set_ylabel("false alarm rate"); ax.set_ylim(0, .36); ax.grid(axis="x", visible=False); return fig
+
+
+@figure
+def power_two_curves():
+    from scipy import stats
+    x = np.linspace(-3.6, 6.4, 900); a = stats.norm.pdf(x); b = stats.norm.pdf(x, 2.8); fig, ax = plt.subplots(figsize=(7.4, 3.8)); m = x >= 1.96; ax.fill_between(x[m], b[m], color=ORANGE, alpha=.3, lw=0); ax.fill_between(x[m], a[m], color=BLUE, alpha=.75, lw=0); q = x <= -1.96; ax.fill_between(x[q], a[q], color=BLUE, alpha=.75, lw=0); ax.plot(x, a, color=BLUE, lw=2.2); ax.plot(x, b, color=ORANGE, lw=2.2); ax.axvline(1.96, color=INK, lw=1.2, ls=(0, (4, 3)))
+    ax.text(0, .41, "no effect", ha="center", color=INK); ax.text(2.95, .41, "effect present", ha="center", color=INK); ax.text(3.15, .15, "power 80%", ha="center", color=INK); ax.annotate("2.5%", xy=(2.2, .018), xytext=(5, .07), color=INK, arrowprops=dict(arrowstyle="-", color=MUTED, lw=.8)); ax.text(1.88, .445, "1.96", ha="right", color=INK); ax.set_ylim(0, .47); ax.set_xlim(-3.6, 6.4); ax.set_xlabel("test statistic $Z$"); ax.set_ylabel("density"); return fig
+
+
+@figure
+def power_curves():
+    from scipy import stats
+    n = np.unique(np.geomspace(5, 1000, 160).astype(int)); fig, ax = plt.subplots(figsize=(7, 3.8))
+    for d, c, p in ((.8, AQUA, (13, .74)), (.5, BLUE, (68, .62)), (.2, ORANGE, (215, .36))): c0 = stats.t.ppf(.975, 2 * n - 2); nc = d * np.sqrt(n / 2); ax.plot(n, stats.nct.sf(c0, 2 * n - 2, nc), color=c, lw=2.2); label(ax, p, f"$d = {d}$", ha="left" if d < .8 else "right")
+    ax.axhline(.8, color=INK, lw=1, ls=(0, (4, 3))); ax.set_xscale("log"); ax.set_xticks([5, 10, 25, 64, 100, 400, 1000], ["5", "10", "25", "64", "100", "400", "1,000"]); ax.minorticks_off(); ax.set_xlim(5, 1000); ax.set_ylim(0, 1.02); ax.set_xlabel("observations per group (log scale)"); ax.set_ylabel("power"); return fig
+
+
+@figure
+def bh_line():
+    from scipy import stats
+    r = np.random.default_rng(4); m = 500; s = np.r_[np.full(60, 3.), np.zeros(m - 60)]; p = 2 * stats.norm.sf(abs(r.standard_normal(m) + s)); o = np.argsort(p); q = p[o]; k = np.arange(1, m + 1); K = np.nonzero(q <= .05 * k / m)[0][-1] + 1; T = o >= 60; print("rejected", K, "false", T[:K].sum(), "bonf", (q <= .05 / m).sum()); fig, ax = plt.subplots(figsize=(7.2, 4)); ax.plot([0, 60], [0, .05 * 60 / m], color=INK, lw=1.4); ax.axhline(.05 / m, color=MUTED, lw=1.2, ls=(0, (4, 3))); i = k[:60]; ax.scatter(i[:K], q[:K], s=22, color=ORANGE, zorder=4); ax.scatter(i[K:], q[K:60], s=22, color="#a9c9f3", zorder=4); ax.set_xlim(0, 61); ax.set_ylim(-.0003, .0135); label(ax, (45, .0058 if False else .0036), "$kq/m$ with $q = 0.05$"); label(ax, (38, .0007), "Bonferroni level $0.05/500$", fontsize=10); ax.annotate(f"last point below the line,\nk = {K}", xy=(K, q[K - 1]), xytext=(max(K - 24, 3), .0082), color=INK, arrowprops=dict(arrowstyle="-", color=MUTED, lw=.9)); ax.set_xlabel("rank $k$ of the p-value"); ax.set_ylabel("p-value"); return fig
+
+
+@figure
+def beta_updating():
+    from scipy import stats
+    t = np.linspace(.001, .999, 700); fig, axes = plt.subplots(1, 2, figsize=(9.6, 3.7))
+    for ax, (k, n), n_ in zip(axes, ((3, 3), (45, 60)), ("3 of 3 positive", "45 of 60 positive")):
+        L = stats.beta.pdf(t, k + 1, n - k + 1); Q = stats.beta.pdf(t, 8 + k, 2 + n - k); ax.plot(t, stats.beta.pdf(t, 8, 2), color=MUTED, lw=1.6, ls=(0, (4, 3))); ax.plot(t, L, color=ORANGE, lw=1.8); ax.plot(t, Q, color=BLUE, lw=2.4); ax.fill_between(t, Q, color=BLUE, alpha=.14, lw=0); ax.set_title(n_); ax.set_xlabel("share of satisfied guests $\\theta$"); ax.set_xlim(0 if n < 9 else .3, 1); ax.set_ylim(0)
+    axes[0].set_ylabel("density"); label(axes[0], (.52, 3.35), "posterior"); label(axes[0], (.07, .55), "likelihood (scaled)"); label(axes[0], (.42, 2.0), "prior"); label(axes[1], (.45, 6), "posterior"); label(axes[1], (.38, 3.9), "likelihood (scaled)"); label(axes[1], (.42, .95), "prior")
+    axes[0].plot([.7, .79], [3.4, 3.1], color=MUTED, lw=.8); axes[0].plot([.52, .665], [2, 1.75], color=MUTED, lw=.8); axes[1].plot([.6, .72], [6.1, 5.7], color=MUTED, lw=.8); return fig
+
+
+@figure
+def normal_normal():
+    from scipy import stats
+    x = np.linspace(13, 28, 600); fig, ax = plt.subplots(figsize=(7, 3.7))
+    for m, s, c, w in ((20, 2, MUTED, 2), (24, 1, ORANGE, 2), (23.2, .8**.5, BLUE, 2.6)): ax.plot(x, stats.norm.pdf(x, m, s), color=c, lw=w, ls=(0, (4, 3)) if c == MUTED else "-")
+    p = stats.norm.pdf(x, 23.2, .8**.5); ax.fill_between(x, p, color=BLUE, alpha=.14, lw=0); label(ax, (16.6, .215), "forecast (prior)"); label(ax, (25.2, .33), "measurement"); label(ax, (19.7, .42), "posterior"); ax.set_xlabel("temperature (°C)"); ax.set_ylabel("density"); ax.set_xlim(13, 28); ax.set_ylim(0, .48); return fig
+
+
+@figure
+def shrinkage_priors():
+    w = np.linspace(-4, 4, 801); b = 1 / np.sqrt(2); fig, (a, c) = plt.subplots(1, 2, figsize=(9.6, 3.9)); a.plot(w, np.exp(-w * w / 2) / np.sqrt(2 * np.pi), color=BLUE, lw=2.2); a.plot(w, np.exp(-abs(w) / b) / 2 / b, color=ORANGE, lw=2.2); label(a, (1.0, .3), "normal"); label(a, (.35, .55), "Laplace"); a.set_xlabel("weight $w$"); a.set_ylabel("prior density"); a.set_title("priors"); a.set_ylim(0, .75)
+    c.plot(w, w, color=MUTED, lw=1.4, ls=(0, (4, 3))); c.plot(w, w / 1.7, color=BLUE, lw=2.2); c.plot(w, np.sign(w) * np.maximum(abs(w) - 1.2, 0), color=ORANGE, lw=2.2); label(c, (1.55, 3.3), "no penalty", ha="right"); label(c, (-3.9, -.95), "ridge"); label(c, (1.7, -.55), "lasso"); c.plot([1.75, 1.4], [-.35, .15], color=MUTED, lw=.8); c.plot([1.6, 3.1], [3.4, 3.15], color=MUTED, lw=.8); c.set_xlabel("estimate without penalty $z$"); c.set_ylabel("regularized estimate"); c.set_title("resulting estimates"); c.set_xlim(-4, 4); c.set_ylim(-4, 4); return fig
+
+
+@figure
+def overfitting_fits():
+    from numpy.polynomial import Polynomial
+    r = np.random.default_rng(5); f = lambda x: np.sin(2 * x) + .3 * x; g = np.linspace(-2.2, 2.2, 300); fig, axes = plt.subplots(1, 3, figsize=(9.8, 3.3), sharey=True); S_ = [(x := r.uniform(-2.3, 2.3, 30), f(x) + r.normal(0, .5, 30)) for _ in range(15)]
+    for ax, d, n in zip(axes, (1, 5, 12), ("degree 1", "degree 5", "degree 12")):
+        for x, y in S_: ax.plot(g, Polynomial.fit(x, y, d, domain=[-2.3, 2.3])(g), color=BLUE, lw=.9, alpha=.55)
+        ax.plot(g, f(g), color=INK, lw=2.2); ax.set_ylim(-3, 3); ax.set_title(n); ax.set_xlabel("$x$")
+    axes[0].set_ylabel("$y$"); return fig
+
+
+@figure
+def bias_variance_curve():
+    from numpy.polynomial import Polynomial
+    f = lambda x: np.sin(2 * x) + .3 * x; g = np.linspace(-2, 2, 101); r = np.random.default_rng(0); D = np.arange(1, 10); B, V = [], []
+    for d in D:
+        P = np.empty((1000, 101))
+        for i in range(1000): x = r.uniform(-2.3, 2.3, 30); P[i] = Polynomial.fit(x, f(x) + r.normal(0, .5, 30), d, domain=[-2.3, 2.3])(g)
+        B.append(((P.mean(0) - f(g))**2).mean()); V.append(P.var(0).mean())
+    B, V = np.array(B), np.array(V); fig, ax = plt.subplots(figsize=(7, 3.9)); ax.plot(D, B, "o-", color=BLUE, lw=2.2, ms=5); ax.plot(D, V, "o-", color=ORANGE, lw=2.2, ms=5); ax.plot(D, B + V + .25, "o-", color=INK, lw=2.2, ms=5); ax.axhline(.25, color=MUTED, lw=1, ls=(0, (4, 3))); ax.set_ylim(0, 1.0); ax.set_xlim(.8, 9.2); ax.set_xlabel("degree of the polynomial"); ax.set_ylabel("mean squared error"); print(np.round(B, 3), np.round(V, 3)); label(ax, (3.2, .8), "total"); label(ax, (1.2, .52), "bias²"); label(ax, (7.05, .1), "variance"); label(ax, (6.3, .275), "noise", fontsize=10); return fig
+
+
+@figure
+def kfold_diagram():
+    fig, ax = plt.subplots(figsize=(8, 3.1)); ax.axis("off"); ax.set_xlim(-1.4, 7.4); ax.set_ylim(-.5, 5.6)
+    from matplotlib.patches import Rectangle
+    for i in range(5):
+        for j in range(5): ax.add_patch(Rectangle((j, 4 - i + .08), .96, .8, color=ORANGE if i == j else "#cfe1f8", lw=0)); (i == j) and ax.text(j + .48, 4 - i + .48, "test", ha="center", va="center", color=INK, fontsize=10.5)
+        ax.text(-.15, 4 - i + .48, f"round {i + 1}", ha="right", va="center", color=INK); ax.text(5.2, 4 - i + .48, f"score {i + 1}", va="center", color=INK)
+    for j in range(5): ax.text(j + .48, 5.12, f"fold {j + 1}", ha="center", color=MUTED, fontsize=10.5)
+    ax.plot([6.35, 6.5, 6.5, 6.35], [.1, .1, 4.9, 4.9], color=MUTED, lw=1.2); ax.text(6.62, 2.5, "average", va="center", color=INK); return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:
