@@ -1,0 +1,406 @@
+---
+course: math-optimization
+chapter: 24-adaptive-methods
+title: "Adaptive Methods: AdaGrad and Adam"
+order: 24
+---
+
+## A step size for each parameter
+
+The methods considered so far use a single step size for all parameters. This is unsatisfactory when the parameters play very different roles.
+In a model of text, the weight belonging to a frequent word receives a gradient in almost every batch, and the weight of a rare word perhaps
+once in a thousand. A step size that is small enough for the first hardly moves the second. In deep networks the gradients of different layers
+often differ by orders of magnitude.
+
+Adaptive methods assign each parameter its own step size, which they derive from the gradients observed so far. The first widely used method of
+this kind is **AdaGrad** [1]. For each parameter $j$ it keeps the sum of the squared gradients and divides the step by its square root:
+
+$$
+G_j \leftarrow G_j + g_j^2 , \qquad w_j \leftarrow w_j - \frac{\eta}{\sqrt{G_j} + \epsilon}\, g_j . \tag{1}
+$$
+
+The small number $\epsilon$ prevents a division by zero. A parameter that has received many or large gradients takes small steps, and a parameter
+that has rarely been updated takes large ones.
+
+```python
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+rng = np.random.default_rng(0)
+n, d = 5000, 40
+frequency = np.geomspace(1.0, 0.005, d)                          # feature j is non-zero in this fraction of the rows
+X = (rng.random((n, d)) < frequency) * rng.choice([-1.0, 1.0], (n, d))
+w_true = rng.choice([-1.0, 1.0], d)
+y = X @ w_true + 0.5 * rng.standard_normal(n)
+
+def one_pass(eta, adaptive):
+    w, G = np.zeros(d), np.zeros(d)
+    for x, target in zip(X, y):
+        g = (x @ w - target) * x
+        G += g ** 2
+        w -= eta * g / (np.sqrt(G) + 1e-10) if adaptive else eta * g
+    return np.abs(w - w_true)
+
+print("method   step size   error, 10 most frequent   error, 10 rarest")
+for adaptive, eta in ((False, 0.01), (False, 0.03), (False, 0.1), (True, 0.3)):
+    e = one_pass(eta, adaptive)
+    print(f"{'AdaGrad' if adaptive else 'SGD':<8} {eta:>9} {e[:10].mean():>25.3f} {e[-10:].mean():>18.3f}")
+```
+
+```output
+method   step size   error, 10 most frequent   error, 10 rarest
+SGD           0.01                     0.024              0.591
+SGD           0.03                     0.046              0.235
+SGD            0.1                     0.130              0.095
+AdaGrad        0.3                     0.024              0.062
+```
+
+With SGD we have to choose between a small step size, which leaves the weights of rare features far from their correct values, and a large one,
+which makes the weights of frequent features fluctuate. AdaGrad achieves small errors for both groups.
+
+The sum $G_j$ can only grow, so the steps of AdaGrad become ever smaller. In long training runs of neural networks, progress may stop too early.
+**RMSProp** therefore replaces the sum by an exponentially weighted average of the squared gradients, in which old gradients are gradually
+forgotten.
+
+## Adam
+
+**Adam** [2] combines this average with momentum. It maintains two running averages for each parameter, one of the gradients and one of their
+squares:
+
+$$
+\begin{aligned}
+m &\leftarrow \beta_1 m + (1 - \beta_1)\, g , \\
+s &\leftarrow \beta_2 s + (1 - \beta_2)\, g^2 .
+\end{aligned} \tag{2}
+$$
+
+All operations apply to each entry separately. The usual values are $\beta_1 = 0.9$ and $\beta_2 = 0.999$. The first average then reflects
+approximately the last ten gradients, the second the last thousand.
+
+Both averages start at zero and are therefore too small at the beginning. If the gradient has the constant value $g$, the first average after $t$
+steps is $m = (1 - \beta_1^t)\, g$. Dividing by $1 - \beta_1^t$ corrects this **bias**, and the same holds for $s$. The update is
+
+$$
+\hat m = \frac{m}{1 - \beta_1^t} , \qquad \hat s = \frac{s}{1 - \beta_2^t} , \qquad
+w \leftarrow w - \eta\, \frac{\hat m}{\sqrt{\hat s} + \epsilon} . \tag{3}
+$$
+
+**Example 1.** Let the first gradient of a parameter be $g = 2$. Then $m = 0.2$ and $s = 0.004$. The corrected values are $\hat m = 2$ and
+$\hat s = 4$, and the parameter changes by $\eta \cdot 2 / \sqrt 4 = \eta$. Without the correction it would change by
+$\eta \cdot 0.2 / \sqrt{0.004} \approx 3.2\, \eta$. The uncorrected first steps would be too long, because $s$ needs a hundred times as many steps
+as $m$ to reach its proper size.
+
+```python
+import torch
+
+def adam(gradient, w, eta=1e-3, b1=0.9, b2=0.999, eps=1e-8, steps=100):
+    w = np.array(w, dtype=float)
+    m, s = np.zeros_like(w), np.zeros_like(w)
+    for t in range(1, steps + 1):
+        g = gradient(w)
+        m = b1 * m + (1 - b1) * g
+        s = b2 * s + (1 - b2) * g ** 2
+        w = w - eta * (m / (1 - b1 ** t)) / (np.sqrt(s / (1 - b2 ** t)) + eps)
+    return w
+
+A = rng.standard_normal((100, 4)) * np.array([1, 5, 0.1, 1])
+b = A @ np.ones(4)
+mine = adam(lambda w: A.T @ (A @ w - b) / 100, np.zeros(4), eta=0.05)
+
+w = torch.zeros(4, dtype=torch.float64, requires_grad=True)
+optimizer = torch.optim.Adam([w], lr=0.05)
+for _ in range(100):
+    optimizer.zero_grad()
+    (0.5 * ((torch.tensor(A) @ w - torch.tensor(b)) ** 2).mean()).backward()
+    optimizer.step()
+print("this chapter:", mine)
+print("PyTorch     :", w.detach().numpy())
+```
+
+```output
+this chapter: [1.0092 1.0016 0.3975 0.9999]
+PyTorch     : [1.0092 1.0016 0.3975 0.9999]
+```
+
+## The length of the steps
+
+In (3), an average of gradients is divided by the typical size of the same gradients. The quotient is approximately between $-1$ and 1. If all
+recent gradients of a parameter agree, it is close to $\pm 1$, and if they fluctuate around zero, it is close to 0. Hence no parameter changes by
+much more than $\eta$ in one step, whatever the size of the gradient. The learning rate of Adam can be read as a distance in the units of the
+parameters, and this explains why the default value $0.001$ is acceptable for many networks.
+
+![Paths of gradient descent and Adam in an elongated valley](/figures/math-optimization/adaptive-paths.png)
+
+*Figure 1. Sixty steps on a function with condition number 100. Gradient descent first moves in the steep direction and then slowly along the
+valley. Adam moves at first with the same speed in both directions.*
+
+Another consequence is that multiplying the loss by a constant has no effect on Adam. For gradient descent, the same change would require a new
+learning rate.
+
+```python
+target = np.array([1.0, 1.0])
+for factor in (1, 1000):
+    gradient = lambda w: factor * np.array([1.0, 100.0]) * (w - target)
+    print(f"loss multiplied by {factor:>4}: result of Adam {adam(gradient, [0, 0], eta=0.01, steps=200)}")
+print("first step:", adam(gradient, [0, 0], eta=0.01, steps=1), "for the gradient", gradient(np.zeros(2)))
+```
+
+```output
+loss multiplied by    1: result of Adam [0.9844 0.9844]
+loss multiplied by 1000: result of Adam [0.9844 0.9844]
+first step: [0.01 0.01] for the gradient [  -1000. -100000.]
+```
+
+There is also a disadvantage. Near a minimum, the steps of gradient descent become shorter because the gradient vanishes. In Adam the
+normalization counteracts this, and the iterates continue to move by amounts of the order of $\eta$. A decreasing learning-rate schedule is
+therefore even more important than for SGD.
+
+In special situations Adam can fail to converge although the problem is convex. If large, informative gradients are rare, the average $s$ may have
+forgotten them before the next one appears, and their influence is reduced too much. Reddi, Kale and Kumar constructed such an example and
+proposed AMSGrad, a variant that divides by the largest value of $s$ so far [3]. With the usual $\beta_2 = 0.999$ the problem is rare, but the
+value should not be lowered without need.
+
+## Weight decay
+
+To keep weights small, one can add the penalty $\frac\lambda2 \|w\|_2^2$ to the loss, which adds $\lambda w$ to the gradient. For SGD this has the
+effect that each step multiplies the weights by $1 - \eta\lambda$, in addition to the step along the gradient of the loss. This procedure is
+called **weight decay**.
+
+For Adam the two formulations differ. If $\lambda w$ is added to the gradient, it is also divided by $\sqrt{\hat s}$. Weights with large gradients
+are then hardly regularized and weights with small gradients strongly. Loshchilov and Hutter suggested applying the decay to the weights directly
+[4]:
+
+$$
+w \leftarrow w - \eta\lambda w - \eta\, \frac{\hat m}{\sqrt{\hat s} + \epsilon} . \tag{4}
+$$
+
+This method is called **AdamW**. We compare the two versions for two weights whose gradients consist only of noise, so that the decay is the only
+systematic influence.
+
+```python
+noise = np.random.default_rng(3).standard_normal((5000, 2)) * np.array([10.0, 0.01])
+for name, cls in (("Adam with penalty", torch.optim.Adam), ("AdamW", torch.optim.AdamW)):
+    w = torch.ones(2, dtype=torch.float64, requires_grad=True)
+    optimizer = cls([w], lr=1e-3, weight_decay=0.1)
+    for g in noise:
+        w.grad = torch.tensor(g)
+        optimizer.step()
+    print(f"{name:>18}: weight with large gradients {w[0].item():.3f}, with small gradients {w[1].item():.3f}")
+print(f"decay alone would give {(1 - 1e-3 * 0.1) ** 5000:.3f}")
+```
+
+```output
+ Adam with penalty: weight with large gradients 0.908, with small gradients 0.003
+             AdamW: weight with large gradients 0.581, with small gradients 0.643
+decay alone would give 0.607
+```
+
+With AdamW both weights shrink by approximately the expected factor. With the penalty in the gradient, one weight hardly changes and the other is
+almost eliminated. In PyTorch, the argument `weight_decay` of `Adam` refers to the penalty and that of `AdamW` to (4). Bias terms and the
+parameters of normalization layers are usually excluded from weight decay.
+
+## Gradient clipping
+
+A single unusual batch may produce a very large gradient and spoil the weights, particularly in recurrent networks and transformers. As a
+safeguard, the gradient is rescaled if its norm exceeds a limit $c$:
+
+$$
+g \leftarrow g \cdot \min\Big( 1, \frac{c}{\|g\|_2} \Big) .
+$$
+
+The direction is preserved. The norm is computed over all parameters together, and a common choice is $c = 1$. The function in PyTorch is
+`torch.nn.utils.clip_grad_norm_`. It is called after `backward()` and before `step()`.
+
+## A comparison
+
+Published comparisons of optimizers often lead to contradictory results because the learning rates were not tuned with equal care. In the following
+experiment each method is run with three learning rates on the same small network, which classifies images of handwritten digits. The experiment is
+then repeated with input features that have been multiplied by factors between 0.01 and 10.
+
+```python
+from sklearn.datasets import load_digits
+torch.set_num_threads(1)
+images, digits = load_digits(return_X_y=True)
+order = np.random.default_rng(0).permutation(len(images))
+images, digits = torch.tensor(images[order] / 16).float(), torch.tensor(digits[order])
+
+def accuracy(make_optimizer, scale):
+    torch.manual_seed(0)
+    shuffle = np.random.default_rng(1)
+    net = torch.nn.Sequential(torch.nn.Linear(64, 64), torch.nn.ReLU(), torch.nn.Linear(64, 10))
+    optimizer = make_optimizer(net.parameters())
+    for _ in range(15):
+        for batch in np.array_split(shuffle.permutation(1400), 44):
+            optimizer.zero_grad()
+            torch.nn.functional.cross_entropy(net(images[batch] * scale), digits[batch]).backward()
+            optimizer.step()
+    return (net(images[1400:] * scale).argmax(dim=1) == digits[1400:]).float().mean().item()
+
+methods = {"SGD": ((0.01, 0.1, 1.0), lambda lr: lambda p: torch.optim.SGD(p, lr=lr)),
+           "SGD, momentum 0.9": ((0.001, 0.01, 0.1), lambda lr: lambda p: torch.optim.SGD(p, lr=lr, momentum=0.9)),
+           "AdamW": ((0.001, 0.01, 0.1), lambda lr: lambda p: torch.optim.AdamW(p, lr=lr))}
+for title, scale in (("original features", torch.ones(64)), ("features on different scales", torch.logspace(-2, 1, 64))):
+    print(title)
+    for name, (rates, make) in methods.items():
+        print(f"  {name:<18}", "  ".join(f"lr {lr:<5} {accuracy(make(lr), scale):.3f}" for lr in rates))
+```
+
+```output
+original features
+  SGD                lr 0.01  0.786  lr 0.1   0.967  lr 1.0   0.975
+  SGD, momentum 0.9  lr 0.001 0.776  lr 0.01  0.967  lr 0.1   0.982
+  AdamW              lr 0.001 0.965  lr 0.01  0.980  lr 0.1   0.945
+features on different scales
+  SGD                lr 0.01  0.592  lr 0.1   0.819  lr 1.0   0.191
+  SGD, momentum 0.9  lr 0.001 0.577  lr 0.01  0.821  lr 0.1   0.602
+  AdamW              lr 0.001 0.864  lr 0.01  0.965  lr 0.1   0.796
+```
+
+With the original features the best results of the three methods lie close together. With badly scaled features, AdamW is clearly superior. The
+result is typical in one respect. Adaptive methods do not find better solutions in general, but they are less sensitive to differences in scale and
+to the choice of the learning rate.
+
+As a rough guide, AdamW with warm-up, cosine decay and gradient clipping is the usual choice for transformers. For convolutional networks with
+normalization layers, SGD with momentum is equally good if there is time for tuning. AdaGrad and related methods remain useful for linear models with
+sparse features. Small problems without sampling noise are solved faster by the second-order methods of the next chapters.
+
+Research on optimizers continues. One recent method, Muon, treats a weight matrix as a matrix and not as a collection of numbers. It
+computes the SVD $U \Sigma V^\top$ of the momentum matrix approximately and uses $UV^\top$ as the direction, so that all singular directions advance
+equally fast [5]. The principle is the same as in Adam, applied to singular directions in place of single entries.
+
+## Summary
+
+Adaptive methods divide the step of each parameter by the typical size of its past gradients. AdaGrad uses the sum of all squared gradients and suits
+sparse data. Adam uses running averages of the gradients and of their squares, with a correction for the initial bias. Its steps have a length of about
+$\eta$ per parameter, independently of the scale of the loss. Weight decay must be applied outside the normalization, as in AdamW. In experiments with
+careful tuning, the advantage of adaptive methods lies mainly in their robustness to poor scaling.
+
+## Try it Yourself
+
+```python
+import numpy as np
+# The effect of the bias correction. The gradient is always 2. Try b2 = 0.9, or a gradient with alternating sign.
+b1, b2 = 0.9, 0.999
+m = s = 0.0
+print("   t   step without correction   step with correction   (in units of the learning rate)")
+for t in range(1, 1001):
+    g = 2.0
+    m = b1 * m + (1 - b1) * g
+    s = b2 * s + (1 - b2) * g * g
+    if t in (1, 3, 10, 100, 1000):
+        print(f"{t:>4} {m / np.sqrt(s):>25.3f} {(m / (1 - b1**t)) / np.sqrt(s / (1 - b2**t)):>22.3f}")
+```
+
+```output
+   t   step without correction   step with correction   (in units of the learning rate)
+   1                     3.162                  1.000
+   3                     4.950                  1.000
+  10                     6.528                  1.000
+ 100                     3.241                  1.000
+1000                     1.258                  1.000
+```
+
+Without the correction, the steps around $t = 10$ would be more than six times too long.
+
+## Exercise
+
+### 1. The first steps of Adam
+
+A parameter receives the gradients $g_1 = 1$ and $g_2 = -1$. Compute the first two updates of Adam with $\epsilon = 0$ in units of $\eta$.
+
+<details>
+<summary>Solution</summary>
+
+After the first step $\hat m = 1$ and $\hat s = 1$, and the update is $-1$. After the second, $m = 0.9 \cdot 0.1 - 0.1 = -0.01$ and
+$\hat m = -0.01 / 0.19 = -0.0526$. Since all squared gradients are 1, $\hat s = 1$. The second update is $+0.0526$. Two contradictory gradients have
+nearly cancelled each other.
+</details>
+
+### 2. AdamW
+
+Extend the function `adam` of this chapter to AdamW by adding one line.
+
+```
+def adamw(gradient, w, eta=1e-3, decay=0.01, b1=0.9, b2=0.999, eps=1e-8, steps=100):
+    ...
+    for t in range(1, steps + 1):
+        g = gradient(w)
+        w = ...
+        ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np, torch
+
+def adamw(gradient, w, eta=1e-3, decay=0.01, b1=0.9, b2=0.999, eps=1e-8, steps=100):
+    w = np.array(w, dtype=float)
+    m, s = np.zeros_like(w), np.zeros_like(w)
+    for t in range(1, steps + 1):
+        g = gradient(w)
+        w = w - eta * decay * w
+        m = b1 * m + (1 - b1) * g
+        s = b2 * s + (1 - b2) * g ** 2
+        w = w - eta * (m / (1 - b1 ** t)) / (np.sqrt(s / (1 - b2 ** t)) + eps)
+    return w
+
+c = np.array([1.0, 10.0])
+w = torch.zeros(2, dtype=torch.float64, requires_grad=True)
+optimizer = torch.optim.AdamW([w], lr=0.05, weight_decay=0.1)
+for _ in range(100):
+    optimizer.zero_grad()
+    (0.5 * (torch.tensor(c) * (w - 1) ** 2).sum()).backward()
+    optimizer.step()
+print(adamw(lambda w: c * (w - 1), [0, 0], eta=0.05, decay=0.1), w.detach().numpy())
+```
+
+```output
+[0.9771 0.9771] [0.9771 0.9771]
+```
+
+The gradient has to be computed before the decay is applied, as in PyTorch.
+</details>
+
+### 3. A failure of Adam
+
+In an online problem the gradients repeat the pattern $3, -1, -1$, independently of $x$, and $x$ is restricted to $[-1, 1]$. The average gradient is
+$\frac13$, so $x$ should move to $-1$. Run Adam without momentum ($\beta_1 = 0$, no bias correction, step size $0.1/\sqrt t$) for $\beta_2 = 0.1$ and
+for $\beta_2 = 0.999$ and explain the results.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+for b2 in (0.1, 0.999):
+    x, s = 0.0, 0.0
+    for t in range(1, 100_001):
+        g = 3.0 if t % 3 == 1 else -1.0
+        s = b2 * s + (1 - b2) * g * g
+        x = min(1.0, max(-1.0, x - 0.1 / np.sqrt(t) * g / np.sqrt(s)))
+    print(f"beta2 = {b2}: x = {x:.3f}")
+```
+
+```output
+beta2 = 0.1: x = 1.000
+beta2 = 0.999: x = -1.000
+```
+
+With $\beta_2 = 0.1$, the average $s$ consists almost only of the current squared gradient. The step for the gradient 3 has a length of about 1, and the
+two steps for the gradient $-1$ together are longer. The parameter moves in the wrong direction. With $\beta_2 = 0.999$ the average covers many
+periods and is nearly constant, and the steps are proportional to the gradients.
+</details>
+
+## References
+
+1. J. Duchi, E. Hazan and Y. Singer, ["Adaptive Subgradient Methods for Online Learning and Stochastic
+   Optimization"](https://jmlr.org/papers/v12/duchi11a.html), *Journal of Machine Learning Research*, 2011. Free online.
+2. D. P. Kingma and J. Ba, "Adam: A Method for Stochastic Optimization", 2015. [arXiv:1412.6980](https://arxiv.org/abs/1412.6980)
+3. S. J. Reddi, S. Kale and S. Kumar, "On the Convergence of Adam and Beyond", 2018. [arXiv:1904.09237](https://arxiv.org/abs/1904.09237)
+4. I. Loshchilov and F. Hutter, "Decoupled Weight Decay Regularization", 2019. [arXiv:1711.05101](https://arxiv.org/abs/1711.05101)
+5. K. Jordan and others, ["Muon: An optimizer for hidden layers in neural networks"](https://kellerjordan.github.io/posts/muon/), 2024. Free
+   online.
+6. S. Ruder, "An overview of gradient descent optimization algorithms", 2016. [arXiv:1609.04747](https://arxiv.org/abs/1609.04747). A readable
+   overview of the methods of Chapters 21 to 24.

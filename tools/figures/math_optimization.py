@@ -362,8 +362,8 @@ def difference_step():
 
 def computation_graph():
     fig, ax = plt.subplots(figsize=(8.6, 3.4)); ax.set_axis_off(); ax.set_xlim(-0.6, 8.6); ax.set_ylim(-0.7, 2.75)
-    N = {"$x_1 = 2$": (0, 2, "10"), "$x_2 = 3$": (0, 0, "4"), "$a = x_1 x_2 = 6$": (3, 1, "2"), "$b = a + x_1 = 8$": (5.4, 2, "1"), "$f = b + a = 14$": (7.9, 1, "1")}
-    E = [(0, 2, "3"), (1, 2, "2"), (0, 3, "1"), (2, 3, "1"), (3, 4, "1"), (2, 4, "1")]; K = list(N); w = [0.55, 0.55, 0.85, 0.9, 0.9]
+    N = {"$x_1 = 2$": (0, 2, "7"), "$x_2 = 3$": (0, 0, "4"), "$a = x_1 x_2 = 6$": (3, 1, "2"), "$b = a + x_1 = 8$": (5.4, 2, "1"), "$f = b + a = 14$": (7.9, 1, "1")}
+    E = [(0, 2, "3"), (1, 2, "2"), (0, 3, "1"), (2, 3, "1"), (3, 4, "1"), (2, 4, "1")]; K = list(N); w = [0.36, 0.36, 0.62, 0.68, 0.68]
     for i, j, l in E:
         p, q = np.array(N[K[i]][:2], float), np.array(N[K[j]][:2], float); p[0] += w[i]; q[0] -= w[j]; ax.annotate("", q, p, arrowprops=dict(arrowstyle="-|>", color="#9a9a9a", lw=1.4, shrinkA=2, shrinkB=2)); m = p + 0.5 * (q - p); ax.text(*m, l, ha="center", va="center", color=MUTED, bbox=dict(fc="white", ec="none", pad=1.5))
     for k, (x, y, g) in N.items(): ax.text(x, y, k, ha="center", va="center", bbox=dict(boxstyle="round,pad=0.45", fc="#e4f0fe", ec=BLUE, lw=1.2)); ax.text(x, y - 0.5, f"gradient {g}", ha="center", va="center", fontsize=10.5)
@@ -391,11 +391,163 @@ def three_losses():
 def subgradients():
     x = np.linspace(-2, 2, 200); fig, ax = plt.subplots(figsize=(6.0, 3.6))
     for g in (-0.6, -0.2, 0.3, 0.7): ax.plot(x, g * x, color="#f7b48f", lw=1.4)
-    ax.plot(x, np.abs(x), color=BLUE, lw=2.4); ax.scatter(0, 0, color=INK, s=34, zorder=5); ax.set_ylim(-1.2, 2); ax.set_xlabel("x"); label(ax, (-1.95, 1.35), "$|x|$"); label(ax, (0.95, -0.95), "lines below the graph"); return fig
+    ax.plot(x, np.abs(x), color=BLUE, lw=2.4); ax.scatter(0, 0, color=INK, s=34, zorder=5); ax.set_ylim(-1.2, 2); ax.set_xlabel("x"); label(ax, (-1.95, 1.35), "$|x|$"); label(ax, (-0.52, -1.0), "lines below the graph"); return fig
+
+
+def soft_threshold():
+    z = np.linspace(-3, 3, 301); fig, ax = plt.subplots(figsize=(5.8, 4.0)); ax.plot(z, z, color=MUTED, lw=1.4, ls=(0, (4, 3))); ax.plot(z, np.sign(z) * np.maximum(np.abs(z) - 1, 0), color=BLUE, lw=2.4)
+    ax.set_xlabel("$z$"); ax.set_ylabel("$S_1(z)$"); label(ax, (0.55, 1.75), "no penalty"); label(ax, (1.75, 0.45), "soft threshold"); return fig
+
+
+def lasso_path():
+    from sklearn.linear_model import lasso_path as path
+    rng = np.random.default_rng(5); X = rng.standard_normal((100, 20)); w = np.zeros(20); w[:5] = [2, -1.5, 1, .8, -.5]; y = X @ w + .3 * rng.standard_normal(100); a, c, _ = path(X, y, alphas=np.geomspace(3, .002, 120), tol=1e-9, max_iter=100000)
+    fig, ax = plt.subplots(figsize=(6.6, 4.0)); ax.set_xscale("log"); ax.minorticks_off()
+    for j in range(5, 20): ax.plot(a, c[j], color="#b5b5b5", lw=1.1)
+    for j in range(5): ax.plot(a, c[j], color=BLUE, lw=2)
+    ax.set_xlabel("penalty strength $\\lambda$"); ax.set_ylabel("weight"); label(ax, (0.0022, 0.24), "15 irrelevant features"); label(ax, (0.02, 1.62), "5 relevant features"); return fig
+
+
+def step_sizes():
+    fig, axes = plt.subplots(1, 3, figsize=(10.2, 3.4)); f = lambda x: 0.5 * x ** 2; g = np.linspace(-2.6, 2.6, 200)
+    for ax, e, T in zip(axes, (0.2, 1.7, 2.12), ("$\\eta = 0.2$", "$\\eta = 1.7$", "$\\eta = 2.12$")):
+        x = [2.0 if e < 2 else 1.3]
+        for _ in range(7 if e < 2 else 5): x.append(x[-1] * (1 - e))
+        x = np.array(x); ax.plot(g, f(g), color="#a9c9f3", lw=2); ax.plot(x, f(x), "o-", color=ORANGE, lw=1.3, ms=5); ax.scatter(x[0], f(x[0]), color=INK, s=36, zorder=6); ax.set_title(T); ax.set_xlabel("x"); ax.set_ylim(-0.2, 3.3)
+    return fig
+
+
+def descent_paths():
+    H = np.array([1.0, 12.0]); x, y = np.meshgrid(np.linspace(-1, 6.6, 300), np.linspace(-1.5, 1.5, 200)); fig, axes = plt.subplots(2, 1, figsize=(7.4, 5.6), sharex=True)
+    for ax, e, T in zip(axes, (0.03, 0.15), ("step size 0.03", "step size 0.15")):
+        ax.grid(False); ax.contour(x, y, 0.5 * (H[0] * x ** 2 + H[1] * y ** 2), levels=[0.3, 1.2, 3, 6, 10, 15, 21], colors="#a9c9f3", linewidths=1.2); p = [np.array([6.0, 1.2])]
+        for _ in range(25): p.append(p[-1] * (1 - e * H))
+        p = np.array(p); ax.plot(*p.T, "o-", color=ORANGE, lw=1.3, ms=3.8); ax.scatter(0, 0, color=INK, marker="x", s=40, zorder=5); ax.set_title(T); ax.set_ylabel("$x_2$")
+    axes[1].set_xlabel("$x_1$"); return fig
+
+
+def convergence_rates():
+    k = np.arange(1, 601); fig, ax = plt.subplots(figsize=(6.6, 3.9)); ax.set_yscale("log"); ax.minorticks_off(); x = 1.0; q = []
+    for _ in k: x -= x ** 3 / 3; q.append(x ** 4)
+    ax.plot(k, q, color=MUTED, lw=2.2)
+    for K, c in ((100, ORANGE), (10, BLUE)):
+        lam = np.linspace(1, K, 20); X = np.ones(20); g = []
+        for _ in k: X = X * (1 - lam / K); g.append(np.sum(lam * X ** 2) / lam.sum() + 1e-300)
+        ax.plot(k, g, color=c, lw=2.2)
+    ax.set_ylim(1e-12, 2); ax.set_xlabel("step"); ax.set_ylabel("remaining excess loss"); label(ax, (300, 6e-5), "$x^4$"); label(ax, (330, 2e-7), "$\\kappa = 100$"); label(ax, (75, 1e-9), "$\\kappa = 10$"); return fig
+
+
+def _sgd_problem():
+    rng = np.random.default_rng(0); N = 2000; A = rng.standard_normal((N, 2)) * [1.0, 2.0]; b = A @ [2.0, -1.0] + rng.standard_normal(N); return rng, A, b, np.linalg.lstsq(A, b, rcond=None)[0]
+
+
+def noisy_descent():
+    rng, A, b, s = _sgd_problem(); f = lambda w: np.mean((A @ w - b) ** 2) / 2; H = A.T @ A / len(b); u, v = np.meshgrid(np.linspace(-0.4, 2.8, 120), np.linspace(-1.9, 1.2, 120)); q = 0.5 * (H[0, 0] * (u - s[0]) ** 2 + 2 * H[0, 1] * (u - s[0]) * (v - s[1]) + H[1, 1] * (v - s[1]) ** 2)
+    fig, axes = plt.subplots(1, 2, figsize=(9.6, 4.2), sharey=True)
+    for ax, B, T in zip(axes, (len(b), 4), ("all examples", "4 examples per step")):
+        w = np.array([0.0, 0.8]); p = [w]; ax.grid(False); ax.contour(u, v, q, levels=[0.05, 0.3, 0.8, 1.6, 2.8, 4.4], colors="#a9c9f3", linewidths=1.2)
+        for _ in range(70): i = slice(None) if B == len(b) else rng.integers(0, len(b), B); w = w - 0.09 * A[i].T @ (A[i] @ w - b[i]) / len(b[i]); p.append(w)
+        ax.plot(*np.array(p).T, "o-", color=ORANGE, lw=1.1, ms=3); ax.scatter(*s, color=INK, marker="x", s=46, zorder=6); ax.set_title(T); ax.set_xlabel("$w_1$")
+    axes[0].set_ylabel("$w_2$"); return fig
+
+
+def noise_floor():
+    fig, ax = plt.subplots(figsize=(6.8, 4.0)); ax.set_yscale("log"); ax.minorticks_off(); d = 10; T = 3000; k = np.arange(T)
+    for e, c in ((lambda t: 0.1, ORANGE), (lambda t: 0.02, BLUE), (lambda t: 0.1 / (1 + t / 100), AQUA)):
+        rng = np.random.default_rng(0); x = np.ones((300, d)); g = []
+        for t in k: g.append(0.5 * (x ** 2).sum(1).mean()); x = x - e(t) * (x + rng.standard_normal(x.shape) / 8 ** 0.5)
+        ax.plot(k, g, color=c, lw=2)
+    ax.set_xlabel("step"); ax.set_ylabel("excess loss"); label(ax, (1900, 4.6e-2), "constant 0.1"); label(ax, (1900, 8.3e-3), "constant 0.02"); label(ax, (1750, 1.2e-3), "decreasing"); return fig
+
+
+def momentum_path():
+    H = np.array([1.0, 25.0]); x, y = np.meshgrid(np.linspace(-1.6, 6.6, 300), np.linspace(-1.5, 1.5, 200)); fig, axes = plt.subplots(2, 1, figsize=(7.4, 5.6), sharex=True)
+    for ax, b, T in zip(axes, (0.0, 0.7), ("gradient descent", "with momentum 0.7")):
+        ax.grid(False); ax.contour(x, y, 0.5 * (H[0] * x ** 2 + H[1] * y ** 2), levels=[0.3, 1.2, 3, 6, 10, 15, 21, 30], colors="#a9c9f3", linewidths=1.2); w, v = np.array([6.0, 1.0]), np.zeros(2); p = [w]
+        for _ in range(25): v = b * v + H * w; w = w - 0.05 * v; p.append(w)
+        ax.plot(*np.array(p).T, "o-", color=ORANGE, lw=1.3, ms=3.8); ax.scatter(0, 0, color=INK, marker="x", s=40, zorder=5); ax.set_title(T); ax.set_ylabel("$x_2$")
+    axes[1].set_xlabel("$x_1$"); return fig
+
+
+def error_factors():
+    lam = np.linspace(0.2, 104, 600); mu, L = 1, 100; e = 4 / (L ** .5 + mu ** .5) ** 2; b = ((L ** .5 - mu ** .5) / (L ** .5 + mu ** .5)) ** 2; m = [np.abs(np.roots([1, -(1 + b - e * l), b])).max() for l in lam]
+    fig, ax = plt.subplots(figsize=(6.8, 3.9)); ax.plot(lam, np.abs(1 - 2 / 101 * lam), color=MUTED, lw=2.2); ax.plot(lam, m, color=BLUE, lw=2.2); ax.set_xlabel("curvature $\\lambda$"); ax.set_ylabel("error factor per step"); ax.set_ylim(0, 1.1)
+    label(ax, (13, 0.55), "gradient descent"); label(ax, (40, 0.87), "momentum"); return fig
+
+
+def adaptive_paths():
+    f = lambda x, y: 0.5 * (0.3 * x ** 2 + 30 * y ** 2); g = lambda w: np.array([0.3 * w[0], 30 * w[1]]); x, y = np.meshgrid(np.linspace(-3.4, 0.7, 300), np.linspace(-1.2, 0.45, 200)); fig, ax = plt.subplots(figsize=(7.2, 4.0)); ax.grid(False)
+    ax.contour(x, y, f(x, y), levels=[0.05, 0.3, 1, 2.5, 5, 9, 14, 20], colors="#cfe0f7", linewidths=1.2); s = np.array([-3.0, -1.0]); w = s.copy(); p = [w]
+    for _ in range(60): w = w - 0.03 * g(w); p.append(w)
+    ax.plot(*np.array(p).T, "o-", color=MUTED, lw=1.2, ms=3); w = s.copy(); m = v = 0; q = [w]
+    for t in range(1, 61): d = g(w); m = .9 * m + .1 * d; v = .999 * v + .001 * d * d; w = w - 0.06 * (m / (1 - .9 ** t)) / np.sqrt(v / (1 - .999 ** t)); q.append(w)
+    ax.plot(*np.array(q).T, "o-", color=ORANGE, lw=1.2, ms=3); ax.scatter(0, 0, color=INK, marker="x", s=40, zorder=5); label(ax, (-2.95, 0.13), "gradient descent"); label(ax, (-2.3, -0.55), "Adam"); ax.set_xlabel("$w_1$"); ax.set_ylabel("$w_2$"); return fig
+
+
+def warmup_cosine():
+    t = np.arange(1001); e = np.where(t < 100, t / 100, 0.5 * (1 + np.cos(np.pi * (t - 100) / 900))); fig, ax = plt.subplots(figsize=(6.4, 3.2)); ax.plot(t, e, color=BLUE, lw=2.2); ax.set_xlabel("step"); ax.set_ylabel("fraction of $\\eta_0$"); label(ax, (105, 0.35), "warm-up"); label(ax, (640, 0.62), "cosine decay"); return fig
+
+
+def newton_step():
+    f = lambda x: np.logaddexp(x, -x) - np.log(2) + 0.08 * x ** 2; g = lambda x: np.tanh(x) + 0.16 * x; h = lambda x: 1 - np.tanh(x) ** 2 + 0.16; a = -0.95; b = a - g(a) / h(a); x = np.linspace(-2, 2, 300)
+    fig, ax = plt.subplots(figsize=(6.4, 4.0)); ax.plot(x, f(x), color=BLUE, lw=2.3); ax.plot(x, f(a) + g(a) * (x - a) + 0.5 * h(a) * (x - a) ** 2, color=ORANGE, lw=1.8); ax.scatter([a], [f(a)], color=INK, s=40, zorder=5); q = f(a) + g(a) * (b - a) + 0.5 * h(a) * (b - a) ** 2; ax.scatter([b], [f(b)], color=INK, s=40, zorder=5)
+    ax.plot([b, b], [q, f(b)], color=MUTED, lw=1.2, ls=(0, (3, 3))); ax.set_ylim(-0.25, 1.5); ax.set_xlabel("x"); label(ax, (a - 0.42, f(a) - 0.12), "$x_0$"); label(ax, (b + 0.08, f(b) + 0.12), "$x_1$"); label(ax, (1.35, 1.35), "function"); label(ax, (1.12, -0.05), "parabola fitted at $x_0$"); return fig
+
+
+def newton_divergence():
+    fig, axes = plt.subplots(1, 2, figsize=(9.4, 3.7)); f = lambda x: np.logaddexp(x, -x) - np.log(2)
+    for ax, s, n in zip(axes, (1.0, 1.15), (4, 3)):
+        p = [s]
+        for _ in range(n): p.append(p[-1] - np.tanh(p[-1]) * np.cosh(p[-1]) ** 2)
+        p = np.array(p); m = max(1.5, np.abs(p).max() * 1.1); x = np.linspace(-m, m, 300); ax.plot(x, f(x), color="#a9c9f3", lw=2); ax.plot(p, f(p), "o-", color=ORANGE, lw=1.3, ms=5); ax.scatter(p[0], f(p[0]), color=INK, s=40, zorder=6); ax.set_title(f"start at {s}"); ax.set_xlabel("x")
+    return fig
+
+
+def conjugate_directions():
+    A = np.array([[1.0, 0.0], [0, 9.0]]); t = 0.5; R = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]]); A = R @ A @ R.T; x, y = np.meshgrid(np.linspace(-3.6, 3.2, 300), np.linspace(-3.0, 2.6, 300)); q = 0.5 * (A[0, 0] * x ** 2 + 2 * A[0, 1] * x * y + A[1, 1] * y ** 2); s = R @ np.array([-3.0, 0.4])
+    fig, ax = plt.subplots(figsize=(6.6, 5.2)); ax.grid(False); ax.set_aspect("equal"); ax.contour(x, y, q, levels=[0.15, 0.7, 1.7, 3.2, 5.2, 8], colors="#a9c9f3", linewidths=1.2); w = s.copy(); p = [w]
+    for _ in range(12): g = A @ w; w = w - (g @ g) / (g @ A @ g) * g; p.append(w)
+    ax.plot(*np.array(p).T, "o-", color=MUTED, lw=1.3, ms=3.5); w = s.copy(); r = -A @ w; d = r; c = [w]
+    for _ in range(2): a = (r @ r) / (d @ A @ d); w = w + a * d; n = r - a * A @ d; d = n + (n @ n) / (r @ r) * d; r = n; c.append(w)
+    ax.plot(*np.array(c).T, "o-", color=ORANGE, lw=2.2, ms=6); label(ax, (-3.0, -0.42), "steepest descent"); label(ax, (-1.2, -1.45), "conjugate gradient"); ax.set_xlabel("$x_1$"); ax.set_ylabel("$x_2$"); return fig
+
+
+def constraint_tangency():
+    x, y = np.meshgrid(np.linspace(-0.5, 3.4, 300), np.linspace(-0.6, 2.6, 300)); f = lambda x, y: (x - 2) ** 2 + 2 * (y - 1.5) ** 2; fig, ax = plt.subplots(figsize=(6.4, 4.9)); ax.grid(False); ax.set_aspect("equal"); p = np.array([1.0, 1.0]); p = np.array([2 - 2 * 1.5 / 3, 1.5 - 1.5 / 3]); F = f(*p)
+    ax.contour(x, y, f(x, y), levels=[F / 8, F / 2.6, F, F * 1.9, F * 3.2, F * 5], colors="#a9c9f3", linewidths=1.3); t = np.linspace(-0.5, 3.4, 2); ax.plot(t, 2 - t, color=INK, lw=2); ax.scatter(*p, color=INK, s=45, zorder=6)
+    g = np.array([2 * (p[0] - 2), 4 * (p[1] - 1.5)]); arrow(ax, p, p - 0.36 * g, ORANGE); arrow(ax, p, p + 0.36 * g, BLUE); label(ax, (1.82, 1.74), "$-\\nabla f$"); label(ax, (-0.4, 0.42), "$-\\nu\\,\\nabla h$"); label(ax, (2.05, -0.3), "$h(x) = 0$"); ax.set_xlim(-0.5, 3.4); ax.set_ylim(-0.6, 2.6); ax.set_xlabel("$x_1$"); ax.set_ylabel("$x_2$"); return fig
+
+
+def active_inactive():
+    fig, axes = plt.subplots(1, 2, figsize=(9.4, 4.0)); x, y = np.meshgrid(np.linspace(-1.5, 2.5, 300), np.linspace(-1.5, 1.9, 300)); t = np.linspace(0, 2 * np.pi, 200)
+    for ax, c, T in zip(axes, ((0.35, 0.25), (1.6, 0.9)), ("inactive constraint", "active constraint")):
+        c = np.array(c); ax.grid(False); ax.set_aspect("equal"); ax.fill(np.cos(t), np.sin(t), color="#eef4fc"); ax.plot(np.cos(t), np.sin(t), color=INK, lw=1.8); ax.contour(x, y, (x - c[0]) ** 2 + (y - c[1]) ** 2, levels=[0.08, 0.35, (np.linalg.norm(c) - 1) ** 2 if np.linalg.norm(c) > 1 else 0.8, 1.7, 3], colors="#a9c9f3", linewidths=1.2) if np.linalg.norm(c) < 1 else ax.contour(x, y, (x - c[0]) ** 2 + (y - c[1]) ** 2, levels=[0.15, (np.linalg.norm(c) - 1) ** 2, 1.7, 3, 4.6], colors="#a9c9f3", linewidths=1.2)
+        s = c / max(1, np.linalg.norm(c)); ax.scatter(*s, color=ORANGE, s=60, zorder=6); ax.scatter(*c, color=INK, marker="x", s=46, zorder=6); ax.set_title(T); ax.set_xlim(-1.5, 2.5); ax.set_ylim(-1.5, 1.9)
+    return fig
+
+
+def water_filling():
+    N = np.array([0.5, 1.4, 0.8, 2.6, 1.9]); L = 2.1; fig, ax = plt.subplots(figsize=(6.4, 3.7)); ax.grid(False); k = np.arange(5); ax.bar(k, N, width=0.96, color="#cfcfcf"); ax.bar(k, np.maximum(L - N, 0), bottom=N, width=0.96, color=BLUE); ax.plot([-0.5, 4.5], [L, L], color=INK, lw=1.4, ls=(0, (4, 3))); ax.set_xticks(k, [str(i) for i in k + 1]); ax.set_xlabel("channel"); ax.set_ylabel("noise and power"); ax.set_ylim(0, 3)
+    ax.text(0, 0.22, "noise", ha="center", color=INK); ax.text(0, 1.2, "power", ha="center", color="white"); label(ax, (3.6, 2.2), "level"); return fig
+
+
+def dual_function():
+    l = np.linspace(0, 4.2, 200); fig, axes = plt.subplots(1, 2, figsize=(9.6, 3.8)); ax = axes[0]; x = np.linspace(-0.8, 2.4, 200)
+    ax.axvspan(1, 2.4, color="#eef4fc", zorder=0); ax.plot(x, x ** 2, color=BLUE, lw=2.3)
+    for m, c in ((1, "#f7b48f"), (2, ORANGE), (3, "#f7b48f")): ax.plot(x, x ** 2 + m * (1 - x), color=c, lw=1.6); ax.scatter(m / 2, m - m * m / 4, color=c, s=28, zorder=5)
+    ax.set_ylim(-0.3, 4); ax.set_xlabel("$x$"); ax.set_title("Lagrangian for $\\lambda = 1, 2, 3$"); label(ax, (1.5, 3.2), "$x^2$"); ax = axes[1]; ax.plot(l, l - l * l / 4, color=ORANGE, lw=2.3); ax.axhline(1, color=BLUE, lw=1.6, ls=(0, (4, 3))); ax.scatter(2, 1, color=INK, s=40, zorder=5); ax.set_xlabel("$\\lambda$"); ax.set_title("dual function"); ax.set_ylim(-0.3, 1.35); label(ax, (0.05, 1.08), "optimal value of the problem"); label(ax, (2.9, 0.45), "$q(\\lambda)$"); return fig
+
+
+def svm_margin():
+    from sklearn.svm import SVC
+    rng = np.random.default_rng(3); X = np.r_[rng.normal([-1.2, 0], 0.8, (30, 2)), rng.normal([1.3, 0.5], 0.8, (30, 2))]; y = np.r_[-np.ones(30), np.ones(30)]; m = SVC(kernel="linear", C=1).fit(X, y); w, b = m.coef_[0], m.intercept_[0]; fig, ax = plt.subplots(figsize=(6.6, 4.6)); ax.grid(False); t = np.array([-2.6, 3.4])
+    for v in (-1, 0, 1): ax.plot((v - b - w[1] * t) / w[0], t, color=INK if v == 0 else MUTED, lw=1.8 if v == 0 else 1.2, ls="-" if v == 0 else (0, (4, 3)))
+    for s, c, k in ((-1, ORANGE, "o"), (1, BLUE, "s")): ax.scatter(*X[y == s].T, color=c, marker=k, s=30, zorder=4)
+    ax.scatter(*X[m.support_].T, facecolors="none", edgecolors=INK, s=110, lw=1.3, zorder=5); ax.set_xlim(-3.4, 3.4); ax.set_ylim(-2.2, 2.8); ax.set_xlabel("$x_1$"); ax.set_ylabel("$x_2$"); return fig
 
 
 FIGS = {f.__name__.replace("_", "-"): f for f in (point_direction, dot_sign, projection, unit_balls, shrinkage, mahalanobis,
-        distance_concentration, skewed_basis, gram_schmidt, grid_map, order_matters, null_and_row_space, conditioning_lines, least_squares_plane, householder, eigen_directions, rayleigh_quotient, power_iteration, repeated_maps, two_group_graph, svd_steps, low_rank_image, spectral_filters, pca_axes, scree, rings_kernel_pca, quadratic_shapes, critical_points, ellipse_axes, gaussian_conditioning, covariance_eigenvalues, gradient_contours, difference_step, computation_graph, convex_chord, tangent_below, three_losses, subgradients)}
+        distance_concentration, skewed_basis, gram_schmidt, grid_map, order_matters, null_and_row_space, conditioning_lines, least_squares_plane, householder, eigen_directions, rayleigh_quotient, power_iteration, repeated_maps, two_group_graph, svd_steps, low_rank_image, spectral_filters, pca_axes, scree, rings_kernel_pca, quadratic_shapes, critical_points, ellipse_axes, gaussian_conditioning, covariance_eigenvalues, gradient_contours, difference_step, computation_graph, convex_chord, tangent_below, three_losses, subgradients, soft_threshold, lasso_path, step_sizes, descent_paths, convergence_rates, noisy_descent, noise_floor, momentum_path, error_factors, adaptive_paths, warmup_cosine, newton_step, newton_divergence, conjugate_directions, constraint_tangency, active_inactive, water_filling, dual_function, svm_margin)}
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)

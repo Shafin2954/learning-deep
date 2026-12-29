@@ -1,0 +1,412 @@
+---
+course: math-optimization
+chapter: 26-large-scale-second-order
+title: "Conjugate Gradient and Quasi-Newton Methods"
+order: 26
+---
+
+## Curvature without the Hessian
+
+Newton's method converges in a few steps, but for large problems the Hessian can be neither stored nor factorized. The methods of this chapter obtain
+information about the curvature indirectly. The conjugate gradient method needs only products of the Hessian with vectors. Quasi-Newton methods observe how the
+gradient changes from step to step and derive an approximation of the Hessian from it. Both use vectors only, and their memory requirement grows in proportion to
+the number of parameters.
+
+## Conjugate directions
+
+We begin with the problem of solving a linear system $Ax = b$ with a symmetric positive definite matrix $A$. This is equivalent to minimizing the
+quadratic function
+
+$$
+f(x) = \tfrac12 x^\top A x - b^\top x ,
+$$
+
+because its gradient $Ax - b$ vanishes exactly at the solution of the system. The negative gradient $r = b - Ax$ is the residual of the system.
+
+**Steepest descent** moves along the residual to the lowest point on this line, computes the new residual and continues. In narrow valleys its path has many
+corners, because each step partly destroys what earlier steps have achieved. After minimizing along a direction $p_1$ and then along another direction $p_2$, the
+point is in general no longer minimal with respect to $p_1$.
+
+It is possible to choose directions that do not disturb each other. After the first minimization, the residual is orthogonal to $p_1$. A step $\alpha p_2$ changes the
+residual by $-\alpha A p_2$. It remains orthogonal to $p_1$ if
+
+$$
+p_1^\top A\, p_2 = 0 . \tag{1}
+$$
+
+Such directions are called **conjugate** with respect to $A$. If we minimize successively along $n$ conjugate directions, each result is retained, and after $n$
+steps the exact minimum in $\mathbb{R}^n$ has been reached.
+
+![Paths of steepest descent and conjugate gradient on an elongated quadratic function](/figures/math-optimization/conjugate-directions.png)
+
+*Figure 1. Steepest descent takes many steps. The conjugate gradient method reaches the minimum of a function of two variables in two.*
+
+## The conjugate gradient method
+
+The method published by Hestenes and Stiefel in 1952 [1] constructs the directions during the computation. The new direction is the current residual, corrected by
+a multiple of the previous direction:
+
+$$
+p_{k+1} = r_{k+1} + \frac{r_{k+1}^\top r_{k+1}}{r_k^\top r_k}\; p_k . \tag{2}
+$$
+
+One can show that this single correction makes $p_{k+1}$ conjugate to *all* earlier directions. Only four vectors have to be stored, and each step needs one product
+with $A$.
+
+```python
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+def conjugate_gradient(product, b, tolerance=1e-8):
+    x, r = np.zeros_like(b), b.copy()
+    p, rr, steps = r.copy(), r @ r, 0
+    while np.sqrt(rr) > tolerance * np.linalg.norm(b):
+        Ap = product(p)
+        alpha = rr / (p @ Ap)                       # lowest point along p
+        x = x + alpha * p
+        r = r - alpha * Ap
+        rr_new = r @ r
+        p = r + rr_new / rr * p                     # equation (2)
+        rr, steps = rr_new, steps + 1
+    return x, steps
+
+rng = np.random.default_rng(0)
+def matrix_with(eigenvalues):
+    Q = np.linalg.qr(rng.standard_normal((len(eigenvalues), len(eigenvalues))))[0]
+    return Q @ (np.asarray(eigenvalues)[:, None] * Q.T)
+
+b = rng.standard_normal(500)
+print("condition number   steps   steps of gradient descent (from its rate)")
+for kappa in (10, 100, 1000):
+    A = matrix_with(np.geomspace(1, kappa, 500))
+    x, steps = conjugate_gradient(lambda v: A @ v, b)
+    print(f"{kappa:>16} {steps:>7} {np.log(1e-8) / np.log((kappa - 1) / (kappa + 1)):>12.0f}")
+A = matrix_with([1] * 495 + [50, 200, 1000, 5000, 10_000])
+print("six different eigenvalues, condition number 10,000:", conjugate_gradient(lambda v: A @ v, b)[1], "steps")
+```
+
+```output
+condition number   steps   steps of gradient descent (from its rate)
+              10      29           92
+             100      92          921
+            1000     270         9210
+six different eigenvalues, condition number 10,000: 6 steps
+```
+
+The method usually becomes accurate enough long before $n$ steps. Its error, measured in a norm that belongs to $A$, is reduced per step at least by the factor
+
+$$
+\frac{\sqrt\kappa - 1}{\sqrt\kappa + 1} ,
+$$
+
+the same as for the best momentum parameters in Chapter 23, but here no parameters have to be chosen. The last line of the output shows that the bound may be too
+pessimistic. If $A$ has only a few different eigenvalues, the number of steps equals their number at most. What matters is how the eigenvalues are distributed, and
+groups of nearly equal eigenvalues are favourable.
+
+### Preconditioning
+
+This suggests transforming the system so that the eigenvalues lie close together. One chooses a matrix $P$ that approximates $A$ and is easy to invert, and applies
+the method to the system with the matrix $P^{-1} A$. The simplest choice is the diagonal of $A$. It compensates for variables of different scales, as
+standardization does for features.
+
+```python
+def preconditioned(product, b, diagonal, tolerance=1e-8):
+    s = 1 / np.sqrt(diagonal)                        # solve S A S y = S b, then x = S y
+    y, steps = conjugate_gradient(lambda v: s * product(s * v), s * b, tolerance)
+    return s * y, steps
+
+units = np.geomspace(1, 100, 500)
+A = units[:, None] * matrix_with(np.geomspace(1, 10, 500)) * units
+print("without preconditioning:", conjugate_gradient(lambda v: A @ v, b)[1], "steps")
+print("with the diagonal of A :", preconditioned(lambda v: A @ v, b, np.diag(A))[1], "steps")
+```
+
+```output
+without preconditioning: 1053 steps
+with the diagonal of A : 29 steps
+```
+
+Without preconditioning the method here needs more steps than the matrix has rows. In exact arithmetic this could not happen, but rounding errors gradually destroy
+the conjugacy of the directions when the condition number is large.
+
+## Newton's method with inner iterations
+
+The Newton step solves $Hp = -\nabla f$. The conjugate gradient method can solve this system with products $Hv$ alone, and Chapter 18 showed how to compute them for the
+price of a few gradients. The combination is called **Newton–CG** or the *truncated Newton method*. The inner system need not be solved accurately while the iterates are
+far from the minimum. A common rule stops the inner iteration when the residual is smaller than $\min(0.5, \sqrt{\|\nabla f\|}) \cdot \|\nabla f\|$.
+
+```python
+import torch
+torch.set_num_threads(1)
+torch.manual_seed(0)
+N, d = 2000, 5000                                             # the Hessian would have 25 million entries
+X = torch.randn(N, d, dtype=torch.float64) * torch.logspace(0, -2, d, dtype=torch.float64)
+y = (X @ torch.randn(d, dtype=torch.float64) > 0).double()
+def loss(w):
+    return torch.nn.functional.binary_cross_entropy_with_logits(X @ w, y) + 5e-4 * w @ w
+
+w, products = torch.zeros(d, dtype=torch.float64, requires_grad=True), 0
+print("step   norm of the gradient   Hessian products so far")
+for k in range(12):
+    g, = torch.autograd.grad(loss(w), w, create_graph=True)
+    size = g.detach().norm().item()
+    print(f"{k:>4} {size:>22.1e} {products:>25}")
+    if size < 1e-9:
+        break
+    Hv = lambda v: torch.autograd.grad(g, w, torch.tensor(v), retain_graph=True)[0].numpy()
+    p, steps = conjugate_gradient(Hv, -g.detach().numpy(), tolerance=min(0.5, size ** 0.5))
+    products += steps
+    w = (w + torch.tensor(p)).detach().requires_grad_()
+```
+
+```output
+step   norm of the gradient   Hessian products so far
+   0                3.9e-01                         0
+   1                1.5e-01                         1
+   2                5.6e-02                         4
+   3                1.9e-02                         8
+   4                5.4e-03                        13
+   5                9.2e-04                        22
+   6                4.9e-05                        33
+   7                3.3e-07                        50
+   8                1.9e-10                        76
+```
+
+The first steps need only a few products. Toward the end the inner systems are solved more accurately, and the fast convergence of Newton's method becomes visible.
+
+## Quasi-Newton methods
+
+Suppose the last step was $s$ and the gradient has changed by $u$ during this step. For a quadratic function with Hessian $H$ we have $u = Hs$. For other functions this
+is approximately true. Every step thus reveals the action of the Hessian on one direction, at no extra cost.
+
+The **BFGS method**, named after Broyden, Fletcher, Goldfarb and Shanno, maintains an approximation $M$ of the *inverse* Hessian. After each step it is changed so that it
+agrees with the latest observation, $Mu = s$, and otherwise as little as possible:
+
+$$
+M \leftarrow (I - \rho\, s u^\top)\, M\, (I - \rho\, u s^\top) + \rho\, s s^\top , \qquad \rho = \frac{1}{u^\top s} . \tag{3}
+$$
+
+We verify the condition $Mu = s$. The factor on the right gives $(I - \rho\, u s^\top) u = u - \rho\, u\, (s^\top u) = 0$, so the first term contributes nothing. The second
+gives $\rho\, s\, (s^\top u) = s$. The matrix also remains positive definite, provided that $u^\top s > 0$. This means that the slope along the step has increased, and it is
+ensured by a suitable line search, which requires in addition to a sufficient decrease that the slope at the new point is not too steep. These two requirements are known as
+the *Wolfe conditions*. The next step has the direction $-M \nabla f$.
+
+### Limited memory
+
+The matrix $M$ has $d^2$ entries. For large $d$ one does not store it but keeps only the last $m$ pairs $(s, u)$, with $m$ between 5 and 20. The product
+$-M \nabla f$ can be computed from the pairs directly, by applying the factors in (3) one after the other. This is the **L-BFGS method** [2]. Its memory requirement is $2md$
+numbers.
+
+```python
+def direction(g, pairs):
+    """Return -M g, where M is defined by the stored pairs (s, u) through equation (3)."""
+    q, saved = g.copy(), []
+    for s, u in reversed(pairs):
+        a = (s @ q) / (u @ s)
+        q = q - a * u
+        saved.append(a)
+    s, u = pairs[-1]
+    q = q * (s @ u) / (u @ u)                                   # initial scaling
+    for (s, u), a in zip(pairs, reversed(saved)):
+        q = q + s * (a - (u @ q) / (u @ s))
+    return -q
+
+def line_search(f, gradient, x, p, fx, slope):
+    low, high, t = 0.0, np.inf, 1.0
+    while True:
+        if f(x + t * p) > fx + 1e-4 * t * slope:    high = t    # too long: not enough decrease
+        elif gradient(x + t * p) @ p < 0.9 * slope: low = t     # too short: still steep
+        else:                                       return t
+        t = 2 * low if high == np.inf else (low + high) / 2
+
+def lbfgs(f, gradient, x, memory=10, tolerance=1e-6):
+    g, pairs, steps = gradient(x), [], 0
+    while np.linalg.norm(g) > tolerance:
+        p = direction(g, pairs) if pairs else -g / np.linalg.norm(g)
+        s = line_search(f, gradient, x, p, f(x), g @ p) * p
+        g_new = gradient(x + s)
+        pairs = (pairs + [(s, g_new - g)])[-memory:]
+        x, g, steps = x + s, g_new, steps + 1
+    return x, steps
+
+d = 1000
+A = rng.standard_normal((2000, d)) * np.geomspace(1, 0.01, d)
+labels = (A @ (rng.standard_normal(d) / np.geomspace(1, 0.1, d)) > 0).astype(float)
+f = lambda w: np.mean(np.logaddexp(0, A @ w) - labels * (A @ w)) + 5e-5 * w @ w
+gradient = lambda w: A.T @ (1 / (1 + np.exp(-A @ w)) - labels) / 2000 + 1e-4 * w
+for m in (1, 5, 20):
+    w, steps = lbfgs(f, gradient, np.zeros(d), memory=m)
+    print(f"L-BFGS with {m:>2} pairs: {steps:>4} steps, f = {f(w):.8f}")
+w, L = np.zeros(d), np.linalg.eigvalsh(A.T @ A / 2000).max() / 4 + 1e-4
+for _ in range(2000):
+    w = w - gradient(w) / L
+print(f"gradient descent    : 2000 steps, f = {f(w):.8f}")
+```
+
+```output
+L-BFGS with  1 pairs:  142 steps, f = 0.07922006
+L-BFGS with  5 pairs:  127 steps, f = 0.07922006
+L-BFGS with 20 pairs:  120 steps, f = 0.07922006
+gradient descent    : 2000 steps, f = 0.08028084
+```
+
+A small number of pairs suffices, and additional ones improve the method only slightly. L-BFGS is the default method for logistic regression in scikit-learn. It is a good
+first choice for every smooth problem of moderate or large size in which the exact gradient can be computed.
+
+L-BFGS does not work well with mini-batches. If the two gradients in $u$ are computed from different batches, their difference reflects mostly the sampling error and hardly
+the curvature.
+
+## The Fisher information matrix
+
+For models that predict probabilities there is another matrix that can take the place of the Hessian. The **Fisher information matrix** is the average of
+$g g^\top$, where $g = \nabla_w \log p_w(y \mid x)$ and $y$ is drawn from the distribution predicted by the model itself:
+
+$$
+F = \mathbb{E}_x\, \mathbb{E}_{y \sim p_w(\cdot \mid x)} \big[ g\, g^\top \big] .
+$$
+
+It measures how strongly the predicted distribution reacts to changes of the weights. As an average of matrices $g g^\top$, it is always positive semidefinite. The step
+$-F^{-1} \nabla f$ is called the **natural gradient** [3]. For logistic regression, and for all generalized linear models with their standard link function, $F$ is equal to the
+Hessian, and the natural gradient step is a Newton step. For neural networks the two matrices differ. Several optimizers for deep learning approximate $F$ or similar
+matrices layer by layer, among them K-FAC and Shampoo. Adam can be viewed as a crude version that keeps only diagonal entries, of which it takes the square root.
+
+## Choosing a method
+
+The following table summarizes Chapters 21 to 26. The number of parameters is $d$, and $\kappa$ is the condition number.
+
+| method | memory | number of steps | suitable for |
+|---|---|---|---|
+| gradient descent | $d$ | proportional to $\kappa$ | simple, well-scaled problems |
+| momentum, Nesterov | $2d$ | proportional to $\sqrt\kappa$ | large smooth problems |
+| Newton | $d^2$ | 5 to 20 | up to a few thousand parameters |
+| Newton–CG | a few $d$ | 5 to 30, with inner steps | large problems, high accuracy |
+| L-BFGS | $2md$ | tens to hundreds | large smooth problems with exact gradients |
+| SGD, Adam | $d$ to $3d$ | many, each very cheap | gradients from mini-batches |
+
+The first question to ask is whether exact gradients are affordable. If they are, L-BFGS or a Newton-type method is usually the fastest. If not, the methods of Chapters 22 to
+24 are the appropriate ones.
+
+## Summary
+
+The conjugate gradient method minimizes a quadratic function along directions that do not interfere with each other. It needs only products with the matrix, and its number of
+steps grows like $\sqrt\kappa$, or less if the eigenvalues form groups. Together with products $Hv$ from automatic differentiation it yields Newton steps for very large
+problems. Quasi-Newton methods estimate the inverse Hessian from the changes of the gradient. L-BFGS stores only a few recent pairs of vectors and is a standard method for
+smooth problems with exact gradients.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from scipy.optimize import minimize, rosen, rosen_der
+# Compare SciPy's methods on a curved valley in n dimensions. Change n, or add "Nelder-Mead" to the list.
+n = 20
+start = np.full(n, -1.0)
+for method in ("CG", "BFGS", "L-BFGS-B"):
+    result = minimize(rosen, start, jac=rosen_der, method=method)
+    print(f"{method:>9}: {result.nit:>4} steps, {result.njev:>4} gradients, f = {result.fun:.1e}")
+```
+
+```output
+       CG:  391 steps,  626 gradients, f = 1.0e-10
+     BFGS:  155 steps,  182 gradients, f = 2.2e-15
+ L-BFGS-B:  121 steps,  145 gradients, f = 2.6e-10
+```
+
+## Exercise
+
+### 1. Two steps by hand
+
+Apply the conjugate gradient method to $A = \begin{pmatrix} 2 & 0 \\ 0 & 1 \end{pmatrix}$ and $b = (2, 1)$, starting at zero. Verify that the two directions are conjugate.
+
+<details>
+<summary>Solution</summary>
+
+$r_0 = p_0 = (2, 1)$ and $A p_0 = (4, 1)$, so $\alpha_0 = 5/9$ and $x_1 = (10/9, 5/9)$. The residual is $r_1 = (2, 1) - \frac59 (4, 1) = (-2/9, 4/9)$ with
+$r_1^\top r_1 = 20/81$. The new direction is $p_1 = r_1 + \frac{20/81}{5}\, p_0 = (-2/9 + 8/81,\; 4/9 + 4/81) = (-10/81,\; 40/81)$. Conjugacy holds because
+$p_1^\top A p_0 = (-40 + 40)/81 = 0$. With $A p_1 = (-20/81, 40/81)$ we get $\alpha_1 = \frac{20/81}{1800/6561} = 0.9$ and
+$x_2 = (10/9 - 1/9,\; 5/9 + 4/9) = (1, 1)$, the exact solution.
+</details>
+
+### 2. The BFGS update
+
+Complete the function and check numerically that the new matrix satisfies $Mu = s$ and remains positive definite.
+
+```
+def bfgs_update(M, s, u):
+    rho = ...
+    V = np.eye(len(s)) - ...
+    return ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def bfgs_update(M, s, u):
+    rho = 1 / (u @ s)
+    V = np.eye(len(s)) - rho * np.outer(u, s)
+    return V.T @ M @ V + rho * np.outer(s, s)
+
+rng = np.random.default_rng(0)
+B = rng.standard_normal((5, 5))
+H = B @ B.T + np.eye(5)
+M = np.eye(5)
+for _ in range(200):
+    s = rng.standard_normal(5)
+    M = bfgs_update(M, s, H @ s)
+print("M u = s:", np.allclose(M @ (H @ s), s), "| smallest eigenvalue:", np.linalg.eigvalsh(M).min().round(3))
+print("relative distance to the inverse of H:", f"{np.linalg.norm(M - np.linalg.inv(H)) / np.linalg.norm(np.linalg.inv(H)):.1e}")
+```
+
+```output
+M u = s: True | smallest eigenvalue: 0.11
+relative distance to the inverse of H: 3.5e-13
+```
+
+After many observations in random directions, $M$ has converged to the inverse of $H$.
+</details>
+
+### 3. Ridge regression with many features
+
+For a matrix $X$ with 500 rows and 20,000 columns, solve $(X^\top X + \lambda I) w = X^\top y$ by the conjugate gradient method without forming $X^\top X$. How many steps are
+needed, and why so few?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+X = rng.standard_normal((500, 20_000))
+y = rng.standard_normal(500)
+lam = 100.0
+w, r = np.zeros(20_000), X.T @ y
+b = r.copy()
+p, rr, steps = r.copy(), r @ r, 0
+while np.sqrt(rr) > 1e-8 * np.linalg.norm(b):
+    Ap = X.T @ (X @ p) + lam * p
+    a = rr / (p @ Ap)
+    w, r = w + a * p, r - a * Ap
+    p, rr, steps = r + (r @ r) / rr * p, r @ r, steps + 1
+print(steps, "steps | residual", f"{np.linalg.norm(X.T @ (X @ w) + lam * w - b) / np.linalg.norm(b):.0e}")
+```
+
+```output
+10 steps | residual 8e-09
+```
+
+The matrix $X^\top X$ has $4 \cdot 10^8$ entries, but its product with a vector takes only two products with $X$. The right side $X^\top y$ lies in the row space of $X$, and
+so do all iterates. In this space the eigenvalues of $X^\top X$ all lie near 20,000, and they form a single narrow group.
+</details>
+
+## References
+
+1. M. R. Hestenes and E. Stiefel, "Methods of conjugate gradients for solving linear systems", *Journal of Research of the National Bureau of Standards*, 1952.
+   [doi:10.6028/jres.049.044](https://doi.org/10.6028/jres.049.044). Free online.
+2. D. C. Liu and J. Nocedal, "On the limited memory BFGS method for large scale optimization", *Mathematical Programming*, 1989.
+   [doi:10.1007/BF01589116](https://doi.org/10.1007/BF01589116)
+3. J. Martens, "New insights and perspectives on the natural gradient method", 2020. [arXiv:1412.1193](https://arxiv.org/abs/1412.1193)
+4. J. R. Shewchuk, [*An Introduction to the Conjugate Gradient Method Without the Agonizing
+   Pain*](https://www.cs.cmu.edu/~quake-papers/painless-conjugate-gradient.pdf), 1994. A detailed introduction with many pictures. Free PDF.

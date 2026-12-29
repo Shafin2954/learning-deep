@@ -1,0 +1,424 @@
+---
+course: math-optimization
+chapter: 18-automatic-differentiation
+title: "Automatic Differentiation"
+order: 18
+---
+
+## Derivatives of programs
+
+A neural network may contain millions of parameters and thousands of operations, and nobody derives its gradient by hand. The
+numerical approximation of Chapter 17 is no alternative. It needs two evaluations of the loss for every single parameter.
+Libraries such as PyTorch use a third way, called **automatic differentiation**. It rests on the observation that a program,
+however long, is a sequence of elementary operations such as additions, multiplications and exponentials, whose derivatives are
+known. The chain rule combines them into the derivative of the whole.
+
+The result is exact up to rounding errors, and for a function with one output it costs only a small multiple of the evaluation of
+the function itself, regardless of the number of parameters. The purpose of this chapter is to explain how this is possible.
+
+## Jacobian matrices and the chain rule
+
+A function $g : \mathbb{R}^n \to \mathbb{R}^m$ with several outputs has a matrix of partial derivatives, the **Jacobian**
+
+$$
+J_{ij} = \frac{\partial g_i}{\partial x_j} ,
+$$
+
+with one row per output and one column per input. It plays the role of the derivative in the linear approximation
+$g(x + h) \approx g(x) + J h$. For a linear function $g(x) = Wx + b$ the Jacobian is $W$. For a function applied to each entry
+separately, such as $\tanh$, it is a diagonal matrix. If there is only one output, the Jacobian is a single row, the transposed
+gradient.
+
+When $z = f(y)$ and $y = g(x)$, a small change $dx$ leads to $dy = J_g\, dx$ and then to $dz = J_f\, dy$. The Jacobian of the
+composition is therefore the product
+
+$$
+J_{f \circ g} = J_f\, J_g . \tag{1}
+$$
+
+This is the chain rule in several dimensions. For a program with $k$ steps we obtain the product $J_k \cdots J_2 J_1$.
+
+```python
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+rng = np.random.default_rng(0)
+W1, W2, x = rng.standard_normal((5, 3)), rng.standard_normal((2, 5)), rng.standard_normal(3)
+g = lambda x: W2 @ np.tanh(W1 @ x)
+J = W2 @ np.diag(1 - np.tanh(W1 @ x) ** 2) @ W1              # product of three Jacobian matrices
+h = 1e-6
+numerical = np.array([(g(x + h * e) - g(x - h * e)) / (2 * h) for e in np.eye(3)]).T
+print("product of the Jacobians:\n", J)
+print("largest difference to the numerical Jacobian:", f"{np.abs(J - numerical).max():.0e}")
+```
+
+```output
+product of the Jacobians:
+ [[-1.8972 -0.2477 -0.8063]
+ [-1.9031 -1.6131  0.4955]]
+largest difference to the numerical Jacobian: 1e-10
+```
+
+## The order of multiplication
+
+Matrix multiplication is associative, so the product in (1) can be computed from the right or from the left. The result is the
+same but the amount of work differs greatly.
+
+**Example 1.** Let a program map 1000 inputs through three intermediate vectors of length 1000 to one number. Its Jacobian
+matrices are $J_1, J_2, J_3$ of size $1000 \times 1000$ and $J_4$ of size $1 \times 1000$. If we start at the inputs, we must
+multiply $J_2 J_1$, which takes $1000^3 = 10^9$ multiplications, and then again for $J_3$. If we start at the output, $J_4 J_3$ is
+a row multiplied by a matrix and takes $1000^2 = 10^6$ multiplications. The result is again a row, and the remaining products cost
+the same.
+
+In general, starting at the inputs carries along one column for each input, and starting at the output carries along one row for
+each output. The two orders are called **forward mode** and **reverse mode**. Forward mode is suited to functions with few inputs
+and many outputs. A loss function is the opposite case, with many inputs and one output, and reverse mode computes its whole
+gradient in a single pass.
+
+```python
+def multiplications(sizes, mode):
+    """Cost of the Jacobian of a chain of layers with the given sizes, from input to output."""
+    carried = sizes[0] if mode == "forward" else sizes[-1]
+    return sum(carried * a * b for a, b in zip(sizes[:-1], sizes[1:]))
+
+print("layer sizes                      forward mode    reverse mode")
+for sizes in ([1000, 1000, 1000, 1000, 1], [784, 256, 256, 10, 1], [2, 100, 100, 100, 5000]):
+    print(f"{str(sizes):<30} {multiplications(sizes, 'forward'):>14,} {multiplications(sizes, 'reverse'):>15,}")
+```
+
+```output
+layer sizes                      forward mode    reverse mode
+[1000, 1000, 1000, 1000, 1]     3,001,000,000       3,001,000
+[784, 256, 256, 10, 1]            210,747,040         268,810
+[2, 100, 100, 100, 5000]            1,040,400   2,601,000,000
+```
+
+For a chain that ends in one number, reverse mode is cheaper by a factor equal to the number of inputs. The advantage has a
+price. The local derivatives depend on the intermediate values, for example $1 - \tanh^2$ on the output of the $\tanh$, and
+reverse mode uses them in the opposite order. All intermediate values must be kept in memory until the backward pass has reached
+them. For this reason training a network needs far more memory than using it.
+
+## The computation graph
+
+Programs are usually not simple chains, because a value may be used several times. Figure 1 shows the operations of a small
+program as a graph. The numbers on the arrows are local derivatives, those of one operation with respect to one of its inputs.
+
+![A graph of five nodes connected by arrows; each node shows its value and its gradient](/figures/math-optimization/computation-graph.png)
+
+*Figure 1. The program $a = x_1 x_2$, $b = a + x_1$, $f = b + a$ at $x_1 = 2$ and $x_2 = 3$. The gradients below the nodes are
+computed from right to left.*
+
+We write $\bar v$ for the derivative of the final result with respect to an intermediate value $v$. For the result itself,
+$\bar f = 1$. If $v$ influences the result through several other values $u$, the contributions of all paths add up:
+
+$$
+\bar v = \sum_{u \text{ uses } v} \bar u \cdot \frac{\partial u}{\partial v} . \tag{2}
+$$
+
+In the figure, $b$ is used once, and $\bar b = 1$. The value $a$ is used by $b$ and by $f$, so $\bar a = 1 \cdot 1 + 1 \cdot 1 = 2$.
+Finally $\bar x_2 = \bar a \cdot x_1 = 2 \cdot 2 = 4$ and $\bar x_1 = \bar a \cdot x_2 + \bar b \cdot 1 = 2 \cdot 3 + 1 = 7$. We can
+verify this directly, since $f = 2 x_1 x_2 + x_1$ has the partial derivatives $2x_2 + 1 = 7$ and $2x_1 = 4$.
+
+A node can be processed only after all nodes that use it. This is achieved by going through the operations in the reverse of the
+order in which they were executed. The method is called **backpropagation**.
+
+## An implementation
+
+The following class records each operation as it is carried out. A `Value` contains a number, its gradient, the values from which
+it was computed and the corresponding local derivatives. The method `backward` sorts the graph and applies (2).
+
+```python
+import math
+
+class Value:
+    def __init__(self, data, parents=(), local=()):
+        self.data, self.grad, self.parents, self.local = data, 0.0, parents, local
+
+    def __add__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        return Value(self.data + other.data, (self, other), (1.0, 1.0))
+
+    def __mul__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        return Value(self.data * other.data, (self, other), (other.data, self.data))
+
+    def tanh(self):
+        t = math.tanh(self.data)
+        return Value(t, (self,), (1 - t * t,))
+
+    def exp(self):
+        e = math.exp(self.data)
+        return Value(e, (self,), (e,))
+
+    def backward(self):
+        order, seen = [], set()
+        def visit(v):
+            if v not in seen:
+                seen.add(v)
+                for p in v.parents:
+                    visit(p)
+                order.append(v)                       # a value is listed after all its parents
+        visit(self)
+        self.grad = 1.0
+        for v in reversed(order):
+            for p, d in zip(v.parents, v.local):
+                p.grad += v.grad * d                  # equation (2)
+
+x1, x2 = Value(2.0), Value(3.0)
+a = x1 * x2
+b = a + x1
+f = b + a
+f.backward()
+print("f =", f.data, "| gradients:", x1.grad, x2.grad, "| of a:", a.grad)
+```
+
+```output
+f = 14.0 | gradients: 7.0 4.0 | of a: 2.0
+```
+
+The values agree with Figure 1. The sum in (2) corresponds to the operator `+=` in the last line of the class. If it were replaced
+by `=`, the program would still be correct for chains, but it would give wrong gradients whenever a value is used twice.
+
+PyTorch works in the same way with arrays in place of single numbers. For each operation it stores a function that multiplies an
+incoming gradient by the transposed Jacobian of the operation. The Jacobian itself is never formed. For $Y = XW$, for example, the
+two results are $\bar X = \bar Y W^\top$ and $\bar W = X^\top \bar Y$, as in Chapter 17. We compare our class with PyTorch on a
+function that uses its inputs repeatedly.
+
+```python
+import torch
+
+def function(x1, x2, x3):
+    h = (x1 * x2 + x3).tanh()
+    return (h * x1).exp() * x2 + h * h * x3
+
+mine = [Value(v) for v in (0.5, -1.2, 0.8)]
+function(*mine).backward()
+theirs = [torch.tensor(v, dtype=torch.float64, requires_grad=True) for v in (0.5, -1.2, 0.8)]
+function(*theirs).backward()
+print("this chapter:", np.array([v.grad for v in mine]))
+print("PyTorch     :", np.array([v.grad.item() for v in theirs]))
+```
+
+```output
+this chapter: [ 0.1381  0.9373 -0.294 ]
+PyTorch     : [ 0.1381  0.9373 -0.294 ]
+```
+
+## Forward mode with dual numbers
+
+Forward mode needs no graph. Together with each number $a$ we carry its derivative $\dot a$ along a fixed direction in the input
+space, and each operation transforms both. For a product, the rule is
+
+$$
+(a, \dot a) \cdot (b, \dot b) = (ab,\; \dot a\, b + a\, \dot b) ,
+$$
+
+and for a function $\phi$ it is $\phi(a, \dot a) = (\phi(a), \phi'(a)\, \dot a)$. Such pairs are called **dual numbers**. If the
+inputs start with the derivatives $v_1, \dots, v_n$, the output arrives with the directional derivative $\nabla f(x)^\top v$. One
+pass gives the derivative along one direction, and the full gradient requires $n$ passes.
+
+```python
+class Dual:
+    def __init__(self, a, d=0.0):
+        self.a, self.d = a, d
+    def __add__(self, o):
+        return Dual(self.a + o.a, self.d + o.d)
+    def __mul__(self, o):
+        return Dual(self.a * o.a, self.d * o.a + self.a * o.d)
+    def tanh(self):
+        t = math.tanh(self.a)
+        return Dual(t, (1 - t * t) * self.d)
+    def exp(self):
+        e = math.exp(self.a)
+        return Dual(e, e * self.d)
+
+point, v = (0.5, -1.2, 0.8), (1.0, -2.0, 0.5)
+by_unit_vectors = [function(*[Dual(p, float(i == j)) for j, p in enumerate(point)]).d for i in range(3)]
+print("gradient from three passes :", np.array(by_unit_vectors))
+print("derivative along v, one pass:", round(function(*[Dual(p, d) for p, d in zip(point, v)]).d, 6))
+print("gradient times v            :", round(sum(g.grad * d for g, d in zip(mine, v)), 6))
+```
+
+```output
+gradient from three passes : [ 0.1381  0.9373 -0.294 ]
+derivative along v, one pass: -1.883389
+gradient times v            : -1.883389
+```
+
+## Products with the Hessian
+
+The Hessian of a network with a million parameters has $10^{12}$ entries and cannot be stored. Many methods, among them those of
+Chapter 26, need only its product with a vector $v$. This product is the derivative of the gradient along $v$,
+
+$$
+Hv = \frac{d}{dt} \nabla f(x + tv) \Big|_{t = 0} = \nabla \big( \nabla f(x)^\top v \big) , \tag{3}
+$$
+
+where $v$ is held constant in the last expression. We compute the gradient, form its dot product with $v$, which is a single
+number, and differentiate once more. The cost is a small multiple of the cost of one gradient [2].
+
+```python
+torch.manual_seed(0)
+X = torch.randn(200, 10, dtype=torch.float64)
+y = torch.sin(X[:, 0])
+
+def loss(w):                                             # a network with 10 inputs and 8 tanh units
+    W, c = w[:80].view(10, 8), w[80:]
+    return ((torch.tanh(X @ W) @ c - y) ** 2).mean()
+
+w = (0.3 * torch.randn(88, dtype=torch.float64)).requires_grad_()
+v = torch.randn(88, dtype=torch.float64)
+gradient, = torch.autograd.grad(loss(w), w, create_graph=True)
+Hv, = torch.autograd.grad(gradient @ v, w)
+H = torch.autograd.functional.hessian(loss, w.detach())
+print("size of the Hessian:", tuple(H.shape), f"| largest difference: {(Hv - H @ v).abs().max():.0e}")
+```
+
+```output
+size of the Hessian: (88, 88) | largest difference: 1e-15
+```
+
+The argument `create_graph=True` instructs PyTorch to record the backward pass itself, so that it can be differentiated.
+
+## Practical points
+
+Automatic differentiation computes the derivative of the program that was executed. If the program contains a branch, the
+derivative belongs to the branch that was taken. At a kink, such as that of the function $\max(0, x)$ at zero, libraries return
+one of the possible slopes by convention. The function `round` has the derivative zero almost everywhere, and a model that
+contains it receives no signal through this operation.
+
+In PyTorch, gradients are *added* to the attribute `.grad`, in accordance with (2). They must be cleared before each training step,
+usually with `optimizer.zero_grad()`. Calculations that need no gradient, such as an evaluation on validation data, should run
+inside `torch.no_grad()`, which avoids storing the intermediate values. If memory is insufficient during training,
+**checkpointing** stores only some of the intermediate values and recomputes the others during the backward pass. It exchanges
+additional computing time for memory.
+
+## Summary
+
+The derivative of a composition is the product of the Jacobian matrices of its steps. Forward mode multiplies them starting at the
+inputs and yields one directional derivative per pass. Reverse mode starts at the output and yields the gradient of one output in a
+single pass, for which it must store the intermediate values. In a graph, the gradient of a value is the sum over all places where
+it is used, and backpropagation evaluates these sums in reverse order. Differentiating the product of the gradient and a fixed
+vector gives the product of the Hessian and that vector, without forming the Hessian.
+
+## Try it Yourself
+
+```python
+import torch
+# How the gradient of a product of many factors behaves. Change the activation, the depth or the scale.
+torch.manual_seed(0)
+n = 100
+for scale in (0.5, 1.0, 2.0):
+    x = h = torch.randn(n, requires_grad=True)
+    for depth in range(30):
+        W = scale * torch.randn(n, n) / n ** 0.5
+        h = torch.tanh(W @ h)
+    h.sum().backward()
+    print(f"scale {scale}: norm of the gradient after 30 layers {x.grad.norm():.1e}")
+```
+
+```output
+scale 0.5: norm of the gradient after 30 layers 4.2e-09
+scale 1.0: norm of the gradient after 30 layers 2.8e+00
+scale 2.0: norm of the gradient after 30 layers 9.2e+02
+```
+
+The backward pass multiplies by the transposed Jacobian of every layer. As in Chapter 10, repeated multiplication shrinks or
+enlarges a vector exponentially. This effect is known as the problem of vanishing and exploding gradients.
+
+## Exercise
+
+### 1. A backward pass by hand
+
+For $a = x_1 + x_2$, $b = x_1 x_2$ and $f = ab$ at $x_1 = 1$, $x_2 = 4$, compute the values and then the gradients
+$\bar a, \bar b, \bar x_1, \bar x_2$.
+
+<details>
+<summary>Solution</summary>
+
+The values are $a = 5$, $b = 4$ and $f = 20$. In the backward pass, $\bar a = b = 4$ and $\bar b = a = 5$. Each input is used twice.
+Hence $\bar x_1 = \bar a \cdot 1 + \bar b \cdot x_2 = 4 + 20 = 24$ and $\bar x_2 = 4 + 5 \cdot 1 = 9$. As a check,
+$f = x_1^2 x_2 + x_1 x_2^2$ has the derivatives $2x_1 x_2 + x_2^2 = 24$ and $x_1^2 + 2 x_1 x_2 = 9$.
+</details>
+
+### 2. Two more operations
+
+Complete the methods for the class `Value`. The second is the function $\max(0, x)$, for which the derivative at zero is taken to be
+0.
+
+```
+def log(self):
+    return Value(math.log(self.data), (self,), (...,))
+
+def relu(self):
+    return Value(max(0.0, self.data), (self,), (...,))
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+def log(self):
+    return Value(math.log(self.data), (self,), (1 / self.data,))
+
+def relu(self):
+    return Value(max(0.0, self.data), (self,), (float(self.data > 0),))
+
+Value.log, Value.relu = log, relu
+p, q = Value(3.0), Value(-2.0)
+(p.log() * p + q.relu()).backward()
+print(p.grad, math.log(3) + 1, q.grad)
+```
+
+```output
+2.09861228866811 2.09861228866811 0.0
+```
+
+The derivative of $x \log x$ is $\log x + 1$. The negative input receives the gradient zero.
+</details>
+
+### 3. Training with the class
+
+Use the class `Value` to fit $y = \tanh(w x + b)$ to the points $(-1, -0.9)$, $(0, 0.2)$ and $(1, 0.95)$. Minimize the sum of
+squared errors with 500 steps of $w \leftarrow w - 0.1\, \bar w$ and $b \leftarrow b - 0.1\, \bar b$.
+
+*Hint.* Subtraction can be expressed as addition of a multiple. Create new `Value` objects for $w$ and $b$ in every step.
+
+<details>
+<summary>Solution</summary>
+
+```python
+data = [(-1.0, -0.9), (0.0, 0.2), (1.0, 0.95)]
+w, b = 0.0, 0.0
+for step in range(500):
+    W, B = Value(w), Value(b)
+    loss = Value(0.0)
+    for x, y in data:
+        error = (W * x + B).tanh() + (-y)
+        loss = loss + error * error
+    loss.backward()
+    w, b = w - 0.1 * W.grad, b - 0.1 * B.grad
+print(f"w = {w:.3f}, b = {b:.3f}, loss = {loss.data:.5f}")
+print("predictions:", [round(math.tanh(w * x + b), 3) for x, _ in data])
+```
+
+```output
+w = 1.663, b = 0.202, loss = 0.00001
+predictions: [-0.898, 0.199, 0.953]
+```
+
+New objects are necessary because gradients accumulate. If the same objects were used again, the gradients of earlier steps would
+be added to the current one. This is the mistake that `zero_grad` prevents in PyTorch.
+</details>
+
+## References
+
+1. A. G. Baydin, B. A. Pearlmutter, A. A. Radul and J. M. Siskind, "Automatic Differentiation in Machine Learning: a Survey",
+   *Journal of Machine Learning Research*, 2018. [arXiv:1502.05767](https://arxiv.org/abs/1502.05767). Explains both modes and
+   corrects common misunderstandings.
+2. B. A. Pearlmutter, "Fast Exact Multiplication by the Hessian", *Neural Computation*, 1994.
+   [doi:10.1162/neco.1994.6.1.147](https://doi.org/10.1162/neco.1994.6.1.147)
+3. A. Zhang, Z. C. Lipton, M. Li and A. J. Smola, [*Dive into Deep Learning*, section
+   2.5](https://d2l.ai/chapter_preliminaries/autograd.html). Automatic differentiation in PyTorch. Free online.
+4. JAX documentation, [The Autodiff Cookbook](https://docs.jax.dev/en/latest/notebooks/autodiff_cookbook.html). Forward and reverse
+   mode and Hessian products in practice. Free online.
