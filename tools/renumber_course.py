@@ -18,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OTHER = re.compile(r"(ML|Systems|LLMs|MLOps|Learning|Models|Architectures|Transformers|Vision|Forecasting|Statistics|EDA|Work|Design|Optimization\*{0,2})[ ,(]+$")
-REF = re.compile(r"\b([Cc]h\.\s)(\d+)((?:(?:[–-]|, )\d+)*)")
+REF = re.compile(r"\b((?:[Cc]h\.|[Cc]hapters?)\s)(\d+)((?:(?:[–-]|, )\d+)*)")
 
 ap = argparse.ArgumentParser()
 ap.add_argument("course", type=Path)

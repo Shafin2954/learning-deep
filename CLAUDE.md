@@ -275,23 +275,37 @@ at puzzles: plain words first, then the precise version.
 - When rewriting an existing chapter, code, outputs, and math are kept verbatim: write a
   template with `@@B#@@` / `@@M#@@` placeholders and build it with `tools/eli5.py` (below).
 
-### 13. The low-load format (new and rewritten chapters)
-`math-optimization` ch. 1–4 are the model. Every new chapter, and every full rewrite, follows this:
+### 13. Book style (new and rewritten chapters)
+A chapter should read like a page of a good textbook: easy to follow, written in connected prose, and never like a chat
+reply. `math-optimization` ch. 1–4 are the model. **Where this rule differs from rules 3, 7, 11 or 12, this rule wins.**
 
-- **One topic per chapter.** Split a chapter that covers two. Aim for 1,000–1,900 words of prose and at most 9 concept
-  sections. This replaces the line target of rule 11.
-- **One new idea per paragraph**, in one to four short sentences.
-- **Number before symbol.** Work a tiny example by hand, then show the general formula.
-- **A picture for each big idea** that has a shape. Draw it in `tools/figures/<course>.py`, name the file after what it shows
-  (never after a chapter number), and link it as `![what the picture shows](/figures/<course>/<name>.png)`.
-- **Two to four `> **Check yourself:** …` questions** per chapter, each followed by
-  `<details><summary>Answer</summary>…</details>`. Each needs one thought, not a long calculation.
-- **Three-step exercise** under `## Exercise`: `### Warm-up: …` (by hand), `### Fill the gap: …` (code with `...`, in a fence
-  without a language), `### Challenge: …`. Each has a Hint and a Solution.
-- **`## References` is the last section.** Three to six numbered entries. Say what each is good for and whether it is free.
-  Prefer free, official pages. Give a DOI for papers, and cite the source of any research claim made in the chapter. Open
-  every link before you commit it. Never cite from memory alone.
-- The text stays our own. References are for depth and credit, never a source to copy from.
+**Prose**
+- Write paragraphs of about three to six sentences in which each sentence builds on the one before. Vary their length. A run
+  of clipped sentences is as tiring as one long one.
+- Say "we" for shared reasoning. Address the reader only in exercises and practical advice.
+- Read each equation in the sentences around it, before or after, and name every symbol there. Do not follow every formula
+  with a labelled box. New chapters use no callouts.
+- Open a section with its subject. Give a concrete case or a small number first, then the general statement.
+- Use a list only for things that are really a list. Reasoning goes in sentences.
+- Headings are short descriptive phrases ("Unit balls", "Loss of orthogonality"), not slogans.
+- Leave out chat habits: a question answered in the next breath, "Here is…", "Look at…", "Notice that…", "the surprise is",
+  "that is it", "X. Not Y." contrasts, punchlines at the end of a paragraph, praise of the result, and phrases about how easy
+  or important something is.
+
+**Structure**
+- One topic per chapter; split a chapter that covers two. Aim for 1,200–2,300 words of prose.
+- Number figures, examples and key equations within the chapter: `*Figure 1. Caption.*` under the image, `**Example 1.** Let …`
+  at the start of a paragraph, `\tag{1}` in display math. Refer to them by number.
+- Draw a figure for each big idea that has a shape, in `tools/figures/<course>.py`. Name the file after what it shows, never
+  after a chapter number, and link it as `![what the picture shows](/figures/<course>/<name>.png)`. Say so in the caption
+  when the data are simulated.
+- The last sections are `## Summary` (one or two paragraphs), `## Try it Yourself`, `## Exercise`, `## References`.
+- `## Exercise` holds three to five numbered problems (`### 1. Norms by hand`) that go from short questions, through a function
+  to complete (code with `...`, in a fence without a language), to a harder problem. Solutions go in `<details>`; a hint is a
+  line that starts with `*Hint.*`.
+- `## References` holds three to six numbered entries. Say what each is good for and whether it is free. Prefer free, official
+  pages. Give a DOI for papers, and cite the source of any research claim, as `[3]`. Open every link before you commit it.
+  Never cite from memory alone. The text stays our own.
 
 ---
 

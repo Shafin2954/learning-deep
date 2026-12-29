@@ -47,9 +47,6 @@ or worked out why a training loss turned into `nan`.
 ## Study notes
 
 - **Short on time?** Read 1, 2, 5, 8, 11, 13, 14, 17. That is enough to follow the deep-learning courses.
-- **Ch. 1–4 use the newest format:** a picture for each big idea, "Check yourself" questions, three levels of exercise, and
-  references. The later chapters still use the older, denser one.
-- Try each "Check yourself" question before you open the answer.
 - Ch. 7–9 (eigen, SVD, PCA) tell one story from three angles. Read them close together.
 - Ch. 12–15 build on each other. The number to follow through all four is the condition number $\kappa$: plain gradient descent
   needs about $\kappa$ steps, momentum about $\sqrt\kappa$, and Newton doesn't care.
