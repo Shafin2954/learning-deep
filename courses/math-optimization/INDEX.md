@@ -1,70 +1,98 @@
 # Math & Optimization for ML
 
-The linear algebra, calculus, and optimization that machine learning actually uses. Every result is derived, every
-derivation is checked by running code, and every idea is stated in plain words first.
+The linear algebra, calculus and optimization used in machine learning. Results are derived, checked by running code, and
+illustrated with figures. Every chapter treats one topic and ends with a summary, exercises with solutions, and annotated
+references, most of them free.
 
-Pitched at: someone who has met matrices and derivatives before but has never computed a Jacobian by hand, derived Adam,
-or worked out why a training loss turned into `nan`.
+The course assumes that you have met matrices and derivatives before. It does not assume that you have calculated a
+Jacobian matrix or proved a convergence rate.
 
 ---
 
 ## Chapters
 
-**Part 1 — Vectors**
+**Part 1: Vectors**
 1. Vectors, dot products, and projections
-2. Norms: different rulers for the same vector
+2. Norms and distances
 3. Distance on real data: correlation, high dimensions, kernels
 4. Bases, coordinates, and Gram–Schmidt
 
-**Part 2 — Matrices**
-5. Matrices as linear maps; the four subspaces, projection
-6. Linear systems: LU, Cholesky, QR, least squares
-7. Eigendecomposition: power iteration, spectral theorem, stability
-8. SVD and low-rank approximation; randomized SVD, LoRA
-9. PCA from the math; probabilistic and kernel PCA
-10. Positive definiteness, quadratic forms, Schur complements
+**Part 2: Matrices**
 
-**Part 3 — Calculus and the shape of a loss**
-11. Matrix calculus: gradients, Jacobians, Hessians, autodiff
-12. Convex sets and functions; smoothness, strong convexity, duality's building blocks
+5. Matrices as linear maps
+6. Rank and the four subspaces
+7. Solving linear systems: LU, Cholesky, and conditioning
+8. Least squares and QR
 
-**Part 4 — Optimization**
-13. Gradient descent: step sizes, convergence rates, SGD noise
-14. Momentum, Nesterov, AdaGrad, Adam, AdamW, schedules
-15. Second-order methods: Newton, BFGS, L-BFGS, conjugate gradient
-16. Constrained optimization: Lagrange, KKT, duality, proximal methods
+**Part 3: Matrix decompositions and data**
 
-**Part 5 — Making it work on a real computer**
-17. Numerical stability: floats, overflow, log-sum-exp, mixed precision
+9. Eigenvectors and symmetric matrices
+10. Power iteration, PageRank, and spectral clustering
+11. The singular value decomposition
+12. Low-rank approximation
+13. Principal component analysis
+14. Probabilistic and kernel PCA
+15. Quadratic forms and positive definite matrices
+16. Gaussian distributions and covariance estimation
 
-*(Ch. 17 ends with an "Under the Trench" section on rarer topics.)*
+**Part 4: Calculus and convexity**
+
+17. Gradients and matrix calculus
+18. Automatic differentiation
+19. Convex sets and convex functions
+20. Subgradients and the lasso
+
+**Part 5: Optimization algorithms**
+
+21. Gradient descent
+22. Stochastic gradient descent
+23. Momentum and acceleration
+24. Adaptive methods: AdaGrad and Adam
+25. Newton's method
+26. Conjugate gradient and quasi-Newton methods
+
+**Part 6: Constraints and duality**
+
+27. Constraints and Lagrange multipliers
+28. Projections and proximal methods
+29. Duality and support vector machines
+
+**Part 7: Computing with finite precision**
+
+30. Floating-point arithmetic
+31. Numerical stability in machine learning (ends with an "Under the Trench" section on rarer topics)
 
 **Capstone**
-18. A numerical optimization library from scratch
+
+32. A numerical optimization library from scratch
 
 ---
 
 ## Study notes
 
-- **Short on time?** Read 1, 2, 5, 8, 11, 13, 14, 17. That is enough to follow the deep-learning courses.
-- Ch. 7–9 (eigen, SVD, PCA) tell one story from three angles. Read them close together.
-- Ch. 12–15 build on each other. The number to follow through all four is the condition number $\kappa$: plain gradient descent
-  needs about $\kappa$ steps, momentum about $\sqrt\kappa$, and Newton doesn't care.
-- Ch. 16 is where the SVM, softmax, and lasso turn out to be the same idea. Read it before Classical ML ch. 9.
-- Ch. 17 is short on theory and saves the most debugging time. Come back to its checklist whenever you see `nan`.
-- Skim a derivation the first time if it slows you down; the code and the "In plain words" notes carry the idea. Then come
-  back and do it with a pencil.
+- **The shortest useful path** is 1, 2, 5, 9, 11, 13, 17, 18, 21, 22, 24 and 31. It is enough to follow the
+  deep-learning courses.
+- Chapters 9 to 14 belong together. Eigenvectors, singular vectors and principal components are three views of the same
+  structure.
+- Chapters 21 to 26 form a sequence in which the condition number $\kappa$ plays the central role. Gradient descent needs a
+  number of steps proportional to $\kappa$, momentum proportional to $\sqrt\kappa$, and Newton's method is independent of it.
+- Chapters 27 to 29 are useful before the chapter on support vector machines in Classical Machine Learning.
+- Chapter 31 contains a table of unstable expressions and their replacements, to which you can return when a training run
+  produces `nan`.
+- A long derivation may be skipped at first. The text states its result, and the code shows it at work. On a second reading,
+  work through it with pencil and paper.
 
 ## Environment
 
-`numpy`, `scipy`, `sympy`, `torch` (CPU is enough), `scikit-learn`, and `statsmodels`, the last two mostly to check your
-own implementations against. `docker compose up` starts the kernel on :8000.
+`numpy`, `scipy`, `torch` (the CPU version is enough) and `scikit-learn`, the last mostly for comparison with our own
+implementations. `docker compose up` starts the kernel on port 8000.
 
 ## Reference anchors
 
-- **Linear algebra:** Gilbert Strang, *Introduction to Linear Algebra*; Trefethen & Bau, *Numerical Linear Algebra*.
-- **Convexity and duality:** Boyd & Vandenberghe, *Convex Optimization* (free online), ch. 2–5, 9–11.
-- **Algorithms:** Nocedal & Wright, *Numerical Optimization*, ch. 2–7, 12.
-- **Machine-learning view:** Bottou, Curtis & Nocedal, *Optimization Methods for Large-Scale Machine Learning* (2018).
-- **Numerics:** Goldberg, *What Every Computer Scientist Should Know About Floating-Point Arithmetic*.
-- The derivations and framing here are our own; use the references for depth.
+Each chapter lists its own references. The following books accompany the whole course.
+
+- M. P. Deisenroth, A. A. Faisal and C. S. Ong, [*Mathematics for Machine Learning*](https://mml-book.github.io/). Free PDF.
+- S. Boyd and L. Vandenberghe, [*Convex Optimization*](https://web.stanford.edu/~boyd/cvxbook/). Free PDF.
+- S. Boyd and L. Vandenberghe, [*Introduction to Applied Linear Algebra*](https://web.stanford.edu/~boyd/vmls/). Free PDF.
+- L. N. Trefethen and D. Bau, *Numerical Linear Algebra*, and J. Nocedal and S. J. Wright, *Numerical Optimization*, for
+  further study.

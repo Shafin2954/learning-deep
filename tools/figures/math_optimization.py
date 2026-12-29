@@ -546,8 +546,68 @@ def svm_margin():
     ax.scatter(*X[m.support_].T, facecolors="none", edgecolors=INK, s=110, lw=1.3, zorder=5); ax.set_xlim(-3.4, 3.4); ax.set_ylim(-2.2, 2.8); ax.set_xlabel("$x_1$"); ax.set_ylabel("$x_2$"); return fig
 
 
+def projections():
+    fig, axes = plt.subplots(1, 3, figsize=(10.2, 3.6)); t = np.linspace(0, 2 * np.pi, 200); pts = np.array([[1.5, 0.9], [-0.7, 1.4], [1.0, -1.3]])
+    P = [lambda v: v / max(1, np.linalg.norm(v)), lambda v: np.clip(v, -0.9, 0.9), lambda v: np.array([1, 0]) if v[0] - v[1] >= 1 else np.array([0, 1]) if v[1] - v[0] >= 1 else np.array([(1 + v[0] - v[1]) / 2, (1 - v[0] + v[1]) / 2])]
+    for ax, p, T in zip(axes, P, ("ball", "box", "probability simplex")):
+        ax.grid(False); ax.set_aspect("equal"); ax.set_xlim(-1.7, 1.9); ax.set_ylim(-1.7, 1.9); ax.set_title(T)
+        if T == "ball": ax.fill(np.cos(t), np.sin(t), color="#d9e8fb")
+        elif T == "box": ax.fill([-0.9, 0.9, 0.9, -0.9], [-0.9, -0.9, 0.9, 0.9], color="#d9e8fb")
+        else: ax.plot([0, 1], [1, 0], color=BLUE, lw=3)
+        for v in pts: q = p(v); ax.plot([v[0], q[0]], [v[1], q[1]], color=MUTED, lw=1.2, ls=(0, (3, 3))); ax.scatter(*v, color=INK, s=28, zorder=5); ax.scatter(*q, color=ORANGE, s=38, zorder=6)
+    return fig
+
+
+def proximal_convergence():
+    rng = np.random.default_rng(0); n, d = 200, 500; X = rng.standard_normal((n, d)) @ (np.eye(d) + 0.5 * np.eye(d, k=1)); w = np.zeros(d); w[::50] = rng.choice([-2.0, 2.0], 10); y = X @ w + 0.5 * rng.standard_normal(n); lam = 0.15; L = np.linalg.norm(X, 2) ** 2 / n
+    soft = lambda z, t: np.sign(z) * np.maximum(np.abs(z) - t, 0); obj = lambda w: 0.5 * np.mean((X @ w - y) ** 2) + lam * np.abs(w).sum(); H = []
+    for acc in (False, True):
+        w = z = np.zeros(d); t = 1.0; h = [obj(w)]
+        for _ in range(1500): v = soft(z - X.T @ (X @ z - y) / n / L, lam / L); s = (1 + np.sqrt(1 + 4 * t * t)) / 2 if acc else 1.0; z = v + (t - 1) / s * (v - w); w, t = v, s; h.append(obj(w))
+        H.append(np.array(h))
+    best = min(h.min() for h in H); fig, ax = plt.subplots(figsize=(6.6, 3.8)); k = 160
+    for h, c, T, p in zip(H, (MUTED, BLUE), ("proximal gradient", "with acceleration"), ((86, 4e-2), (18, 1e-6))): ax.semilogy(np.maximum(h[:k] - best, 1e-13), color=c, lw=2); label(ax, p, T)
+    ax.set_xlabel("step"); ax.set_ylabel("distance to the optimal value"); ax.set_ylim(1e-9, 1e2); return fig
+
+
+def central_path():
+    c = np.array([-1.0, -2.0]); A = np.array([[1.0, 1], [1, 3], [-1, 0], [0, -1]]); b = np.array([4.0, 6, 0, 0]); x = np.array([0.5, 0.5]); P = []
+    for t in np.geomspace(0.05, 1e4, 90):
+        phi = lambda x: t * c @ x - np.log(b - A @ x).sum() if np.all(b > A @ x) else np.inf
+        for _ in range(60):
+            s = b - A @ x; g = t * c + A.T @ (1 / s); p = -np.linalg.solve((A.T / s ** 2) @ A, g); a = 1.0
+            if -g @ p < 1e-10: break
+            while phi(x + a * p) > phi(x) + 1e-4 * a * g @ p: a /= 2
+            x = x + a * p
+        P.append((t, x.copy()))
+    fig, ax = plt.subplots(figsize=(6.8, 3.7)); ax.grid(False); ax.set_aspect("equal"); ax.fill([0, 4, 3, 0], [0, 0, 1, 2], color="#eef4fc"); ax.plot([0, 4, 3, 0, 0], [0, 0, 1, 2, 0], color=INK, lw=1.8); q = np.array([p for _, p in P]); ax.plot(*q.T, color=BLUE, lw=2.2)
+    for t in (0.05, 1, 10): i = np.argmin([abs(np.log(s / t)) for s, _ in P]); ax.scatter(*P[i][1], color=BLUE, s=36, zorder=5); label(ax, P[i][1] + np.array([-0.1, -0.27]), f"$t = {t}$")
+    ax.scatter(3, 1, color=ORANGE, s=60, zorder=6); label(ax, (3.1, 1.1), "solution"); ax.set_xlim(-0.2, 4.3); ax.set_ylim(-0.2, 2.2); ax.set_xlabel("$x_1$"); ax.set_ylabel("$x_2$"); return fig
+
+
+def float_spacing():
+    v = sorted({(1 + m / 8) * 2.0 ** e for e in range(-2, 4) for m in range(8)}); fig, ax = plt.subplots(figsize=(8.6, 1.7)); ax.grid(False); ax.vlines(v, 0, 0.5, color=BLUE, lw=1.4); ax.plot([0, 16], [0, 0], color=INK, lw=1.2); ax.set_xlim(-0.2, 16); ax.set_ylim(-0.05, 0.62); ax.set_yticks([]); ax.spines["left"].set_visible(False); ax.set_xticks([0, 1, 2, 4, 8, 16]); return fig
+
+
+def cancellation():
+    x = np.geomspace(1e-9, 1, 500); a = 2 * np.sin(x / 2) ** 2 / x ** 2; e = np.abs((1 - np.cos(x)) / x ** 2 - a) / a; fig, ax = plt.subplots(figsize=(6.6, 3.8)); ax.loglog(x, np.maximum(e, 1e-17), color=ORANGE, lw=1.2); ax.set_xlabel("$x$"); ax.set_ylabel("relative error"); ax.axhline(2.2e-16, color=BLUE, lw=1.6, ls=(0, (4, 3))); label(ax, (2e-9, 1.5e-15), "machine epsilon"); ax.set_ylim(1e-17, 1e2); return fig
+
+
+def number_formats():
+    F = [("float64", -308, 308, 16), ("float32", -38, 38, 7), ("bfloat16", -38, 38, 2.4), ("float16", -4.2, 4.8, 3.3)]; fig, axes = plt.subplots(1, 2, figsize=(9.4, 2.9)); n = [f[0] for f in F][::-1]
+    axes[0].barh(n, [min(f[2], 60) - max(f[1], -60) for f in F][::-1], left=[max(f[1], -60) for f in F][::-1], color=BLUE, height=0.55); axes[0].set_xlim(-60, 60); axes[0].set_xticks([-60, -38, -4, 5, 38, 60], ["$10^{-60}$", "$10^{-38}$", "", "", "$10^{38}$", "$10^{60}$"]); axes[0].set_title("range"); axes[1].barh(n, [f[3] for f in F][::-1], color=ORANGE, height=0.55); axes[1].set_title("decimal digits"); axes[1].set_xlim(0, 17); axes[0].text(8, 0, "$10^{-5}$ to $10^5$", va="center", color=INK); axes[0].text(0, 3, "to $10^{\\pm 308}$", ha="center", va="center", color="white")
+    for ax in axes: ax.grid(axis="y", visible=False)
+    return fig
+
+
+def naive_loss():
+    z = np.linspace(-60, 60, 1201)
+    with np.errstate(all="ignore"): p = 1 / (1 + np.exp(-z)); n = -np.log(1 - p)
+    s = np.logaddexp(0, z); fig, ax = plt.subplots(figsize=(6.6, 3.8)); ax.plot(z, s, color="#a9c9f3", lw=5); n[~np.isfinite(n)] = np.nan; ax.plot(z, n, color=ORANGE, lw=1.7); i = np.where(np.isfinite(n))[0][-1]; ax.scatter(z[i], n[i], color=ORANGE, s=40, zorder=6); label(ax, (-22, 40), "naive formula ends here"); label(ax, (24, 14), "stable formula"); ax.set_xlabel("logit $z$, true class 0"); ax.set_ylabel("loss"); return fig
+
+
 FIGS = {f.__name__.replace("_", "-"): f for f in (point_direction, dot_sign, projection, unit_balls, shrinkage, mahalanobis,
-        distance_concentration, skewed_basis, gram_schmidt, grid_map, order_matters, null_and_row_space, conditioning_lines, least_squares_plane, householder, eigen_directions, rayleigh_quotient, power_iteration, repeated_maps, two_group_graph, svd_steps, low_rank_image, spectral_filters, pca_axes, scree, rings_kernel_pca, quadratic_shapes, critical_points, ellipse_axes, gaussian_conditioning, covariance_eigenvalues, gradient_contours, difference_step, computation_graph, convex_chord, tangent_below, three_losses, subgradients, soft_threshold, lasso_path, step_sizes, descent_paths, convergence_rates, noisy_descent, noise_floor, momentum_path, error_factors, adaptive_paths, warmup_cosine, newton_step, newton_divergence, conjugate_directions, constraint_tangency, active_inactive, water_filling, dual_function, svm_margin)}
+        distance_concentration, skewed_basis, gram_schmidt, grid_map, order_matters, null_and_row_space, conditioning_lines, least_squares_plane, householder, eigen_directions, rayleigh_quotient, power_iteration, repeated_maps, two_group_graph, svd_steps, low_rank_image, spectral_filters, pca_axes, scree, rings_kernel_pca, quadratic_shapes, critical_points, ellipse_axes, gaussian_conditioning, covariance_eigenvalues, gradient_contours, difference_step, computation_graph, convex_chord, tangent_below, three_losses, subgradients, soft_threshold, lasso_path, step_sizes, descent_paths, convergence_rates, noisy_descent, noise_floor, momentum_path, error_factors, adaptive_paths, warmup_cosine, newton_step, newton_divergence, conjugate_directions, constraint_tangency, active_inactive, water_filling, dual_function, svm_margin, projections, proximal_convergence, central_path, float_spacing, cancellation, number_formats, naive_loss)}
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)

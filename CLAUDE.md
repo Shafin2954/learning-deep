@@ -277,7 +277,7 @@ at puzzles: plain words first, then the precise version.
 
 ### 13. Book style (new and rewritten chapters)
 A chapter should read like a page of a good textbook: easy to follow, written in connected prose, and never like a chat
-reply. `math-optimization` ch. 1–4 are the model. **Where this rule differs from rules 3, 7, 11 or 12, this rule wins.**
+reply. `math-optimization` is the model. **Where this rule differs from rules 3, 7, 11 or 12, this rule wins.**
 
 **Prose**
 - Write paragraphs of about three to six sentences in which each sentence builds on the one before. Vary their length. A run

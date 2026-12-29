@@ -91,23 +91,37 @@ groupby/merge). *Uses:* ch. 1–11.
 
 ### 2. Math & Optimization for ML
 *Your math, re-aimed at ML, all runnable.*
-1. Vectors, dot products, cosine, projection ●
-2. Norms: L1, L2, L∞, unit balls, ridge vs lasso ●
-3. Distance on real data: Mahalanobis, high dimensions, kernels ●
-4. Bases, coordinates, Gram–Schmidt ●
-5. Matrices as linear maps; four subspaces, projection ●
-6. Linear systems & factorizations: LU, Cholesky, QR, least squares ●
-7. Eigen-decomposition & what it means for data ●
-8. SVD — the workhorse; low-rank approximation ●
-9. PCA from the math (eigen + SVD views) ●
-10. Positive-definiteness, quadratic forms ●
-11. Matrix calculus: gradients, Jacobians, Hessians, autodiff ●
-12. Convex sets & functions; why convexity matters ●
-13. Gradient descent: step sizes, rates, SGD noise ●
-14. Momentum, Nesterov, AdaGrad, RMSProp, Adam, AdamW ●
-15. Second-order methods: Newton, L-BFGS, conjugate gradient ●
-16. Constrained optimization: Lagrange, KKT, duality, proximal ●
-17. Numerical stability: conditioning, log-sum-exp, float traps ●
+1. Vectors, Dot Products, and Projections ●
+2. Norms and Distances ●
+3. Distance on Real Data: Correlation, High Dimensions, Kernels ●
+4. Bases, Coordinates, and Gram–Schmidt ●
+5. Matrices as Linear Maps ●
+6. Rank and the Four Subspaces ●
+7. Solving Linear Systems: LU, Cholesky, and Conditioning ●
+8. Least Squares and QR ●
+9. Eigenvectors and Symmetric Matrices ●
+10. Power Iteration, PageRank, and Spectral Clustering ●
+11. The Singular Value Decomposition ●
+12. Low-Rank Approximation ●
+13. Principal Component Analysis ●
+14. Probabilistic and Kernel PCA ●
+15. Quadratic Forms and Positive Definite Matrices ●
+16. Gaussian Distributions and Covariance Estimation ●
+17. Gradients and Matrix Calculus ●
+18. Automatic Differentiation ●
+19. Convex Sets and Convex Functions ●
+20. Subgradients and the Lasso ●
+21. Gradient Descent ●
+22. Stochastic Gradient Descent ●
+23. Momentum and Acceleration ●
+24. Adaptive Methods: AdaGrad and Adam ●
+25. Newton's Method ●
+26. Conjugate Gradient and Quasi-Newton Methods ●
+27. Constraints and Lagrange Multipliers ●
+28. Projections and Proximal Methods ●
+29. Duality and Support Vector Machines ●
+30. Floating-Point Arithmetic ●
+31. Numerical Stability in Machine Learning ●
 
 **Under the Trench**
 - *Subnormals, interval arithmetic, stochastic rounding* — the edges of floating point.
@@ -118,9 +132,9 @@ groupby/merge). *Uses:* ch. 1–11.
 - *Tensor contractions & einsum paths* — contraction order changes the cost.
 
 **Capstone — Numerical optimization library from scratch.** Factorizations, a randomized
-SVD, a tiny autodiff, and every optimizer of ch. 13–16 in pure NumPy; solve five ML
+SVD, a tiny autodiff, and every optimizer of ch. 21–29 in pure NumPy; solve five ML
 problems and explain each solver's behaviour. **No scipy.optimize / sklearn in the
-library.** *Uses:* ch. 1–17.
+library.** *Uses:* ch. 1–31.
 
 ---
 

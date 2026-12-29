@@ -1,0 +1,351 @@
+---
+course: math-optimization
+chapter: 31-numerical-stability
+title: "Numerical Stability in Machine Learning"
+order: 31
+---
+
+## Exponentials and logarithms
+
+Probabilistic models multiply many small numbers, and classifiers apply exponential functions to scores that can be large. Both operations leave the range of the floating-point formats quickly. In float32 already $e^{89}$ is infinite, in float64 $e^{710}$. A product of a few hundred probabilities
+is rounded to zero. This chapter collects the standard ways to avoid such failures. They all rest on the principle of the last chapter, which is to rearrange a formula before it is evaluated.
+
+## The log-sum-exp function
+
+The softmax function divides $e^{z_k}$ by $\sum_j e^{z_j}$. If the scores are $1000, 1001, 1002$, all exponentials overflow, although the resulting probabilities are the same as for the scores $1, 2, 3$. Adding a constant to all scores does not change the softmax, and we are free to subtract the
+largest score first. For the logarithm of the sum, with $m = \max_k z_k$,
+
+$$
+\log \sum_k e^{z_k} = \log \Big( e^m \sum_k e^{z_k - m} \Big) = m + \log \sum_k e^{z_k - m} . \tag{1}
+$$
+
+The largest exponent on the right side is zero. No term can overflow, and the sum is at least 1, so that the logarithm is harmless. The function in (1) is known as **log-sum-exp**.
+
+```python
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+def softmax_direct(z):
+    return np.exp(z) / np.exp(z).sum()
+
+def logsumexp(z):
+    m = z.max()
+    return m + np.log(np.exp(z - m).sum())
+
+def log_softmax(z):
+    return z - logsumexp(z)
+
+with np.errstate(all="ignore"):
+    for z in (np.array([1.0, 2, 3]), np.array([1000.0, 1001, 1002]), np.array([-1002.0, -1001, -1000])):
+        print("scores", z, "| direct:", softmax_direct(z), "| with (1):", np.exp(log_softmax(z)))
+    z = np.array([0.0, 800.0])
+    print("log of the softmax:", np.log(np.exp(z - 800) / np.exp(z - 800).sum()), "| log-softmax:", log_softmax(z))
+```
+
+```output
+scores [1. 2. 3.] | direct: [0.09   0.2447 0.6652] | with (1): [0.09   0.2447 0.6652]
+scores [1000. 1001. 1002.] | direct: [nan nan nan] | with (1): [0.09   0.2447 0.6652]
+scores [-1002. -1001. -1000.] | direct: [nan nan nan] | with (1): [0.09   0.2447 0.6652]
+log of the softmax: [-inf   0.] | log-softmax: [-800.    0.]
+```
+
+The last line illustrates a second difficulty. Even if the softmax is computed correctly, a small probability may underflow to zero, and its logarithm is $-\infty$. The cross-entropy loss needs the logarithm of the probability and not the probability itself. It should therefore be computed as
+$z_y - \log \sum_k e^{z_k}$ from the scores. This is the reason why loss functions such as `cross_entropy` in PyTorch expect scores as input. A network that ends with a softmax layer must not be combined with them.
+
+An analysis of the rounding errors shows that (1) is accurate whenever the result is not close to zero [1].
+
+## Functions near zero
+
+For small $x$ we have $\log(1 + x) \approx x$. If $x = 10^{-17}$, however, the sum $1 + x$ is rounded to 1, and the computed logarithm is 0. All information about $x$ has been lost before the logarithm is evaluated. For this case libraries provide the functions `log1p(x)` for $\log(1 + x)$ and `expm1(x)` for $e^x - 1$, which are
+accurate for small $x$ as well.
+
+### Binary cross-entropy
+
+Let $z$ be the score of a binary classifier, $\sigma(z) = 1/(1 + e^{-z})$ the predicted probability and $y \in \{0, 1\}$ the label. The loss is
+
+$$
+\ell(z, y) = -y \log \sigma(z) - (1 - y) \log\big( 1 - \sigma(z) \big) .
+$$
+
+With $\log \sigma(z) = z - \log(1 + e^z)$ and $\log(1 - \sigma(z)) = -\log(1 + e^z)$ this becomes $\log(1 + e^z) - yz$. The exponential still overflows for large $z$. For $z > 0$ we write $\log(1 + e^z) = z + \log(1 + e^{-z})$, and both cases can be combined into
+
+$$
+\ell(z, y) = \max(z, 0) - yz + \log\big( 1 + e^{-|z|} \big) . \tag{2}
+$$
+
+All exponents are negative or zero.
+
+```python
+def loss_direct(z, y):
+    p = 1 / (1 + np.exp(-z))
+    return -y * np.log(p) - (1 - y) * np.log(1 - p)
+
+def loss_stable(z, y):
+    return np.maximum(z, 0) - y * z + np.log1p(np.exp(-np.abs(z)))
+
+z = np.array([-800.0, -40, 0, 40, 800])
+with np.errstate(all="ignore"):
+    print("scores:", z, "with label 0")
+    print("direct:", loss_direct(z, 0))
+    print("stable:", loss_stable(z, 0))
+print("log(1 + 1e-17):", np.log(1 + 1e-17), "| log1p(1e-17):", np.log1p(1e-17))
+```
+
+```output
+scores: [-800.  -40.    0.   40.  800.] with label 0
+direct: [    nan -0.      0.6931     inf     inf]
+stable: [  0.       0.       0.6931  40.     800.    ]
+log(1 + 1e-17): 0.0 | log1p(1e-17): 1e-17
+```
+
+![The loss computed by two formulas, one of which ends at a score of about 37](/figures/math-optimization/naive-loss.png)
+
+*Figure 1. Binary cross-entropy for a point of class 0. Beyond a score of about 37 the direct formula gives infinity, because $1 - \sigma(z)$ is rounded to zero.*
+
+A score of 40 is not unusual for a model that is confident and wrong. One such example in a batch makes the loss infinite and all gradients meaningless.
+
+## Products of probabilities
+
+The likelihood of a data set is a product of many factors smaller than one. Instead of the product one always computes the sum of the logarithms. If probabilities must be *added*, for example over the components of a mixture, their logarithms are combined by the log-sum-exp function.
+
+```python
+rng = np.random.default_rng(0)
+p = rng.uniform(0.1, 0.9, 2000)
+print("product:", np.prod(p), "| sum of the logarithms:", np.log(p).sum().round(3))
+
+log_a, log_b = -1500.0, -1501.0                               # log-likelihoods of two models
+print("probability of model A:", np.exp(log_a - np.logaddexp(log_a, log_b)).round(4))
+```
+
+```output
+product: 0.0 | sum of the logarithms: -1671.631
+probability of model A: 0.7311
+```
+
+The likelihoods $e^{-1500}$ and $e^{-1501}$ are both zero in float64, and their ratio could not be computed directly. A difference of 1 in the log-likelihood corresponds to the ratio $e : 1$, and hence to the probability $e/(e + 1) = 0.731$ if both models are equally probable beforehand.
+
+## Gradients
+
+A formula may give the correct value and still have an undefined gradient. A typical case is an exception that is handled with `where`.
+
+```python
+import torch
+
+x = torch.tensor([0.0, 4.0], requires_grad=True)
+torch.where(x > 0, torch.sqrt(x), torch.zeros(2)).sum().backward()
+print("exception handled at the output:", x.grad)
+
+x = torch.tensor([0.0, 4.0], requires_grad=True)
+safe = torch.where(x > 0, x, torch.ones(2))
+torch.where(x > 0, torch.sqrt(safe), torch.zeros(2)).sum().backward()
+print("exception handled at the input :", x.grad)
+
+for eps in (0.0, 1e-12):
+    v = torch.zeros(3, requires_grad=True)
+    (v.square().sum() + eps).sqrt().backward()
+    print(f"norm of a zero vector, eps = {eps:.0e}:", v.grad)
+```
+
+```output
+exception handled at the output: tensor([   nan, 0.2500])
+exception handled at the input : tensor([0.0000, 0.2500])
+norm of a zero vector, eps = 0e+00: tensor([nan, nan, nan])
+norm of a zero vector, eps = 1e-12: tensor([0., 0., 0.])
+```
+
+In the first case the function value at zero is taken from the second branch and is correct. In the backward pass, however, both branches are differentiated. The derivative of the root at zero is infinite, and the product of infinity and the weight 0 of the unused branch is `nan`. The remedy is to replace the problematic *input*
+before the root is evaluated.
+
+The Euclidean norm has no gradient at zero (Chapter 20). If a norm occurs in a loss function, a small constant is added under the root. The constant must be representable in the format that is used. In float16, $10^{-8}$ is rounded to zero, and a division by $s + 10^{-8}$ is then not protected at all.
+
+## Training with 16-bit numbers
+
+Computations with 16-bit numbers are faster and need half the memory of float32. Two problems have to be solved [2].
+
+First, small gradients underflow in float16. This is avoided by **loss scaling**. The loss is multiplied by a large number, for example $2^{16}$, before the backward pass. All gradients become larger by the same factor and stay within the range. Before the update they are converted to float32 and divided by the factor. For bfloat16, which has the same
+range as float32, no scaling is necessary.
+
+Second, small updates have no effect. The spacing of bfloat16 numbers just below 1 is about $0.004$. If an update of $10^{-4}$ is subtracted from the weight 1, the result is rounded back to 1. The weights are therefore kept in float32, and only a copy in the 16-bit format is used for the forward and backward passes. This arrangement is
+called **mixed precision**.
+
+```python
+gradients = torch.tensor([1e-9, 1e-8, 1e-6, 1e-4], dtype=torch.float64)
+scale = 2.0 ** 16
+print("float16               :", gradients.to(torch.float16).tolist())
+print("float16, loss scaled  :", [f"{g:.1e}" for g in ((gradients * scale).to(torch.float16).double() / scale).tolist()])
+print("bfloat16              :", [f"{g:.1e}" for g in gradients.to(torch.bfloat16).tolist()])
+
+for dtype in (torch.float16, torch.bfloat16, torch.float32):
+    w = torch.tensor(1.0, dtype=dtype)
+    for _ in range(1000):
+        w = w - torch.tensor(1e-4, dtype=dtype)
+    print(f"1 minus 1000 updates of 1e-4 in {str(dtype)[6:]:<8}: {w.item():.4f}")
+```
+
+```output
+float16               : [0.0, 0.0, 1.0132789611816406e-06, 0.00010001659393310547]
+float16, loss scaled  : ['1.0e-09', '1.0e-08', '1.0e-06', '1.0e-04']
+bfloat16              : ['1.0e-09', '1.0e-08', '1.0e-06', '1.0e-04']
+1 minus 1000 updates of 1e-4 in float16 : 1.0000
+1 minus 1000 updates of 1e-4 in bfloat16: 1.0000
+1 minus 1000 updates of 1e-4 in float32 : 0.9000
+```
+
+In both 16-bit formats a thousand updates leave the weight unchanged. A training run with such weights would stop improving without any error message.
+
+## Searching for the cause of invalid values
+
+When `nan` or infinity appears during training, the following order of checks has proved useful.
+
+1. Find the first invalid value. Examine the loss, the gradients and the activations layer by layer. In PyTorch, `torch.autograd.set_detect_anomaly(True)` names the operation whose gradient is invalid.
+2. Look at the loss in the steps before. If it increased rapidly, the step size is too large (Chapter 21).
+3. Examine the input data for missing and extreme values.
+4. Check logarithms, roots, divisions and exponentials for arguments near zero or very large arguments.
+5. Repeat the step in float64. If the problem disappears, it was caused by limited precision. If it remains, there is an error in the formulas.
+
+The following table lists expressions that should be replaced.
+
+| expression | replacement |
+|---|---|
+| `log(softmax(z))` | `log_softmax(z)` |
+| `log(sigmoid(z))` | `logsigmoid(z)` |
+| `log(1 + x)`, `exp(x) - 1` | `log1p(x)`, `expm1(x)` |
+| `log(prod(p))` | `sum(log(p))` |
+| `inv(A) @ b` | `solve(A, b)` |
+| `log(det(A))` | `slogdet(A)`, or the diagonal of the Cholesky factor |
+| `sqrt(sum(v**2))` in a loss | `sqrt(sum(v**2) + eps)` |
+| `a == b` | `isclose(a, b)` |
+
+## Summary
+
+Exponentials overflow and products of probabilities underflow, but their logarithms are numbers of moderate size. Losses should be computed from scores with the log-sum-exp function or with formula (2), and likelihoods as sums of logarithms. In automatic differentiation, an undefined derivative in an unused branch makes the gradient invalid unless its input is
+replaced. Training in 16-bit formats requires weights in float32 and, for float16, a scaled loss.
+
+## Try it Yourself
+
+```python
+import numpy as np
+# log(1 + exp(x)) in two forms. Change dtype to np.float16 or np.float64: where does each form fail?
+dtype = np.float32
+direct = lambda x: np.log(1 + np.exp(x))
+stable = lambda x: np.maximum(x, 0) + np.log1p(np.exp(-np.abs(x)))
+with np.errstate(all="ignore"):
+    for x in np.array([-120, -20, -1, 0, 20, 80, 90], dtype=dtype):
+        print(f"x = {x:>6}: direct {direct(x):<12.5g} stable {stable(x):.5g}")
+```
+
+```output
+x = -120.0: direct 0            stable 0
+x =  -20.0: direct 0            stable 2.0612e-09
+x =   -1.0: direct 0.31326      stable 0.31326
+x =    0.0: direct 0.69315      stable 0.69315
+x =   20.0: direct 20           stable 20
+x =   80.0: direct 80           stable 80
+x =   90.0: direct inf          stable 90
+```
+
+## Exercise
+
+### 1. Sigmoid functions
+
+Show that $1 - \sigma(z) = \sigma(-z)$. Which of the two expressions should be used for large $z$, and why?
+
+<details>
+<summary>Solution</summary>
+
+$1 - \frac{1}{1 + e^{-z}} = \frac{e^{-z}}{1 + e^{-z}} = \frac{1}{e^z + 1} = \sigma(-z)$. For large $z$ the value $\sigma(z)$ is rounded to 1, and the difference is 0. The expression $\sigma(-z) \approx e^{-z}$ involves no subtraction and has a small relative error.
+</details>
+
+### 2. The mean of probabilities
+
+An ensemble of $M$ models returns log-probabilities $\ell_1, \dots, \ell_M$ for an observation. Complete the function that computes the logarithm of the mean probability.
+
+```
+def log_mean_exp(l):
+    m = ...
+    return ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def log_mean_exp(l):
+    m = l.max()
+    return m + np.log(np.mean(np.exp(l - m)))
+
+l = np.array([-1000.0, -1001.0, -1005.0])
+with np.errstate(divide="ignore"):
+    print("direct:", np.log(np.mean(np.exp(l))), "| stable:", log_mean_exp(l).round(4))
+```
+
+```output
+direct: -inf | stable: -1000.7804
+```
+
+The result is slightly larger than $\max \ell - \log M = -1001.1$, because the largest probability dominates the mean.
+</details>
+
+### 3. A mixture model in 200 dimensions
+
+For a mixture of $K$ Gaussian distributions with means $\mu_k$, unit covariance and weights $\pi_k$, the probability that the point $x_n$ belongs to component $k$ is $r_{nk} = \pi_k \mathcal{N}(x_n \mid \mu_k, I) / \sum_j \pi_j \mathcal{N}(x_n \mid \mu_j, I)$. Compute these numbers in float32 for $K = 3$ and 200 dimensions, first
+directly and then with the log-sum-exp function.
+
+*Hint.* The density contains the factor $(2\pi)^{-100} \approx 10^{-80}$.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+rng = np.random.default_rng(3)
+n, K, d = 300, 3, 200
+centers = rng.standard_normal((K, d))
+labels = rng.integers(K, size=n)
+X = centers[labels] + rng.standard_normal((n, d))
+
+squared = ((X[:, None, :] - centers) ** 2).sum(axis=2)
+log_p = (np.log(1 / K) - 0.5 * squared - 0.5 * d * np.log(2 * np.pi)).astype(np.float32)
+
+with np.errstate(all="ignore"):
+    direct = np.exp(log_p) / np.exp(log_p).sum(axis=1, keepdims=True)
+m = log_p.max(axis=1, keepdims=True)
+log_total = m + np.log(np.exp(log_p - m).sum(axis=1, keepdims=True))
+r = np.exp(log_p - log_total)
+print("invalid rows:", np.isnan(direct).any(axis=1).sum(), "directly,", np.isnan(r).any(axis=1).sum(), "with log-sum-exp")
+print("log-likelihood:", round(float(log_total.sum()), 1), "| correct assignments:", (r.argmax(axis=1) == labels).mean())
+```
+
+```output
+invalid rows: 300 directly, 0 with log-sum-exp
+log-likelihood: -85301.9 | correct assignments: 1.0
+```
+
+All densities are near $e^{-284}$ and underflow in float32. The sums `log_total` that are needed for the normalization are at the same time the log-likelihoods of the points.
+</details>
+
+## Under the Trench
+
+Rare and advanced topics you should at least know the name of. You won't need them daily,
+but you'll stop being surprised when you meet them.
+
+- **Subnormal numbers** — floats below the smallest normal value that trade digits for range; some GPUs flush them to zero, so results can differ from a CPU's.
+- **Interval arithmetic** — carry a guaranteed lower and upper bound through every operation; the basis of computer-assisted proofs.
+- **Stochastic rounding** — round up or down at random in proportion to the remainder, so small updates survive on average; useful in very low-precision training.
+- **8-bit and 4-bit floats (FP8, NF4, block formats)** — shared scales plus very few bits; how large models are trained and served cheaply.
+- **Mixed-precision iterative refinement** — factorize in low precision, correct the residual in high precision; full accuracy at a fraction of the cost.
+- **Krylov methods beyond CG (MINRES, GMRES, LSQR, Lanczos)** — the same matrix–vector-product idea for indefinite, non-symmetric, rectangular, and eigenvalue problems.
+- **Semidefinite programming** — optimize over PSD matrices; behind relaxations of hard combinatorial problems and robustness certificates.
+- **Mirror descent** — gradient descent with a geometry other than Euclidean; on the simplex it becomes multiplicative weights.
+- **Frank–Wolfe** — constrained optimization that needs only a linear minimization per step, never a projection.
+- **Implicit differentiation** — get gradients *through* an optimization problem from its KKT conditions, without unrolling the solver.
+- **Checkpointed reverse mode** — recompute activations in the backward pass to trade time for memory.
+- **Tensor contractions and einsum path optimization** — the order in which you contract a chain of tensors can change the cost by orders of magnitude.
+
+## References
+
+1. P. Blanchard, D. J. Higham and N. J. Higham, "Accurately computing the log-sum-exp and softmax functions", *IMA Journal of Numerical Analysis*, 2021. [doi:10.1093/imanum/draa038](https://doi.org/10.1093/imanum/draa038)
+2. P. Micikevicius et al., "Mixed Precision Training", ICLR 2018. [arXiv:1710.03740](https://arxiv.org/abs/1710.03740)
+3. PyTorch documentation, [Numerical Accuracy](https://pytorch.org/docs/stable/notes/numerical_accuracy.html) and [Automatic Mixed Precision](https://pytorch.org/docs/stable/amp.html). Free online.
