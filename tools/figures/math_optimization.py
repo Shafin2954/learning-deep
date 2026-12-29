@@ -154,8 +154,69 @@ def gram_schmidt():
     return fig
 
 
+def grid_map():
+    A = np.array([[2, 1], [0.5, 1.5]]); fig, axes = plt.subplots(1, 2, figsize=(9.2, 4.4))
+    for ax, M, T in ((axes[0], np.eye(2), "input"), (axes[1], A, "output")):
+        ax.grid(False); plane(ax, (-3.2, 4.2), (-2.6, 3.4)); ax.set_title(T)
+        for k in range(-9, 10):
+            for q in (np.array([[k, k], [-9, 9]]), np.array([[-9, 9], [k, k]])): ax.plot(*(M @ q), color="#d9d9d9", lw=0.9, zorder=0)
+        ax.fill(*(M @ np.array([[0, 1, 1, 0], [0, 0, 1, 1]])), color="#cce3fd", zorder=1)
+        arrow(ax, (0, 0), M[:, 0], BLUE); arrow(ax, (0, 0), M[:, 1], ORANGE)
+    label(axes[0], (0.75, -0.6), "$e_1$"); label(axes[0], (-0.75, 0.85), "$e_2$")
+    label(axes[1], (2.1, 0.25), "(2, 0.5)"); label(axes[1], (0.0, 1.8), "(1, 1.5)")
+    return fig
+
+
+def order_matters():
+    R, S = np.array([[0, -1], [1, 0]]), np.array([[1, 1], [0, 1]])
+    F = np.array([[0, .3, .3, .8, .8, .3, .3, 1, 1, 0], [0, 0, .7, .7, 1, 1, 1.4, 1.4, 1.7, 1.7]])
+    fig, axes = plt.subplots(1, 3, figsize=(9.4, 3.7))
+    for ax, M, T in zip(axes, (np.eye(2), R @ S, S @ R), ("original", "shear, then rotate", "rotate, then shear")):
+        plane(ax, (-2.2, 2.9), (-0.4, 3.0)); ax.fill(*(M @ F), color=BLUE); ax.set_title(T)
+    return fig
+
+
+def null_and_row_space():
+    fig, axes = plt.subplots(1, 2, figsize=(9.4, 4.5)); t = np.array([-9, 9])
+    ax = axes[0]; plane(ax, (-3.4, 3.8), (-2.6, 3.4)); ax.set_title("input space")
+    ax.plot(t, 2 * t, color=BLUE, lw=2.4); ax.plot(2 * t, -t, color=ORANGE, lw=2.4); ax.plot(2 * t + 1, -t + 2, color=ORANGE, lw=1.6, ls="--")
+    ax.scatter([1, 3, -1], [2, 1, 3], s=60, color=INK, zorder=5)
+    label(ax, (-2.95, -2.2), "row space"); label(ax, (1.55, -1.75), "null space"); label(ax, (1.55, 2.35), "all map to (5, 10)")
+    ax = axes[1]; plane(ax, (-6, 12), (-3, 12)); ax.set_title("output space"); ax.plot(t, 2 * t, color=BLUE, lw=2.4)
+    ax.scatter([5], [10], s=60, color=INK, zorder=5); label(ax, (5.7, 9.6), "(5, 10)"); label(ax, (2.8, 3.6), "column space")
+    return fig
+
+
+def conditioning_lines():
+    fig, axes = plt.subplots(1, 2, figsize=(9.2, 3.9)); x = np.linspace(-1, 3, 2)
+    for ax, m, T in ((axes[0], -1.0, "well conditioned"), (axes[1], 0.85, "ill conditioned")):
+        plane(ax, (-0.6, 2.6), (-0.3, 2.3)); ax.set_title(T)
+        for s, c in ((1.0, BLUE), (m, ORANGE)):
+            ax.fill_between(x, 1 + s * (x - 1) - 0.08, 1 + s * (x - 1) + 0.08, color=c, alpha=0.25, lw=0); ax.plot(x, 1 + s * (x - 1), color=c, lw=2)
+        w = 0.16 / abs(1 - m); q = np.array([[1 - w, 1, 1 + w, 1], [1 - w * (1 if m > 0 else 0), 1 + 0.08 * (m < 0), 1 + w * (1 if m > 0 else 0), 1 - 0.08 * (m < 0)]])
+        if m > 0: q = np.array([[1 - w, 1, 1 + w, 1], [1 - w * (1 + m) / 2, 1.08, 1 + w * (1 + m) / 2, 0.92]])
+        ax.fill(*q, color=INK, zorder=5)
+    return fig
+
+
+def least_squares_plane():
+    fig, ax = plt.subplots(figsize=(6.6, 4.1)); ax.set_axis_off(); ax.set_aspect("equal"); ax.set_xlim(-0.2, 7.2); ax.set_ylim(-0.2, 4.4)
+    ax.fill([0, 5.2, 7.1, 1.9], [0, 0, 1.9, 1.9], color="#e4f0fe"); o, p, y = np.array([1.4, 0.55]), np.array([5.0, 1.35]), np.array([5.0, 4.0])
+    arrow(ax, o, y, BLUE); arrow(ax, o, p, ORANGE); ax.plot(*np.array([p, y]).T, color=AQUA, lw=2.4)
+    ax.plot([4.75, 4.75, 5.0], [1.295, 1.555, 1.61], color=MUTED, lw=1.2)
+    ax.text(5.1, 4.0, "$y$"); ax.text(5.12, 2.6, "residual $y - X\\hat w$"); ax.text(3.0, 0.55, "$X\\hat w$"); ax.text(2.5, 0.12, "column space of $X$", color=MUTED)
+    return fig
+
+
+def householder():
+    fig, ax = plt.subplots(figsize=(6.0, 4.3)); plane(ax, (-0.8, 5.8), (-0.9, 4.6)); x, y = np.array([3, 4.0]), np.array([5.0, 0]); m = (x + y) / 2
+    ax.plot([-0.8, 6.4], [-0.4, 3.2], color="#9a9a9a", lw=1.5, ls="--"); arrow(ax, (0, 0), x, BLUE); arrow(ax, (0, 0), y, ORANGE)
+    ax.plot(*np.array([x, y]).T, color=MUTED, lw=1, ls=":"); label(ax, (1.9, 4.05), "x = (3, 4)"); label(ax, (3.9, -0.55), "Hx = (5, 0)"); label(ax, (4.75, 2.05), "mirror")
+    return fig
+
+
 FIGS = {f.__name__.replace("_", "-"): f for f in (point_direction, dot_sign, projection, unit_balls, shrinkage, mahalanobis,
-        distance_concentration, skewed_basis, gram_schmidt)}
+        distance_concentration, skewed_basis, gram_schmidt, grid_map, order_matters, null_and_row_space, conditioning_lines, least_squares_plane, householder)}
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)

@@ -2,6 +2,7 @@
 """Shift the chapters of a course after one of them was split, and fix every reference to them.
 
     python3 tools/renumber_course.py courses/<slug> --from 2 --by 3 [--dry-run]
+    python3 tools/renumber_course.py courses/<slug> --map 6:7,7:9,8:11      # several splits at once
 
 Every chapter numbered FROM or higher moves up by BY: file name, `chapter:` and `order:` fields, and each
 "ch. N", "ch. 4–6" or "ch. 3, 10, 12" in the course. Old addresses are added to web/redirects.json.
@@ -18,12 +19,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OTHER = re.compile(r"(ML|Systems|LLMs|MLOps|Learning|Models|Architectures|Transformers|Vision|Forecasting|Statistics|EDA|Work|Design|Optimization\*{0,2})[ ,(]+$")
-REF = re.compile(r"\b((?:[Cc]h\.|[Cc]hapters?)\s)(\d+)((?:(?:[–-]|, )\d+)*)")
+REF = re.compile(r"\b((?:[Cc]h\.|[Cc]hapters?)\s)(\d+)((?:(?:[–-]|, | and )\d+)*)")
 
 ap = argparse.ArgumentParser()
 ap.add_argument("course", type=Path)
-ap.add_argument("--from", dest="start", type=int, required=True)
-ap.add_argument("--by", type=int, required=True)
+ap.add_argument("--from", dest="start", type=int, default=0)
+ap.add_argument("--by", type=int, default=0)
+ap.add_argument("--map", default="", help="old:new pairs, comma separated, instead of --from and --by")
 ap.add_argument("--skip", nargs="*", default=[], help="file names that already use the new numbers")
 ap.add_argument("--dry-run", action="store_true")
 a = ap.parse_args()
@@ -31,7 +33,12 @@ slug = a.course.resolve().name
 TITLE = re.search(rf"'{slug}':\s*'([^']+)'", (ROOT / "web/lib/courseNames.ts").read_text())[1]
 
 
+MAP = {int(k): int(v) for k, v in (p.split(":") for p in a.map.split(",") if p)}
+
+
 def shift(n):
+    if MAP:
+        return MAP.get(n, n)
     return n + a.by if n >= a.start else n
 
 
@@ -42,7 +49,7 @@ def fix(text, name):
         if OTHER.search(body[max(0, m.start() - 30):m.start()]):
             print(f"  other course, kept: {name}: {body[max(0, m.start() - 25):m.end()]!r}")
             return m[0]
-        if a.start - 1 in map(int, re.findall(r"\d+", m[2] + m[3])):
+        if a.start and a.start - 1 in map(int, re.findall(r"\d+", m[2] + m[3])):
             print(f"  CHECK split chapter: {name}: {body[max(0, m.start() - 70):m.end()]!r}")
         return m[1] + re.sub(r"\d+", lambda k: str(shift(int(k[0]))), m[2] + m[3])
 
