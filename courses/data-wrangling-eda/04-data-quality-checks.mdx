@@ -1,0 +1,321 @@
+---
+course: data-wrangling-eda
+chapter: 04-data-quality-checks
+title: "Checking Data Quality"
+order: 4
+---
+
+## Rows that are not what they seem
+
+The World Bank publishes the average number of births per woman for each country and year. A version of this table is
+contained in statsmodels. It has one row per country and one column per year.
+
+```python
+import statsmodels.api as sm
+
+births = sm.datasets.fertility.load_pandas().data
+years = [c for c in births.columns if c.isdigit()]
+print(births.shape, "years", years[0], "to", years[-1])
+empty = [y for y in years if births[y].isna().all()]
+print("years without any value:", empty)
+names = births["Country Name"]
+print(names[names.str.contains("states|members|all income")].tolist())
+print("rows without any value:", births[years].isna().all(axis=1).sum())
+```
+
+```output
+(219, 58) years 1960 to 2013
+years without any value: ['2012', '2013']
+['Latin America & Caribbean (all income levels)', 'OECD members', 'Other small states', 'Pacific island small states']
+rows without any value: 9
+```
+
+The table loads without an error and contains several surprises. Two columns are entirely empty. Four of the rows are not
+countries. They are groups such as the members of the OECD, and the countries of these groups have rows of their own. Some
+countries have no value at all. An average over all rows would count some countries twice, and nothing in the program would
+warn us.
+
+Problems of this kind are normal. They are found by asking questions of the data that have known answers. This chapter
+collects the questions.
+
+## The unit of observation
+
+The first question is what a single row stands for, whether a person, a visit, a product on a day, or a country. It should be
+answered in one sentence. The sentence implies a **key**, which is a set of columns whose values identify the row. If a row
+is a product on a day, no combination of product and day may occur twice.
+
+```python
+import pandas as pd
+
+orders = pd.DataFrame({
+    "order":    [101, 102, 103, 103, 104, 105, 106, 107],
+    "customer": ["A", "B", "C", "C", "a ", "D", "E", "B"],
+    "ordered":  ["2024-03-01", "2024-03-02", "2024-03-02", "2024-03-02", "2024-03-05", "2024-03-06", "2024-03-07", "2024-03-07"],
+    "shipped":  ["2024-03-02", "2024-03-04", "2024-03-03", "2024-03-03", "2024-03-04", "2024-03-08", None, "2024-03-09"],
+    "quantity": [1, 2, 1, 1, 3, 0, 2, 2],
+    "price":    [20.0, 15.0, 30.0, 30.0, 20.0, 15.0, 1500.0, 15.0],
+    "total":    [20.0, 30.0, 30.0, 30.0, 60.0, 0.0, 3000.0, 45.0]}).astype({"ordered": "datetime64[us]", "shipped": "datetime64[us]"})
+print("key unique:", orders["order"].is_unique)
+print("identical rows:", orders.duplicated().sum(), "  repeated order numbers:", orders["order"].duplicated().sum())
+```
+
+```output
+key unique: False
+identical rows: 1   repeated order numbers: 1
+```
+
+An exact duplicate usually arises from a file that was loaded twice or from a faulty join, and may be removed. A repeated key
+with different contents is a more serious matter. The record may have been corrected, so that the latest version counts, or
+the key may have been misunderstood. If an order can have several items, the order number alone is not the key.
+
+## Four kinds of checks
+
+The remaining checks can be grouped by what they compare.
+
+Checks of a **single value** ask whether it is possible. A quantity must be positive, a percentage must lie between 0 and
+100, a category must belong to a known list. Checks **within a row** compare columns. Goods cannot be shipped before they are
+ordered, and the total must equal the quantity times the price. Checks **across rows** concern the table as a whole, such as
+the uniqueness of the key, the share of missing values, or the completeness of a daily series. Checks **across tables** ask
+whether every customer in the orders exists in the list of customers, and whether the total agrees with the accounts.
+
+Each check can be written as a condition that should hold for every row. A small dictionary of such conditions documents our
+assumptions and can be applied to every new delivery of the data.
+
+```python
+customers = {"A", "B", "C", "D"}
+rules = {
+    "order number is unique":      lambda d: ~d["order"].duplicated(keep=False),
+    "quantity is positive":        lambda d: d["quantity"] > 0,
+    "price below 500":             lambda d: d["price"] < 500,
+    "customer is known":           lambda d: d["customer"].isin(customers),
+    "shipped after ordering":      lambda d: d["shipped"].isna() | (d["shipped"] >= d["ordered"]),
+    "total = quantity x price":    lambda d: (d["total"] - d["quantity"] * d["price"]).abs() < 0.005,
+}
+
+def check(data, rules, key):
+    for name, rule in rules.items():
+        bad = data.loc[~rule(data), key].tolist()
+        print(f"{'ok    ' if not bad else 'FAILED'} {name:<26} {bad if bad else ''}")
+
+check(orders, rules, "order")
+```
+
+```output
+FAILED order number is unique     [103, 103]
+FAILED quantity is positive       [105]
+FAILED price below 500            [106]
+FAILED customer is known          [104, 106]
+FAILED shipped after ordering     [104]
+FAILED total = quantity x price   [107]
+```
+
+Every rule catches something in this small table. Order 104 was shipped before it was placed and belongs to the customer "a
+", probably customer A with a typing error. Order 106 has a price that is a hundred times too high, perhaps because it was
+entered in cents, and an unknown customer. The total of order 107 does not match.
+
+Missing values need a deliberate decision in each rule. The comparison `NaT >= date` is false in pandas. Without the
+condition `isna()` the order that has not been shipped yet would be reported as an error.
+
+## Hard and soft rules
+
+Some rules can never be broken by correct data. A violation of such a **hard** rule is an error in the data or in our
+understanding of them. Other rules describe what is usual. A price above 500 is unusual in this shop and not impossible. A
+violation of a **soft** rule is a reason to look at the record.
+
+The distinction matters for the reaction. Program runs may be stopped by hard rules. Soft rules should produce a report with
+the number of violations, because in a large dataset a few unusual values always occur. An increase in this number from 0.1%
+to 5% says that something has changed in the source, even if each single value is possible.
+
+## Finding rules in the data
+
+We rarely know all the rules in advance. A systematic look at each column suggests them. Useful quantities are the type, the
+share of missing values, the number of distinct values, the smallest and largest value, and the most frequent value with its
+share.
+
+```python
+fair = sm.datasets.fair.load_pandas().data                        # survey of 6,366 married women, 1974
+
+def profile(d):
+    top = d.apply(lambda s: s.value_counts().index[0])
+    return pd.DataFrame({"missing": d.isna().mean(), "distinct": d.nunique(), "min": d.min(), "max": d.max(),
+                         "top": top, "top share": [(d[c] == top[c]).mean() for c in d]}).round(2)
+
+print(profile(fair).to_string())
+print("married before the age of 15:", int((fair["yrs_married"] > fair["age"] - 15).sum()))
+```
+
+```output
+                 missing  distinct   min   max   top  top share
+rate_marriage        0.0         5   1.0   5.0   5.0       0.42
+age                  0.0         6  17.5  42.0  27.0       0.30
+yrs_married          0.0         7   0.5  23.0   2.5       0.32
+children             0.0         6   0.0   5.5   0.0       0.38
+religious            0.0         4   1.0   4.0   3.0       0.38
+educ                 0.0         6   9.0  20.0  14.0       0.36
+occupation           0.0         6   1.0   6.0   3.0       0.44
+occupation_husb      0.0         6   1.0   6.0   4.0       0.32
+affairs              0.0        77   0.0  57.6   0.0       0.68
+married before the age of 15: 275
+```
+
+The profile shows that the ages take only six values. They are the middles of age groups, and 17.5 and 42 stand for "under
+20" and "40 or over". Children are recorded with half a child, since 5.5 stands for "five or more". The last line combines
+two columns. For 275 women the years of marriage exceed the age minus 15. This does not mean that they married as children.
+Both numbers are rounded to the middle of a group, and their difference can be off by several years.
+
+The finding is typical. Most violations are not errors in the narrow sense. They show how the data were produced. Whoever
+knows this will not treat the age in this survey as an exact number.
+
+![Number of respondents for each recorded age and number of children](/figures/data-wrangling-eda/rounded-answers.png)
+*Figure 1. Two columns of the survey of married women. The gaps and the value 5.5 show that the answers were recorded in groups.*
+
+## What to do with violations
+
+There are four possible reactions to a faulty value. It can be **corrected** if the right value is known, for instance from
+the original document or because the total and the quantity determine the price. It can be **set to missing** if it is
+certainly wrong and the truth is unknown. The record can be **removed** if it does not belong to the data, such as the sum
+rows of the World Bank table. Or it can be **kept and marked** with an additional column.
+
+Whichever reaction we choose, it is carried out by a program and never by hand in the file. The raw data remain unchanged,
+the program states the reason for each step, and the number of changed rows is recorded. Otherwise nobody can later explain
+why the cleaned table differs from the original.
+
+Libraries such as pandera [2] provide a language for rules of this kind, including types and distributions. In larger
+organizations the rules are part of an agreement between the supplier and the user of the data, called a **data contract**.
+
+## Summary
+
+A table should be described by the meaning of a row and by a key that identifies it. Rules then state what must hold for
+single values, for the columns of a row, for the whole table, and between tables. Written as a list of conditions, they can
+be applied to every delivery.
+
+Hard rules reveal errors, and soft rules point to unusual records. A profile of each column suggests rules and shows how the
+values were recorded. Corrections are made by a documented program on a copy of the raw data.
+
+## Try it Yourself
+
+```python
+import pandas as pd
+import statsmodels.api as sm
+
+births = sm.datasets.fertility.load_pandas().data.set_index("Country Name")
+values = births[[c for c in births.columns if c.isdigit() and c < "2012"]].astype(float)
+change = values.diff(axis=1).abs()
+largest = change.stack().sort_values(ascending=False).head(6)
+print("largest changes from one year to the next:")
+print(largest.round(2).to_string())
+print("share of missing values by decade:", values.isna().mean().groupby(lambda y: y[:3] + "0s").mean().round(3).to_dict())
+```
+
+```output
+largest changes from one year to the next:
+Country Name
+Romania       1967    1.76
+Malta         1975    0.63
+Kosovo        1992    0.63
+Japan         1966    0.56
+Singapore     1967    0.55
+              1974    0.44
+share of missing values by decade: {'1960s': 0.114, '1970s': 0.113, '1980s': 0.103, '1990s': 0.089, '2000s': 0.071, '2010s': 0.073}
+```
+
+Births per woman change slowly, and a jump within a year is a soft warning. The jump in Romania is real. The country
+prohibited abortion in the autumn of 1966, and the number of births rose sharply in the following year. Look at the whole
+series of another country on the list, and judge whether the jump is an error or has a historical reason.
+
+## Exercise
+
+### 1. Rules for patient data
+
+A table contains the patient number, date of birth, date of admission, date of discharge, temperature in °C and the sex.
+State one hard rule for a single value, one hard rule within a row, one soft rule and one rule across rows.
+
+<details>
+<summary>Solution</summary>
+
+Examples: the temperature lies between 25 and 45 °C (single value). The discharge is not earlier than the admission, and the
+admission not earlier than the birth (within a row). The stay lasts less than 60 days (soft). The stays of one patient do not
+overlap (across rows).
+</details>
+
+### 2. Duplicates and averages
+
+A file with 1,000 different records is loaded a second time by mistake, but only the first 400 records arrive. Their mean is
+50, and the mean of the other 600 is 60. What mean does the combined table give, and what is the correct value?
+
+<details>
+<summary>Solution</summary>
+
+The correct value is $(400 \times 50 + 600 \times 60)/1000 = 56$. With the duplicates it is
+$(800 \times 50 + 600 \times 60)/1400 \approx 54.3$. If all records had been loaded twice, the mean would be right, but the
+standard error would be too small by the factor $\sqrt 2$.
+</details>
+
+### 3. A completeness check
+
+Complete the function, which finds the missing days of each shop between its first and its last entry.
+
+```
+import pandas as pd
+
+def missing_days(d, group, date):
+    gaps = {}
+    for name, part in d.groupby(group):
+        expected = pd.date_range(...)
+        absent = expected.difference(...)
+        if len(absent):
+            gaps[name] = [str(x.date()) for x in absent]
+    return gaps
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import pandas as pd
+
+def missing_days(d, group, date):
+    gaps = {}
+    for name, part in d.groupby(group):
+        expected = pd.date_range(part[date].min(), part[date].max(), freq="D")
+        absent = expected.difference(part[date])
+        if len(absent):
+            gaps[name] = [str(x.date()) for x in absent]
+    return gaps
+
+days = pd.to_datetime(["2024-05-01", "2024-05-02", "2024-05-05", "2024-05-01", "2024-05-02", "2024-05-03"])
+print(missing_days(pd.DataFrame({"shop": ["A", "A", "A", "B", "B", "B"], "day": days}), "shop", "day"))
+```
+
+```output
+{'A': ['2024-05-03', '2024-05-04']}
+```
+
+Shop B might have stopped reporting after 3 May without being noticed by this function. If the end of the period is known, it
+should be used in place of the last entry.
+</details>
+
+### 4. Reconstructing a value
+
+Order 107 has quantity 2, price 15 and total 45. Which of the three values could be wrong? How would you decide, and what
+would you record?
+
+<details>
+<summary>Solution</summary>
+
+Each of the three can be wrong: the quantity may be 3, the price 22.50, or the total 30. Other orders with a price of 15
+speak for the price. Customer B ordered 2 pieces before, which is weak evidence for the quantity. If the amount paid is known
+from the accounts, it decides the question. Without further information the record is marked as inconsistent. A silent
+correction would pretend to a certainty that we do not have.
+</details>
+
+## References
+
+1. K. W. Broman and K. H. Woo, "Data organization in spreadsheets", *The American Statistician* 72 (2018), 2–10,
+   [doi:10.1080/00031305.2017.1375989](https://doi.org/10.1080/00031305.2017.1375989). How to record data so that fewer
+   errors arise. Free.
+2. pandera, [Documentation](https://pandera.readthedocs.io/en/stable/). Rules for data frames as Python code. Free.
+3. C. Chatfield, "The initial examination of data", *Journal of the Royal Statistical Society, Series A* 148 (1985), 214–253,
+   [doi:10.2307/2981969](https://doi.org/10.2307/2981969). Why the first look at the data deserves time, with many examples.
+4. H. Wickham, M. Çetinkaya-Rundel and G. Grolemund, [*R for Data Science*](https://r4ds.hadley.nz/), 2nd ed. The chapters on
+   importing and tidying carry over to Python. Free online.

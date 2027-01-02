@@ -1,0 +1,350 @@
+---
+course: data-wrangling-eda
+chapter: 05-tidy-data
+title: "Tidy Data"
+order: 5
+---
+
+## One table in two shapes
+
+Off the coast of Peru the temperature of the sea has been recorded every month since 1950. The table in statsmodels has one
+row per year and one column per month.
+
+```python
+import pandas as pd
+import statsmodels.api as sm
+
+sea = sm.datasets.elnino.load_pandas().data.astype({"YEAR": int})
+print(sea.iloc[:3, :7])
+print(sea.shape)
+```
+
+```output
+   YEAR    JAN    FEB    MAR    APR    MAY    JUN
+0  1950  23.11  24.20  25.37  23.86  23.03  21.57
+1  1951  24.19  25.28  25.60  25.37  24.79  24.69
+2  1952  24.52  26.21  26.37  24.73  23.71  22.34
+(61, 13)
+```
+
+People read such a table comfortably. They see the seasons along a row and the change over the years down a column. For a
+program it is awkward. Which month was the warmest of all? What is the average of the twelve months before a given date? How
+do we draw the temperature against time? For each of these questions the program needs a column "temperature" and a column
+"date", and neither exists. The months, which are values of a variable, serve as names of columns.
+
+The same data can be written with one row per month.
+
+```python
+months = list(sea.columns[1:])
+long = sea.melt(id_vars="YEAR", value_vars=months, var_name="month", value_name="temp")
+long["date"] = pd.to_datetime(long["YEAR"].astype(str) + long["month"].str.title() + "01", format="%Y%b%d")
+long = long.sort_values("date", ignore_index=True)[["date", "temp"]]
+print(long.head(3))
+print(long.shape)
+print("warmest month:", long.loc[long["temp"].idxmax()].tolist())
+```
+
+```output
+        date   temp
+0 1950-01-01  23.11
+1 1950-02-01  24.20
+2 1950-03-01  25.37
+(732, 2)
+warmest month: [Timestamp('1998-03-01 00:00:00'), np.float64(29.24)]
+```
+
+The function `melt` turns column names into values. The 61 rows with 12 measurements each have become 732 rows with one
+measurement each. The warmest month, March 1998, is now found by a single command. It belongs to one of the strongest El Niño
+events of the century.
+
+![A small table in wide form and the same values in long form](/figures/data-wrangling-eda/tidy-table.png)
+*Figure 1. Two years and three months in wide form (left) and in long form (right). Each coloured cell moves to a row of its own, and the column names become values.*
+
+## The definition
+
+Hadley Wickham calls a table **tidy** if it satisfies three conditions [1].
+
+1. Each variable forms a column.
+2. Each observation forms a row.
+3. Each kind of observation forms its own table.
+
+A **variable** contains all values of one property, such as the temperature or the date. An **observation** contains all
+values measured on the same unit, here on one month. The third condition forbids mixing units. The coordinates of the
+measuring station do not belong in a table of monthly temperatures, where they would be repeated 732 times.
+
+The conditions sound obvious, and yet most tables found in practice violate them. They were made for reading or for manual
+entry. The advantage of the tidy form is uniformity. Selecting is an operation on rows, calculating is an operation on
+columns, and grouping uses the values of a column. Plotting libraries and statistical models expect exactly this form.
+
+## Common violations
+
+Three patterns cover most cases. In the first, **column names are values**, as with the months above. `melt` resolves it.
+
+In the second, **a column contains several variables**. Health statistics often use names such as `m1524` for men aged 15 to 24.
+After melting, the name must be split into its parts.
+
+```python
+cases = pd.DataFrame({"country": ["Kenya", "Peru"], "m1524": [120, 45], "m2534": [180, 60], "f1524": [95, 50], "f2534": [150, 40]})
+tidy = cases.melt(id_vars="country", var_name="code", value_name="cases")
+parts = tidy["code"].str.extract(r"(?P<sex>[mf])(?P<low>\d\d)(?P<high>\d\d)")
+tidy = pd.concat([tidy[["country"]], parts.assign(age=parts["low"] + "-" + parts["high"])[["sex", "age"]], tidy["cases"]], axis=1)
+print(tidy.head(4))
+print(tidy.groupby("sex")["cases"].sum().to_dict())
+```
+
+```output
+  country sex    age  cases
+0   Kenya   m  15-24    120
+1    Peru   m  15-24     45
+2   Kenya   m  25-34    180
+3    Peru   m  25-34     60
+{'f': 335, 'm': 405}
+```
+
+In the third, **an observation is spread over several rows**. Measuring devices often write one line per quantity, with a
+name and a value. Here `pivot` leads to the tidy form, in the opposite direction to `melt`.
+
+```python
+log = pd.DataFrame({"time": ["08:00", "08:00", "09:00", "09:00"], "quantity": ["temp", "humidity"] * 2, "value": [21.5, 40, 23.0, 38]})
+wide = log.pivot(index="time", columns="quantity", values="value").reset_index()
+wide.columns.name = None
+print(wide)
+```
+
+```output
+    time  humidity  temp
+0  08:00      40.0  21.5
+1  09:00      38.0  23.0
+```
+
+Temperature and humidity are different variables of the same observation. They belong in two columns with their own units and
+types.
+
+## Checking a change of shape
+
+Reshaping should neither lose nor invent values. Two checks are cheap. The number of non-missing values must be the same
+before and after, and the inverse operation must restore the original table.
+
+```python
+back = long.assign(YEAR=long["date"].dt.year, month=long["date"].dt.strftime("%b").str.upper())
+back = back.pivot(index="YEAR", columns="month", values="temp")[months]
+print("values:", sea[months].notna().sum().sum(), long["temp"].notna().sum())
+print("restored:", (back.to_numpy() == sea[months].to_numpy()).all())
+```
+
+```output
+values: 732 732
+restored: True
+```
+
+The function `pivot` refuses to work if two rows claim the same cell, because it would not know which value to take. This
+error is valuable. It says that the assumed key does not identify the rows. The related function `pivot_table` resolves the
+conflict by averaging, without any message, and should be used only when an average is wanted.
+
+```python
+double = pd.concat([log, pd.DataFrame({"time": ["09:00"], "quantity": ["temp"], "value": [99.0]})])
+try:
+    double.pivot(index="time", columns="quantity", values="value")
+except ValueError as error:
+    print("pivot:      ", error)
+print("pivot_table:", double.pivot_table(index="time", columns="quantity", values="value")["temp"].to_dict())
+```
+
+```output
+pivot:       Index contains duplicate entries, cannot reshape
+pivot_table: {'08:00': 21.5, '09:00': 61.0}
+```
+
+A faulty reading of 99 °C has turned the temperature at nine o'clock into 61 °C.
+
+## When the wide form is right
+
+The long form is the better form for storage and for most analyses. Some calculations need the wide form. The correlation
+between the temperatures of different months is computed from a table in which every month is a column. For such a question
+the unit of observation is the year, and the twelve months are twelve variables. With respect to *this* question the wide
+table is tidy.
+
+```python
+print(sea[["JAN", "FEB", "JUL", "DEC"]].corr().round(2))
+```
+
+```output
+      JAN   FEB   JUL   DEC
+JAN  1.00  0.83  0.27  0.07
+FEB  0.83  1.00  0.49  0.27
+JUL  0.27  0.49  1.00  0.66
+DEC  0.07  0.27  0.66  1.00
+```
+
+Neighbouring months are strongly correlated, and January and December of the same year hardly at all. Machine-learning models
+require the wide form as well, with one row per case and one column per feature. What counts as an observation is decided by
+the question. A table in long form with a clear key can be turned into whichever form is needed.
+
+**Example 1.** In a study of travel choices 210 persons could choose between plane, train, bus and car. The dataset has four
+rows per person, one for each means of transport with its cost and travel time. To predict the choice from all costs
+together, we need one row per person.
+
+```python
+trips = sm.datasets.modechoice.load_pandas().data.astype(int)
+trips["mode"] = trips["mode"].map({1: "air", 2: "train", 3: "bus", 4: "car"})
+chosen = trips.loc[trips["choice"] == 1].set_index("individual")["mode"]
+features = trips.pivot(index="individual", columns="mode", values=["invc", "invt"])
+features.columns = [f"{a}_{b}" for a, b in features.columns]
+print(features.join(chosen.rename("chosen")).iloc[:3, [0, 1, 4, 5, 8]])
+print("rows:", len(trips), "->", len(features))
+```
+
+```output
+            invc_air  invc_bus  invt_air  invt_bus chosen
+individual
+1                 59        25       100       417    car
+2                 58        25        68       399    car
+3                115        53       125       882    car
+rows: 840 -> 210
+```
+
+The long form remains the right one for questions about the means of transport, such as the average cost of a train journey.
+
+## Summary
+
+In a tidy table each variable is a column, each observation is a row, and each kind of observation has a table of its own.
+This uniform structure makes selection, calculation, grouping and plotting simple operations.
+
+`melt` turns column names into values, and `pivot` spreads the values of a column over several columns. Every change of shape
+should be checked by counting values and by reversing it. What counts as an observation depends on the question, and models
+often require the wide form.
+
+## Try it Yourself
+
+```python
+import pandas as pd
+import statsmodels.api as sm
+
+births = sm.datasets.fertility.load_pandas().data
+years = [c for c in births.columns if c.isdigit()]
+long = births.melt(id_vars="Country Name", value_vars=years, var_name="year", value_name="births").dropna()
+long["year"] = long["year"].astype(int)
+print(len(long), "observations")
+pair = long[long["Country Name"].isin(["Bangladesh", "Germany"]) & long["year"].isin([1960, 1980, 2000, 2011])]
+print(pair.pivot(index="year", columns="Country Name", values="births"))
+print("countries below 2.1 births per woman:", long[long["births"] < 2.1].groupby("year").size().loc[[1960, 1980, 2000, 2011]].to_dict())
+```
+
+```output
+10284 observations
+Country Name  Bangladesh  Germany
+year
+1960               6.725     2.37
+1980               6.356     1.44
+2000               3.120     1.38
+2011               2.240     1.36
+countries below 2.1 births per woman: {1960: 5, 1980: 37, 2000: 72, 2011: 83}
+```
+
+With the long form each question takes one line. Find the year in which the number of births in Bangladesh first fell below
+3, and the country with the largest decrease since 1960.
+
+## Exercise
+
+### 1. Variables and observations
+
+A table lists pupils in rows. Its columns are "name", "maths 2023", "maths 2024", "English 2023" and "English 2024", and the
+cells contain grades. Name the variables and the unit of observation of the tidy form. How many rows does it have for 25
+pupils?
+
+<details>
+<summary>Solution</summary>
+
+The variables are pupil, subject, year and grade. An observation is the grade of one pupil in one subject and year. There are
+$25 \times 2 \times 2 = 100$ rows. If grades in maths and English are to be compared pupil by pupil, a form with two columns
+"maths" and "English" and 50 rows is also reasonable.
+</details>
+
+### 2. Predicting the shape
+
+A wide table has 30 rows, 2 identifying columns and 12 value columns, of which 10% of the cells are empty. What is the shape
+of the melted table, and how many rows remain after removing the missing values?
+
+<details>
+<summary>Solution</summary>
+
+There are $30 \times 12 = 360$ rows and $2 + 2 = 4$ columns. Without the missing values 324 rows remain. Before deleting them
+we should consider whether an absent value carries information.
+</details>
+
+### 3. Two quantities at once
+
+The columns `sales_q1, sales_q2, cost_q1, cost_q2` contain two variables in four columns. Complete the function that returns
+one row per shop and quarter with the columns `sales` and `cost`.
+
+```
+import pandas as pd
+
+def to_quarters(d):
+    long = d.melt(id_vars="shop")
+    long[["what", "quarter"]] = ...
+    return long.pivot(index=..., columns=..., values="value").reset_index()
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import pandas as pd
+
+def to_quarters(d):
+    long = d.melt(id_vars="shop")
+    long[["what", "quarter"]] = long["variable"].str.split("_", expand=True)
+    return long.pivot(index=["shop", "quarter"], columns="what", values="value").reset_index()
+
+d = pd.DataFrame({"shop": ["A", "B"], "sales_q1": [10, 20], "sales_q2": [12, 18], "cost_q1": [7, 15], "cost_q2": [8, 16]})
+print(to_quarters(d).to_string(index=False))
+```
+
+```output
+shop quarter  cost  sales
+   A      q1     7     10
+   A      q2     8     12
+   B      q1    15     20
+   B      q2    16     18
+```
+
+First everything becomes long, then the variable that separates sales from cost is spread again. The function
+`pd.wide_to_long` does the same in one step.
+</details>
+
+### 4. An El Niño index
+
+The **anomaly** of a month is its temperature minus the average of the same calendar month over all years. Compute it from
+the long table, and find the five years with the largest average anomaly.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import pandas as pd
+import statsmodels.api as sm
+
+sea = sm.datasets.elnino.load_pandas().data.astype({"YEAR": int})
+long = sea.melt(id_vars="YEAR", var_name="month", value_name="temp")
+long["anomaly"] = long["temp"] - long.groupby("month")["temp"].transform("mean")
+print(long.groupby("YEAR")["anomaly"].mean().nlargest(5).round(2).to_dict())
+```
+
+```output
+{1997: 2.69, 1983: 2.61, 1998: 1.92, 1972: 1.53, 1987: 1.35}
+```
+
+The function `transform` returns the monthly average for each row, so that the seasons are removed. The years found are years
+of known El Niño events, with 1983 and 1997 at the top.
+</details>
+
+## References
+
+1. H. Wickham, "Tidy data", *Journal of Statistical Software* 59 (2014), no. 10,
+   [doi:10.18637/jss.v059.i10](https://doi.org/10.18637/jss.v059.i10). The definition and the common violations, with
+   examples. Free.
+2. pandas User Guide, [Reshaping and pivot tables](https://pandas.pydata.org/docs/user_guide/reshaping.html). `melt`,
+   `pivot`, `stack` and `wide_to_long` with diagrams. Free.
+3. H. Wickham, M. Çetinkaya-Rundel and G. Grolemund, [*R for Data Science*](https://r4ds.hadley.nz/), 2nd ed., chapter "Data
+   tidying". The same ideas with many exercises. Free online.

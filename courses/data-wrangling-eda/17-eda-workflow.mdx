@@ -1,0 +1,369 @@
+---
+course: data-wrangling-eda
+chapter: 17-eda-workflow
+title: "An Exploration from Question to Report"
+order: 17
+---
+
+## Exploring and confirming
+
+The methods of the last chapters can be applied in any order, and a dataset with 30 columns offers hundreds of pictures.
+Without a plan we drift from plot to plot and remember only the most striking one. John Tukey, who coined the term
+exploratory data analysis, described science as an alternation of two kinds of work [1]. In **exploration** we look for
+questions and ideas in the data. In **confirmation** we test a precise question that was fixed beforehand, with data that did
+not suggest it. Both are needed, and they must be kept apart.
+
+This chapter follows one exploration from beginning to end. The data describe 303 unified school districts in California in 1998.
+They contain the numbers of ninth-graders above and below the national median in mathematics, together with information about
+the pupils and the schools.
+
+## The question and the unit
+
+Before the first plot we write down three sentences. What do we want to know? What does one row stand for? Which decision or
+statement should result?
+
+Here the question is which features of a district go together with good results in mathematics. One row is a district and not
+a pupil. Statements about single pupils are therefore out of reach (Chapter 15, aggregation). The target variable is the
+share of pupils above the median.
+
+```python
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+
+raw = sm.datasets.star98.load_pandas().data
+d = raw[["NABOVE", "NBELOW", "LOWINC", "PERMINTE", "AVYRSEXP", "AVSALK", "PERSPENK", "PTRATIO", "PCTYRRND"]].rename(columns={
+    "LOWINC": "low_income", "PERMINTE": "minority_teachers", "AVYRSEXP": "experience", "AVSALK": "salary",
+    "PERSPENK": "spending", "PTRATIO": "pupils_per_teacher", "PCTYRRND": "year_round"})
+d["pupils"] = d["NABOVE"] + d["NBELOW"]
+d["share"] = 100 * d["NABOVE"] / d["pupils"]
+d = d.drop(columns=["NABOVE", "NBELOW"])
+table = d.describe().T[["min", "25%", "50%", "75%", "max"]].round(1)
+table["missing"], table["zeros"] = d.isna().sum(), (d == 0).sum()
+print(table.to_string())
+```
+
+```output
+                     min    25%    50%     75%      max  missing  zeros
+low_income           0.0   26.7   40.2    55.5     92.3        0      2
+minority_teachers    0.0    6.3   11.1    19.2     80.2        0      3
+experience           8.4   13.0   14.4    15.5     20.5        0      0
+salary              39.7   55.3   58.9    62.2     80.6        0      0
+spending             2.9    3.9    4.2     4.5      6.9        0      0
+pupils_per_teacher  14.3   21.1   22.5    24.1     28.2        0      0
+year_round           0.0    0.0    0.0    12.3    100.0        0    197
+pupils              33.0  187.5  445.0  1020.0  38852.0        0      0
+share                7.6   29.1   43.2    55.2     92.8        0      0
+```
+
+## Plausibility
+
+The first table is read line by line, with the checks of Chapter 4 in mind. No value is missing. The ratios of pupils to
+teachers lie between 14 and 28, and salaries between 40 and 81 thousand dollars. Both are plausible. More than half of the
+districts have no school that is open all year, so `year_round` is a mixture of zeros and positive values.
+
+The number of pupils ranges from a few dozen to almost 39,000. The largest district is Los Angeles, by far. This could matter
+for the target variable. In a small district the share of good pupils fluctuates by chance, and we might find the extreme
+shares there.
+
+```python
+small = d["pupils"] < 100
+print("districts with fewer than 100 pupils:", small.sum())
+print(f"spread of the share: small {d['share'][small].std():.1f}, others {d['share'][~small].std():.1f}")
+big = d["pupils"].idxmax()
+print(f"largest district: {d.loc[big, 'pupils']:,.0f} pupils of {d['pupils'].sum():,.0f} in total, share {d.loc[big, 'share']:.0f}%")
+print(f"average of the districts {d['share'].mean():.1f}%, average over pupils {(d['share'] * d['pupils']).sum() / d['pupils'].sum():.1f}%")
+```
+
+```output
+districts with fewer than 100 pupils: 29
+spread of the share: small 18.0, others 18.4
+largest district: 38,852 pupils of 267,611 in total, share 24%
+average of the districts 43.7%, average over pupils 40.5%
+```
+
+The suspicion is not confirmed. The shares of the small districts are spread no more widely than the others, so the real
+differences between districts must be much larger than the fluctuations by chance.
+
+The two averages in the last line answer different questions. The first describes the typical district. The second describes
+the typical pupil and is pulled down by Los Angeles. Since our question concerns districts, we use the first.
+
+## The target and each candidate
+
+Next comes the distribution of the target, and then its relation to each of the other variables. A rank correlation gives a
+first order, and the scatter plots of the strongest candidates follow.
+
+```python
+inputs = [c for c in d.columns if c != "share"]
+overview = pd.DataFrame({"with share": d[inputs].corrwith(d["share"], method="spearman"),
+                         "with low income": d[inputs].corrwith(d["low_income"], method="spearman")})
+print(overview.sort_values("with share", key=abs, ascending=False).round(2).to_string())
+```
+
+```output
+                    with share  with low income
+low_income               -0.82             1.00
+minority_teachers        -0.51             0.46
+experience                0.29            -0.27
+year_round               -0.26             0.21
+pupils_per_teacher       -0.15             0.07
+spending                  0.11            -0.01
+pupils                    0.04            -0.09
+salary                    0.03            -0.06
+```
+
+![Share of pupils above the median against the share of low-income pupils](/figures/data-wrangling-eda/schools-income.png)
+*Figure 1. Each point is a school district. The share of pupils above the national median falls steadily with the share of pupils from families with low income.*
+
+The share of pupils from poor families is by far the strongest candidate. The relation in the figure is nearly linear,
+without separate groups. The share of teachers from minorities comes next, and it is also related to poverty. The other
+variables are only weakly related to the results. This suggests the next question, namely which of these relations remain
+when districts with similar poverty are compared.
+
+## A third variable
+
+We divide the districts into four groups of equal size by the share of poor pupils and compute the rank correlations within
+each group.
+
+```python
+group = pd.qcut(d["low_income"], 4, labels=["lowest", "second", "third", "highest"])
+others = ["minority_teachers", "year_round", "salary", "experience", "pupils_per_teacher", "spending"]
+within = pd.DataFrame({g: d[group == g][others].corrwith(d["share"][group == g], method="spearman")
+                       for g in group.cat.categories})
+within["all"] = d[others].corrwith(d["share"], method="spearman")
+print(within.round(2).to_string())
+print("half-width of a 95% interval with 76 districts: about", round(1.96 / 73**0.5, 2))
+```
+
+```output
+                    lowest  second  third  highest   all
+minority_teachers    -0.08   -0.28  -0.45    -0.28 -0.51
+year_round           -0.13   -0.25  -0.08    -0.01 -0.26
+salary                0.19   -0.23   0.07    -0.06  0.03
+experience            0.29   -0.03   0.21     0.17  0.29
+pupils_per_teacher   -0.15   -0.16  -0.09    -0.17 -0.15
+spending              0.29   -0.05   0.21     0.21  0.11
+half-width of a 95% interval with 76 districts: about 0.23
+```
+
+The share of teachers from minorities and the share of schools open all year had negative correlations with the results.
+Within groups of similar poverty almost all of these values are closer to zero. A good part of the first relation reflects
+where such teachers and schools are found. Spending moves in the opposite direction. Over all districts it seemed almost
+unrelated to the results, and in three of the four groups it has a positive correlation between $0.2$ and $0.3$. Values up to
+about $0.23$ are compatible with chance in groups of this size.
+
+What we can say after this step is modest and clear. Poverty accounts for a large part of the differences between districts.
+A relation with spending and with the experience of the teachers is worth further study. Whether more spending *causes*
+better results cannot be seen from such a table, since districts that spend more differ in many respects.
+
+## The garden of forking paths
+
+In the course of this analysis we made many choices: the grouping, the rank correlation, the unit of the average, the list of
+variables. With other data we might have chosen differently. Gelman and Loken call this the **garden of forking paths** [2].
+Even if only a single test is reported, its p-value is not valid if the test was chosen after looking at the data. The
+following simulation shows the size of the effect with data that contain no relation at all.
+
+```python
+from scipy import stats
+
+rng = np.random.default_rng(0)
+fixed, flexible = 0, 0
+for _ in range(1000):
+    x = rng.normal(size=200); y = rng.normal(size=200)
+    woman = rng.random(200) < 0.5; old = rng.random(200) < 0.5
+    paths = [np.ones(200, bool), woman, ~woman, old, ~old]
+    p = [stats.pearsonr(x[s], y[s]).pvalue for s in paths]
+    p.append(stats.spearmanr(x, y).pvalue)
+    keep = np.abs(x) < 2
+    p.append(stats.pearsonr(x[keep], y[keep]).pvalue)
+    fixed += p[0] < 0.05
+    flexible += min(p) < 0.05
+print(f"planned analysis significant in {fixed / 1000:.1%}, the best of seven reasonable analyses in {flexible / 1000:.1%}")
+```
+
+```output
+planned analysis significant in 5.0%, the best of seven reasonable analyses in 18.8%
+```
+
+Each of the seven analyses is reasonable: all persons, women, men, the old, the young, ranks in place of values, and the data
+without extreme values. Whoever reports only the most favourable one finds a "significant" relation in about one of five
+datasets without any relation.
+
+## Holding back data
+
+The simplest protection is to set a part of the data aside before the exploration. In the larger part we search freely. At
+the end we write down a few precise statements and test them once on the part that was held back. Because these data did not
+influence the choice of the statements, the p-values are valid.
+
+```python
+rng = np.random.default_rng(1)
+order = rng.permutation(len(d))
+explore, confirm = d.iloc[order[:200]], d.iloc[order[200:]]
+
+def partial_rank(t, v, control):
+    r = t.rank()
+    Z = np.c_[np.ones(len(r)), r[control]]
+    resid = lambda c: r[c] - Z @ np.linalg.lstsq(Z, r[c].to_numpy(), rcond=None)[0]
+    return stats.pearsonr(resid(v), resid("share"))
+
+for v in others:
+    e, c = partial_rank(explore, v, "low_income"), partial_rank(confirm, v, "low_income")
+    note = f"confirmation {c.statistic:5.2f} (p = {c.pvalue:.3f})" if e.pvalue < 0.01 else "not followed up"
+    print(f"{v:<19} exploration {e.statistic:5.2f} (p = {e.pvalue:.3f})   {note}")
+```
+
+```output
+minority_teachers   exploration -0.27 (p = 0.000)   confirmation -0.20 (p = 0.042)
+year_round          exploration -0.15 (p = 0.035)   not followed up
+salary              exploration -0.11 (p = 0.130)   not followed up
+experience          exploration  0.08 (p = 0.276)   not followed up
+pupils_per_teacher  exploration -0.17 (p = 0.015)   not followed up
+spending            exploration  0.11 (p = 0.122)   not followed up
+```
+
+The function compares the ranks after removing the linear influence of poverty from both (Chapter 15, exercise 3). Only the
+variables that looked promising in the exploration are tested a second time. Here one variable passed the first stage, and
+its relation is found again in the second part, although it is weaker there. An effect that is found in both parts deserves
+confidence. If the dataset is too small for a division, the results are presented as hypotheses and the number of analyses is
+stated.
+
+In this example we have already seen all the data in the earlier sections, so the division comes too late for a strict test.
+In a real project it is the first step after loading. For predictive modelling the same rule holds. The test set is set aside
+before any plot is drawn.
+
+## The report
+
+An exploration ends with a text, not with a notebook full of pictures. A useful report fits on two pages and has a fixed
+order. It begins with the question and the answer. Then follow the data with their origin, the meaning of a row and the
+number of cases, the problems found and how they were treated. Three to five findings come next, each with one figure and one
+number with its uncertainty. The report closes with what the data cannot answer and with the next steps.
+
+A figure in a report differs from one in an exploration. The working plots are made quickly and for ourselves. A figure for
+others has a title or caption that states its message, labelled axes with units, and no more than one message.
+
+It is also useful to keep a log during the work, with one line for each step and each decision. "Removed 4 aggregate rows"
+and "spending looks interesting, checked within income groups" are typical entries. After two weeks the log is the only way
+to answer the question why a row is missing.
+
+## Summary
+
+An exploration starts with a question, the meaning of a row and a check of plausibility. It proceeds from single variables to
+the target, to pairs and to third variables, and it ends with a short report. In the school data the share of poor pupils is
+the dominant variable, and several other relations shrink when districts of similar poverty are compared.
+
+Findings from an exploration are hypotheses. The freedom of choice makes p-values too small. A part of the data that was held
+back at the beginning allows an honest test at the end.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import statsmodels.api as sm
+
+visits = sm.datasets.randhie.load_pandas().data
+visits["any"] = visits["mdvis"] > 0
+names = {"lncoins": "log of coinsurance", "physlm": "physical limitation", "disea": "chronic diseases", "hlthp": "poor health"}
+for column, text in names.items():
+    v = visits[column]
+    high, low = visits[v > v.median()], visits[v <= v.median()]
+    print(f"{text:<20} above median: n = {len(high):>5}, visits {high['mdvis'].mean():.2f}, any visit {high['any'].mean():.0%};"
+          f"  others: {low['mdvis'].mean():.2f}, {low['any'].mean():.0%}")
+```
+
+```output
+log of coinsurance   above median: n =  9193, visits 2.55, any visit 65%;  others: 3.12, 72%
+physical limitation  above median: n =  3439, visits 4.22, any visit 74%;  others: 2.58, 68%
+chronic diseases     above median: n =  8323, visits 3.78, any visit 78%;  others: 2.22, 62%
+poor health          above median: n =   302, visits 5.79, any visit 77%;  others: 2.82, 69%
+```
+
+The insurance experiment assigned the families at random to plans in which they paid a part of the costs themselves. Write
+down a question, explore the data, and write a report of ten sentences. For which of the four variables is a causal statement
+justified?
+
+## Exercise
+
+### 1. Exploration or confirmation?
+
+Classify: (a) A team plots 40 features against sales and finds that umbrellas sell better on Tuesdays. (b) A hospital tests
+whether a new dressing shortens the healing time, as stated in the protocol. (c) A company tests in March whether the Tuesday
+effect found in February exists.
+
+<details>
+<summary>Solution</summary>
+
+(a) Exploration. The finding was selected from many. (b) Confirmation. (c) Confirmation with new data of a hypothesis that
+came from an exploration. This is the usual way from an idea to a reliable statement.
+</details>
+
+### 2. The number of paths
+
+An analyst can choose between two definitions of the target, three ways to treat outliers and four subgroups. How many
+analyses are possible? If they were independent and there were no effect, how likely is at least one p-value below 0.05?
+
+<details>
+<summary>Solution</summary>
+
+There are $2 \times 3 \times 4 = 24$ analyses. With independence the probability is $1 - 0.95^{24} \approx 0.71$. In reality
+the analyses use the same data and are related, so the probability is lower, but far above 5%.
+</details>
+
+### 3. Small units at both ends
+
+Districts with few pupils appear among the best and among the worst. Complete the function that gives each district a limit
+within which its share would lie in 95% of cases, if its true share were equal to the overall one.
+
+```
+import numpy as np
+
+def funnel_limits(n, p):
+    """Limits in percent for groups of size n and overall share p (between 0 and 1)."""
+    se = ...
+    return 100 * (p - 1.96 * se), 100 * (p + 1.96 * se)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import statsmodels.api as sm
+
+def funnel_limits(n, p):
+    """Limits in percent for groups of size n and overall share p (between 0 and 1)."""
+    se = np.sqrt(p * (1 - p) / n)
+    return 100 * (p - 1.96 * se), 100 * (p + 1.96 * se)
+
+s = sm.datasets.star98.load_pandas().data
+n = s["NABOVE"] + s["NBELOW"]
+share = 100 * s["NABOVE"] / n
+low, high = funnel_limits(n, s["NABOVE"].sum() / n.sum())
+outside = (share < low) | (share > high)
+print(f"outside the limits: {outside.mean():.0%} of all districts, {outside[n < 100].mean():.0%} of those with fewer than 100 pupils")
+```
+
+```output
+outside the limits: 79% of all districts, 41% of those with fewer than 100 pupils
+```
+
+Most districts lie outside the limits, so the differences are far larger than chance. For the small districts the limits are
+wide, and a deviation of 10 percentage points is not remarkable.
+</details>
+
+### 4. A plan for your own data
+
+Choose a dataset that you know. Write down the question, the unit of a row, five checks of plausibility, and the three
+relations that you would examine first. State for each relation which third variable might produce it. Do this before you
+open the file.
+
+## References
+
+1. J. W. Tukey, "We need both exploratory and confirmatory", *The American Statistician* 34 (1980), 23–25,
+   [doi:10.1080/00031305.1980.10482706](https://doi.org/10.1080/00031305.1980.10482706). Three pages on the relation of the
+   two kinds of work.
+2. A. Gelman and E. Loken, "The statistical crisis in science", *American Scientist* 102 (2014), 460–465,
+   [doi:10.1511/2014.111.460](https://doi.org/10.1511/2014.111.460). The garden of forking paths, with examples.
+3. R. D. Peng and E. Matsui, [*The Art of Data Science*](https://bookdown.org/rdpeng/artofdatascience/). Questions,
+   exploration, and communication of results. Free online.
+4. C. Chatfield, "The initial examination of data", *Journal of the Royal Statistical Society, Series A* 148 (1985), 214–253,
+   [doi:10.2307/2981969](https://doi.org/10.2307/2981969). Practical advice with a discussion by many statisticians.

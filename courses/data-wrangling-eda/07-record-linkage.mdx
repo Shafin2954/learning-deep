@@ -1,0 +1,349 @@
+---
+course: data-wrangling-eda
+chapter: 07-record-linkage
+title: "Matching Records Without a Key"
+order: 7
+---
+
+## The same company four times
+
+A list of suppliers contains the entries "Müller GmbH", "MUELLER GMBH", "Muller G.m.b.H." and "Müller GmbH " with additional
+spaces. A person sees one company. A join on the name sees four. Whenever names, addresses or titles have been typed by hand,
+the task arises to find the records that refer to the same object. It is called **record linkage**, or **deduplication** if
+the records are in a single table.
+
+The task has three parts. We remove differences that carry no meaning, we measure how similar the remaining texts are, and we
+decide from which similarity on two records count as the same.
+
+## Normalization
+
+The first part removes more problems than all refined methods together. Typical steps are the conversion to lower case, the
+removal of punctuation and repeated spaces, and the unification of abbreviations such as "St." and "Street".
+
+One step is easily forgotten. In Unicode many characters can be written in several ways. The letter é exists as a single
+character, and also as the letter e followed by a combining accent. Both look the same on the screen and are different for
+the computer. The Bengali letter ড় likewise exists in two forms. The function `unicodedata.normalize` converts all texts to
+a common form.
+
+```python
+import re
+import unicodedata
+
+one, two = "Caf\u00e9", "Cafe\u0301"
+print(one, two, one == two, [len(one), len(two)])
+print("after NFC:", unicodedata.normalize("NFC", one) == unicodedata.normalize("NFC", two))
+print("Bengali letter:", "\u09dc" == "\u09a1\u09bc", unicodedata.normalize("NFC", "\u09dc") == unicodedata.normalize("NFC", "\u09a1\u09bc"))
+
+def normalize(name):
+    name = unicodedata.normalize("NFKD", name.casefold())
+    name = "".join(c for c in name if not unicodedata.combining(c))      # drop accents
+    name = re.sub(r"[.'’]", "", name)                                    # g.m.b.h. -> gmbh
+    return re.sub(r"[^a-z0-9]+", " ", name).strip()
+
+names = ["Müller GmbH", "MUELLER GMBH", "Muller G.m.b.H.", "Müller  GmbH "]
+print([normalize(n) for n in names])
+```
+
+```output
+Café Café False [4, 5]
+after NFC: True
+Bengali letter: False True
+['muller gmbh', 'mueller gmbh', 'muller gmbh', 'muller gmbh']
+```
+
+Three of the four names now agree. The spelling "ue" for "ü" is a German rule that the program does not know. We could add
+it, but then "Samuel" would suffer. Every rule of normalization loses some information and can merge different objects. The
+function above is also made for the Latin alphabet only. Its last line keeps the letters a to z and the digits, so a name in
+Bengali script would vanish completely. Every script needs rules of its own.
+
+## Edit distance
+
+Typing errors remain. Their number can be measured by the **edit distance** or **Levenshtein distance**. It is the smallest
+number of operations that change one word into the other, where an operation inserts, deletes or replaces one character.
+
+**Example 1.** "Meier" becomes "Mayer" by replacing e with a and i with y. The distance is 2. From "Mayer" to "Mayr" one
+deletion suffices, and the distance is 1.
+
+The distance is computed from the distances of shorter words. Let $D_{ij}$ be the distance between the first $i$ characters
+of the word $a$ and the first $j$ characters of $b$. The last characters are either matched with each other, or one of them
+was deleted or inserted. Hence
+
+$$
+D_{ij} = \min
+\begin{cases}
+D_{i-1,\,j-1} + [a_i \ne b_j] & \text{match or replace,} \\
+D_{i-1,\,j} + 1 & \text{delete } a_i, \\
+D_{i,\,j-1} + 1 & \text{insert } b_j ,
+\end{cases} \tag{1}
+$$
+
+where $[a_i \ne b_j]$ is 1 if the characters differ and 0 otherwise. The borders are $D_{i0} = i$ and $D_{0j} = j$, since a
+word of length $i$ is reached from the empty word by $i$ insertions. The table is filled row by row, and the answer stands in
+the last corner.
+
+![Table of edit distances for the words meier and mayer with the optimal path](/figures/data-wrangling-eda/edit-distance.png)
+*Figure 1. The table of formula (1) for "meier" and "mayer". The marked path uses two replacements.*
+
+```python
+def edit_distance(a, b):
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        previous, row[0] = row[0], i
+        for j, y in enumerate(b, 1):
+            previous, row[j] = row[j], min(previous + (x != y), row[j] + 1, row[j - 1] + 1)
+    return row[-1]
+
+for a, b in (("meier", "mayer"), ("mayer", "mayr"), ("anna smith", "smith anna")):
+    print(f"{a:<11} {b:<11} {edit_distance(a, b)}")
+```
+
+```output
+meier       mayer       2
+mayer       mayr        1
+anna smith  smith anna  10
+```
+
+The last pair shows a limit. Exchanging two words costs many operations, although the names are the same for a human reader.
+
+## Comparing sets of pieces
+
+A second family of measures ignores the order. We cut each text into pieces, such as words or groups of three consecutive
+characters called **trigrams**, and compare the sets of pieces. The **Jaccard similarity** of two sets is the number of
+common elements divided by the number of elements in either of them,
+
+$$
+J(A, B) = \frac{|A \cap B|}{|A \cup B|} . \tag{2}
+$$
+
+It is 1 for equal sets and 0 for sets without a common element.
+
+```python
+def trigrams(s):
+    s = f" {s} "                                             # mark the beginning and the end
+    return {s[i:i + 3] for i in range(len(s) - 2)}
+
+def jaccard(a, b):
+    A, B = trigrams(a), trigrams(b)
+    return len(A & B) / len(A | B)
+
+for a, b in (("meier", "mayer"), ("anna smith", "smith anna"), ("anna smith", "anna smyth"), ("anna smith", "john brown")):
+    print(f"{a:<11} {b:<11} distance {edit_distance(a, b):>2}, trigram similarity {jaccard(a, b):.2f}")
+```
+
+```output
+meier       mayer       distance  2, trigram similarity 0.11
+anna smith  smith anna  distance 10, trigram similarity 0.82
+anna smith  anna smyth  distance  1, trigram similarity 0.54
+anna smith  john brown  distance  9, trigram similarity 0.00
+```
+
+The exchanged names are now recognized as very similar. For short words with one typing error the edit distance is the better
+measure, because a single wrong character destroys three trigrams. Practical systems compute several measures and compare
+first name, last name, date of birth and address separately.
+
+## Not comparing everything
+
+Two lists with 100,000 names each allow $10^{10}$ pairs. Comparing all of them would take days. **Blocking** restricts the
+comparison to pairs that agree in a simple property, for instance in the postal code or the first letter of the name. If the
+records are spread evenly over 500 blocks, the number of comparisons falls by the factor 500.
+
+The price is that a pair in different blocks is never found. An error in the postal code would hide a match. The remedy is to
+run the search several times with different properties and to unite the results. A pair is lost only if every one of them
+fails.
+
+## Choosing the threshold
+
+The last step turns similarities into decisions. With a low threshold different persons are merged, and with a high one true
+matches are missed. We measure both with a sample of pairs that were judged by hand. The **precision** is the share of true
+matches among the pairs that we declare as matches. The **recall** is the share of all true matches that we find.
+
+The following program creates a list of names, adds a damaged copy of each, and tries several thresholds.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+first = "anna maria john peter laura david sofia marco elena james nina paul".split()
+last = "smith schmidt brown braun rossi russo miller moller garcia garland jones johnson".split()
+clean = [f"{f} {l}" for f in first for l in last]
+
+def damage(s):
+    for _ in range(rng.integers(0, 3)):                      # up to two typing errors
+        k = rng.integers(len(s))
+        s = s[:k] + rng.choice(list("aeinrst")) + s[k + rng.integers(0, 2):]
+    return s
+
+dirty = [damage(s) for s in clean]
+distance = np.array([[edit_distance(a, b) for b in clean] for a in dirty])
+truth = np.eye(len(clean), dtype=bool)
+print("accepted distance   precision   recall")
+for limit in range(5):
+    found = distance <= limit
+    print(f"{'<= ' + str(limit):>17}   {truth[found].mean():9.2f}   {found[truth].mean():6.2f}")
+best = distance.argmin(axis=1)
+print("nearest name is the right one:", round((best == np.arange(len(clean))).mean(), 2))
+```
+
+```output
+accepted distance   precision   recall
+             <= 0        1.00     0.28
+             <= 1        0.92     0.67
+             <= 2        0.76     1.00
+             <= 3        0.45     1.00
+             <= 4        0.18     1.00
+nearest name is the right one: 0.99
+```
+
+Accepting a distance of up to 1 finds two thirds of the matches, and about one accepted pair in twelve is wrong, for instance
+a "miller" linked with a "moller". At a distance of 2 all matches are found, but a quarter of the accepted pairs are wrong.
+If we know that every record has exactly one partner, it is better to take the nearest one than to use a fixed threshold.
+
+Agreement on a rare name says more than agreement on a common one, and agreement on the date of birth more than on the sex.
+The theory of Fellegi and Sunter makes this precise [1]. Each field receives the weight
+
+$$
+w = \log_2 \frac{P(\text{fields agree} \mid \text{same person})}{P(\text{fields agree} \mid \text{different persons})} , \tag{3}
+$$
+
+and the weights of all fields are added. This is Bayes' theorem in the form of odds (Probability & Statistics, Chapter 3).
+For the sex the quotient is about $0.99/0.5$ and the weight 1. For the date of birth it is about $0.97/0.00005$, which gives
+a weight of 14. The sum is compared with two limits. Pairs above the upper one are accepted, those below the lower one
+rejected, and those in between are examined by hand.
+
+## Using the result
+
+Linked records should never be overwritten. We store a table with the numbers of both records, the similarity and the
+decision, so that a wrong link can be undone. The effect of errors should be considered as well. A wrong link gives one
+patient the illnesses of another. A missed link makes one customer appear as two. Which error is worse depends on the
+application and determines the threshold.
+
+## Summary
+
+Records without a common key are matched in three steps. Normalization removes differences in case, spacing, punctuation and
+Unicode form. A similarity measure, such as the edit distance or the overlap of trigrams, compares what remains. A threshold
+chosen with a judged sample decides.
+
+Blocking reduces the number of comparisons at the risk of missing pairs. Fields that rarely agree by chance deserve a larger
+weight. The links are stored separately, together with the degree of similarity.
+
+## Try it Yourself
+
+```python
+import difflib
+
+catalogue = ["Samsung Galaxy S24 128GB black", "Samsung Galaxy S24 Ultra 256GB", "Apple iPhone 15 128GB black",
+             "Apple iPhone 15 Pro 256GB", "Google Pixel 8 128GB"]
+queries = ["galaxy s24 black samsung 128 gb", "iphone 15pro 256gb", "pixel8 google", "nokia 3310"]
+
+def pieces(s):
+    s = "".join(c for c in s.lower() if c.isalnum())
+    return {s[i:i + 3] for i in range(len(s) - 2)}
+
+for q in queries:
+    scores = [len(pieces(q) & pieces(c)) / len(pieces(q) | pieces(c)) for c in catalogue]
+    k = max(range(len(scores)), key=scores.__getitem__)
+    ratio = difflib.SequenceMatcher(None, q, catalogue[k].lower()).ratio()
+    print(f"{q:<32} -> {catalogue[k]:<31} trigrams {scores[k]:.2f}, difflib {ratio:.2f}")
+```
+
+```output
+galaxy s24 black samsung 128 gb  -> Samsung Galaxy S24 128GB black  trigrams 0.60, difflib 0.52
+iphone 15pro 256gb               -> Apple iPhone 15 Pro 256GB       trigrams 0.74, difflib 0.84
+pixel8 google                    -> Google Pixel 8 128GB            trigrams 0.47, difflib 0.36
+nokia 3310                       -> Samsung Galaxy S24 128GB black  trigrams 0.00, difflib 0.10
+```
+
+Every query receives an answer, even the telephone that is not in the catalogue. Choose a threshold that rejects it and keeps
+the others, and test it with queries of your own.
+
+## Exercise
+
+### 1. Distances by hand
+
+Find the edit distances between (a) "kitten" and "sitting", (b) "data" and "date", (c) "abc" and the empty word.
+
+<details>
+<summary>Solution</summary>
+
+(a) 3: replace k by s, replace e by i, append g. (b) 1. (c) 3, by three deletions.
+</details>
+
+### 2. The cost of blocking
+
+Two lists of 20,000 records each are to be compared, and 100,000 comparisons are possible per second. How long does the full
+comparison take? How long does it take with blocking by 400 equally large regions? What share of the matches is lost if 3% of
+the regions are recorded wrongly in one of the lists?
+
+<details>
+<summary>Solution</summary>
+
+There are $4 \times 10^8$ pairs, which take 4,000 seconds or 67 minutes. With blocking each region has
+$50 \times 50 = 2{,}500$ pairs, in total $10^6$, and the work is done in 10 seconds. About 3% of the matches are lost. A
+second run with a different property, which fails independently in 3% of the cases, would reduce the loss to about 0.1%.
+</details>
+
+### 3. Transposed letters
+
+Typing errors often exchange two neighbouring letters. The edit distance counts this as 2. Complete the version in which an
+exchange costs 1.
+
+*Hint.* The additional case compares the last two characters of both words crosswise.
+
+```
+def damerau(a, b):
+    D = [[i + j if i * j == 0 else 0 for j in range(len(b) + 1)] for i in range(len(a) + 1)]
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            D[i][j] = min(D[i-1][j-1] + (a[i-1] != b[j-1]), D[i-1][j] + 1, D[i][j-1] + 1)
+            if i > 1 and j > 1 and ...:
+                D[i][j] = min(D[i][j], ...)
+    return D[-1][-1]
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+def damerau(a, b):
+    D = [[i + j if i * j == 0 else 0 for j in range(len(b) + 1)] for i in range(len(a) + 1)]
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            D[i][j] = min(D[i-1][j-1] + (a[i-1] != b[j-1]), D[i-1][j] + 1, D[i][j-1] + 1)
+            if i > 1 and j > 1 and a[i-1] == b[j-2] and a[i-2] == b[j-1]:
+                D[i][j] = min(D[i][j], D[i-2][j-2] + 1)
+    return D[-1][-1]
+
+print(damerau("simth", "smith"), damerau("meier", "mayer"), damerau("kitten", "sitting"))
+```
+
+```output
+1 2 3
+```
+</details>
+
+### 4. Weights
+
+In a file the last names agree in 95% of the true matches. The name "Smith" belongs to 1% of all persons and the name
+"Zabrowski" to 0.001%. Compute the weight (3) for agreement on each name. What follows for a procedure that uses the same
+weight for all names?
+
+<details>
+<summary>Solution</summary>
+
+For Smith the chance that a different person has the same name is $0.01$, and the weight is $\log_2(0.95/0.01) \approx 6.6$.
+For Zabrowski it is $\log_2(0.95/0.00001) \approx 16.5$. A common weight overestimates the evidence for frequent names and
+underestimates it for rare ones. It produces wrong links for persons called Smith and misses matches for persons with rare
+names.
+</details>
+
+## References
+
+1. I. P. Fellegi and A. B. Sunter, "A theory for record linkage", *Journal of the American Statistical Association* 64
+   (1969), 1183–1210, [doi:10.1080/01621459.1969.10501049](https://doi.org/10.1080/01621459.1969.10501049). The weights (3)
+   and the decision with two limits.
+2. G. Navarro, "A guided tour to approximate string matching", *ACM Computing Surveys* 33 (2001), 31–88,
+   [doi:10.1145/375360.375365](https://doi.org/10.1145/375360.375365). Edit distances and fast algorithms.
+3. Unicode Consortium, [UAX #15: Unicode Normalization Forms](https://unicode.org/reports/tr15/). The forms NFC, NFD, NFKC
+   and NFKD with examples. Free.
+4. Ministry of Justice (UK), [Splink documentation](https://moj-analytical-services.github.io/splink/). A free library for
+   linking millions of records, with a good introduction to the theory. Free.

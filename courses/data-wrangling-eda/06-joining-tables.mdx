@@ -1,0 +1,335 @@
+---
+course: data-wrangling-eda
+chapter: 06-joining-tables
+title: "Joining Tables"
+order: 6
+---
+
+## A total that doubled
+
+An online shop stores its orders in one table and its payments in another. An order can be paid in several instalments. We
+want the total value of the orders together with the payments, and join the two tables on the order number.
+
+```python
+import pandas as pd
+
+orders = pd.DataFrame({"order": [1, 2, 3], "customer": ["A", "B", "A"], "value": [100, 50, 80]})
+payments = pd.DataFrame({"order": [1, 1, 2, 4], "paid": [60, 40, 50, 30]})
+
+joined = orders.merge(payments, on="order", how="left")
+print(joined)
+print("value of all orders:", orders["value"].sum(), "  after the join:", joined["value"].sum())
+```
+
+```output
+   order customer  value  paid
+0      1        A    100  60.0
+1      1        A    100  40.0
+2      2        B     50  50.0
+3      3        A     80   NaN
+value of all orders: 230   after the join: 330
+```
+
+Order 1 has two payments and appears twice in the result. Its value of 100 is now counted twice, and the total has risen from
+230 to 330. No error was raised, and each row is correct by itself. The mistake is in the sum.
+
+The operation `merge` and its variants `inner`, `left`, `right` and `outer` were introduced in Python for Data Work, Chapter 7.
+This chapter deals with the question of how to make sure that a join does what we expect.
+
+## Counting partners
+
+The behaviour of a join is determined by the number of partners that each row finds. If a key value occurs $a$ times in the
+left table and $b$ times in the right one, the result contains it $a \times b$ times. For an inner join the number of rows is
+therefore
+
+$$
+n_{\text{joined}} = \sum_{k} a_k\, b_k , \tag{1}
+$$
+
+where the sum runs over all key values $k$. A left join adds the rows of the left table without a partner.
+
+Four situations are distinguished. In a **one-to-one** relation every key occurs at most once on both sides. In a
+**many-to-one** relation it is unique on the right, as when orders are joined with the master data of the customers. The
+number of rows on the left then stays the same. A **one-to-many** relation is the reverse, and the example above is one. In a
+**many-to-many** relation keys are repeated on both sides, and by (1) the table can grow enormously.
+
+![Three rows joined with four rows: each pair with the same key gives one row](/figures/data-wrangling-eda/join-fanout.png)
+*Figure 1. The join of the example. Order 1 finds two partners and appears twice. Order 3 finds none. Payment 4 has no order and is lost in a left join.*
+
+**Example 1.** Two tables contain 10,000 visits each of the same 100 persons, 100 per person. Joined on the person, they give
+$100 \times 100 \times 100 = 1{,}000{,}000$ rows. In most cases such a result means that a part of the key was forgotten,
+here perhaps the date.
+
+## Stating the expectation
+
+We usually know which relation should hold. The parameter `validate` lets us say so, and pandas raises an error if the data
+contradict it. The parameter `indicator` records for every row in which table it was found.
+
+```python
+try:
+    orders.merge(payments, on="order", how="left", validate="many_to_one")
+except pd.errors.MergeError as error:
+    print("MergeError:", str(error).split("\n")[0])
+both = orders.merge(payments, on="order", how="outer", indicator=True)
+print(both["_merge"].value_counts().to_dict())
+print("payments without an order:", both.loc[both["_merge"] == "right_only", "order"].tolist())
+```
+
+```output
+MergeError: Merge keys are not unique in right dataset; not a many-to-one merge
+{'both': 3, 'left_only': 1, 'right_only': 1}
+payments without an order: [4]
+```
+
+Payment 4 belongs to no known order. An inner join would have removed it without a trace, and a left join too. For every join
+we should know the share of rows without a partner. A low share is normal. A high one often has a technical reason, such as
+different types of the key, additional spaces or upper and lower case.
+
+```python
+left = pd.DataFrame({"zip": ["01067", "10115", "80331"], "sales": [5, 7, 9]})
+right = pd.DataFrame({"zip": ["1067", "10115", "80331 "], "region": ["east", "north", "south"]})
+print("matched:", left.merge(right, on="zip", how="left")["region"].notna().mean().round(2))
+clean = right.assign(zip=right["zip"].str.strip().str.zfill(5))
+print("matched after cleaning:", left.merge(clean, on="zip", how="left", validate="one_to_one")["region"].notna().mean())
+```
+
+```output
+matched: 0.33
+matched after cleaning: 1.0
+```
+
+Missing keys require attention as well. In SQL a missing value is equal to nothing, not even to another missing value. In
+pandas missing keys do match each other. Ten orders and ten payments without a number would give a hundred meaningless rows.
+Rows without a key should be set aside before the join.
+
+```python
+a = pd.DataFrame({"key": ["x", None, None], "left": [1, 2, 3]})
+b = pd.DataFrame({"key": ["x", None, None], "right": [7, 8, 9]})
+print(len(a.merge(b, on="key")), "rows with missing keys,", len(a.dropna(subset="key").merge(b, on="key")), "without")
+```
+
+```output
+5 rows with missing keys, 1 without
+```
+
+## Aggregate first, then join
+
+The doubled total is avoided by bringing both tables to the same unit of observation before the join. The result should have
+one row per order. We therefore reduce the payments to one row per order.
+
+```python
+paid = payments.groupby("order", as_index=False).agg(paid=("paid", "sum"), instalments=("paid", "size"))
+result = orders.merge(paid, on="order", how="left", validate="one_to_one")
+result = result.fillna({"paid": 0, "instalments": 0})
+result["open"] = result["value"] - result["paid"]
+print(result)
+print("total value:", result["value"].sum())
+```
+
+```output
+   order customer  value   paid  instalments  open
+0      1        A    100  100.0          2.0   0.0
+1      2        B     50   50.0          1.0   0.0
+2      3        A     80    0.0          0.0  80.0
+total value: 230
+```
+
+Here a missing partner has a clear meaning. No payment has been received, so the amount is zero and not unknown. In other
+joins the gap must remain a missing value. If a customer is absent from the table of incomes, the income is not zero.
+
+This procedure is the basis of most features in machine learning. The table of cases has one row per case. All other tables
+are first aggregated to this unit and then joined many-to-one or one-to-one. The number of rows of the table of cases never
+changes, and this can be asserted after every step. Chapter 26 treats such features in detail.
+
+## Joining on time
+
+Measurements from two sources rarely have exactly the same times. An exchange rate is published once a day, and sales occur
+every second. What we need is the last rate *before* each sale. This is an **as-of join**.
+
+```python
+sales = pd.DataFrame({"time": pd.to_datetime(["2024-01-02 09:30", "2024-01-02 17:45", "2024-01-05 11:00"]), "usd": [100, 200, 300]})
+rates = pd.DataFrame({"time": pd.to_datetime(["2024-01-01 16:00", "2024-01-02 16:00", "2024-01-03 16:00"]), "rate": [0.90, 0.91, 0.92]})
+r = pd.merge_asof(sales, rates.rename(columns={"time": "published"}), left_on="time", right_on="published",
+                  tolerance=pd.Timedelta("36h"))
+print(r.to_string(index=False))
+```
+
+```output
+               time  usd           published  rate
+2024-01-02 09:30:00  100 2024-01-01 16:00:00  0.90
+2024-01-02 17:45:00  200 2024-01-02 16:00:00  0.91
+2024-01-05 11:00:00  300                 NaT   NaN
+```
+
+The morning sale receives the rate of the previous day and the evening sale that of the same day. The third sale is more than
+36 hours after the last publication and gets no rate. A limit of this kind prevents stale values from being used.
+
+The direction is essential. An ordinary join on the calendar day would assign the rate published at 16:00 to the sale at
+9:30, and thus use information from the future. In forecasting this is a form of leakage, which Chapter 27 discusses.
+
+## A protocol for joins
+
+A reliable join consists of a few steps. We write down the unit of observation of both tables and of the desired result. We
+check whether the key is unique where it should be, and bring types and spelling into the same form. We then join with an
+explicit `how` and `validate`, count the rows and the unmatched keys, and compare a known total before and after. In a
+program with many joins these checks belong in a function of their own.
+
+```python
+def checked_left_join(left, right, key, total=None):
+    out = left.merge(right, on=key, how="left", validate="many_to_one", indicator=True)
+    assert len(out) == len(left)
+    if total is not None:
+        assert out[total].sum() == left[total].sum()
+    print(f"{(out['_merge'] == 'both').mean():.0%} of {len(left)} rows matched")
+    return out.drop(columns="_merge")
+
+checked_left_join(orders, paid, "order", total="value");
+```
+
+```output
+67% of 3 rows matched
+```
+
+## Summary
+
+In a join each pair of rows with the same key gives one row of the result. If keys are repeated on the right, rows of the
+left table are multiplied, and sums over them become wrong. The relation that we expect should be stated with `validate`, and
+unmatched rows should be counted with `indicator`.
+
+Tables with different units of observation are aggregated before they are joined. Data with different time stamps are joined
+with the last known value, never with a later one. Comparing the number of rows and a known total before and after reveals
+most errors.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import pandas as pd
+
+rng = np.random.default_rng(0)
+customers = pd.DataFrame({"customer": range(200), "city": rng.choice(["Rome", "Oslo", "Bonn"], 200)})
+orders = pd.DataFrame({"customer": rng.integers(0, 220, 1000), "value": rng.exponential(50, 1000).round(2)})
+duplicated = pd.concat([customers, customers.sample(20, random_state=1)])
+
+for name, table in (("clean", customers), ("20 duplicates", duplicated)):
+    for how in ("inner", "left"):
+        j = orders.merge(table, on="customer", how=how)
+        print(f"{name:<14} {how:<6} {len(j):>5} rows, value {j['value'].sum():9.2f}, without city {j['city'].isna().sum()}")
+print(f"{'true':<21} {len(orders):>5} rows, value {orders['value'].sum():9.2f}")
+```
+
+```output
+clean          inner    902 rows, value  44260.85, without city 0
+clean          left    1000 rows, value  49372.60, without city 98
+20 duplicates  inner    997 rows, value  49257.48, without city 0
+20 duplicates  left    1095 rows, value  54369.23, without city 98
+true                   1000 rows, value  49372.60
+```
+
+The combination of duplicates and an inner join is treacherous, because lost rows and additional rows partly cancel. Add
+`validate` to the joins and see which of them fail.
+
+## Exercise
+
+### 1. Number of rows
+
+The left table contains the keys A, A, B, C and the right table the keys A, B, B, D. How many rows do the inner, left, right
+and outer joins have?
+
+<details>
+<summary>Solution</summary>
+
+By (1) the inner join has $2 \times 1 + 1 \times 2 = 4$ rows. The left join adds C and has 5 rows, the right join adds D and
+has 5, and the outer join has 6.
+</details>
+
+### 2. Which relation?
+
+Name the relation of the following joins, seen from the first table: (a) pupils with their school, (b) countries with their
+capitals, (c) students with the courses they attend, (d) customers with their orders.
+
+<details>
+<summary>Solution</summary>
+
+(a) Many-to-one. (b) One-to-one. (c) Many-to-many; such a relation is normally stored in a third table with one row per
+student and course. (d) One-to-many.
+</details>
+
+### 3. An audit before the join
+
+Complete the function. It reports the relation between two tables for a given key and the share of keys on the left without a
+partner.
+
+```
+import pandas as pd
+
+def audit(left, right, key):
+    l, r = left[key].value_counts(), right[key].value_counts()
+    relation = ("one" if ... else "many") + "-to-" + ("one" if ... else "many")
+    rows = int((l * r).sum())
+    unmatched = float(...)
+    return relation, rows, round(unmatched, 3)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import pandas as pd
+
+def audit(left, right, key):
+    l, r = left[key].value_counts(), right[key].value_counts()
+    relation = ("one" if l.max() == 1 else "many") + "-to-" + ("one" if r.max() == 1 else "many")
+    rows = int((l * r).sum())
+    unmatched = float(1 - left[key].isin(r.index).mean())
+    return relation, rows, round(unmatched, 3)
+
+left = pd.DataFrame({"k": list("AABC")})
+right = pd.DataFrame({"k": list("ABBD")})
+print(audit(left, right, "k"), len(left.merge(right, on="k")))
+```
+
+```output
+('many-to-many', 4, np.float64(0.25)) 4
+```
+
+The product of the two series is aligned by key. Keys that occur only once give a missing value, which the sum ignores.
+</details>
+
+### 4. The last price before the sale
+
+Given a table of price changes (product, date, price) and a table of sales (product, date), write the join that gives every
+sale the price valid on that day. Explain what would go wrong with an ordinary join on product and date.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import pandas as pd
+
+prices = pd.DataFrame({"product": ["P", "P", "Q"], "date": pd.to_datetime(["2024-01-01", "2024-02-01", "2024-01-15"]), "price": [10, 12, 7]})
+sales = pd.DataFrame({"product": ["P", "P", "Q", "Q"], "date": pd.to_datetime(["2024-01-20", "2024-02-01", "2024-01-10", "2024-03-01"])})
+out = pd.merge_asof(sales.sort_values("date"), prices.sort_values("date"), on="date", by="product")
+print(out.to_string(index=False))
+```
+
+```output
+product       date  price
+      Q 2024-01-10    NaN
+      P 2024-01-20   10.0
+      P 2024-02-01   12.0
+      Q 2024-03-01    7.0
+```
+
+An ordinary join would find a price only for sales on the day of a price change, here for one of four. The parameter `by`
+keeps the products apart. The sale of Q on 10 January precedes the first known price and correctly has none.
+</details>
+
+## References
+
+1. pandas User Guide, [Merge, join, concatenate and compare](https://pandas.pydata.org/docs/user_guide/merging.html). All
+   types of joins with diagrams, including `validate`, `indicator` and `merge_asof`. Free.
+2. H. Wickham, M. Çetinkaya-Rundel and G. Grolemund, [*R for Data Science*](https://r4ds.hadley.nz/), 2nd ed., chapter
+   "Joins". Keys and the number of matches, explained with pictures. Free online.
+3. W. McKinney, [*Python for Data Analysis*](https://wesmckinney.com/book/), 3rd ed., Chapter 8. Joining, combining and
+   reshaping. Free online.

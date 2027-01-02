@@ -1,0 +1,344 @@
+---
+course: data-wrangling-eda
+chapter: 11-multivariate-outliers
+title: "Outliers in Several Variables"
+order: 11
+---
+
+## Ordinary values in an unusual combination
+
+A person of 190 cm is not unusual, nor is a person of 50 kg. A person of 190 cm and 50 kg is. Checks of single columns cannot
+find such a case, because each value by itself lies well within its range. What is unusual is the combination.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+height = rng.normal(172, 9, 500)
+weight = 70 + 0.9 * (height - 172) + rng.normal(0, 7, 500)
+body = np.r_[np.c_[height, weight], [[190, 50]]]
+z = (body - body.mean(axis=0)) / body.std(axis=0)
+print("z-scores of the last person:", z[-1].round(1))
+print("persons with larger |z| in height:", (np.abs(z[:-1, 0]) > abs(z[-1, 0])).sum(), ", in weight:", (np.abs(z[:-1, 1]) > abs(z[-1, 1])).sum())
+```
+
+```output
+z-scores of the last person: [ 2.  -1.8]
+persons with larger |z| in height: 20 , in weight: 38
+```
+
+Twenty persons are further from the average height, and 38 are further from the average weight. We need a distance that takes
+the relation between the variables into account.
+
+## The Mahalanobis distance
+
+Chapter 2 of Math & Optimization introduced such a distance. Let $\mu$ be the vector of means and $\Sigma$ the covariance
+matrix. The **Mahalanobis distance** of a point $x$ from the centre is
+
+$$
+d(x) = \sqrt{(x - \mu)^\top \Sigma^{-1} (x - \mu)} . \tag{1}
+$$
+
+It measures the distance in each direction in units of the spread in that direction. The data scatter widely along the
+diagonal from small and light to tall and heavy, and little across it. The same step counts for little along the diagonal and
+for much across it. With a single variable the formula reduces to $|z|$.
+
+If the data are normally distributed in $k$ variables, $d^2$ has a chi-squared distribution with $k$ degrees of freedom
+(Probability & Statistics, Chapter 18). This gives a limit. With two variables only 0.1% of the points have $d^2 > 13.8$.
+
+```python
+from scipy import stats
+
+def mahalanobis2(X, mean, cov):
+    D = X - mean
+    return (D @ np.linalg.inv(cov) * D).sum(axis=1)
+
+d2 = mahalanobis2(body, body.mean(axis=0), np.cov(body.T))
+limit = stats.chi2.ppf(0.999, df=2)
+print(f"limit {limit:.1f}; last person d^2 = {d2[-1]:.1f}; above the limit: {np.flatnonzero(d2 > limit)}")
+```
+
+```output
+limit 13.8; last person d^2 = 31.5; above the limit: [478 500]
+```
+
+The unusual person, number 500, lies far above the limit. One ordinary person exceeds it slightly, which is to be expected
+now and then among 500.
+
+![Scatter plot of height and weight with the ellipse of equal Mahalanobis distance](/figures/data-wrangling-eda/mahalanobis-body.png)
+*Figure 1. Height and weight. All points on the ellipse have the same Mahalanobis distance. The orange point lies within the range of both variables (grey bands at the edges) and far outside the ellipse. (Simulated data.)*
+
+## Masking and a robust covariance
+
+The mean and the covariance are computed from all points, including the outliers. A group of outliers pulls the centre
+towards itself and stretches the ellipse until it is included. This is the masking effect of Chapter 10 in several
+dimensions.
+
+The **minimum covariance determinant** estimator avoids it [1]. It searches for the half of the points that lie most closely
+together, in the sense that the determinant of their covariance matrix is as small as possible. The centre and the covariance
+are computed from this half alone and then rescaled. Outliers have no influence as long as they make up less than half of the
+data.
+
+The states of the previous chapter give an example with real data. We use four variables: the share of the population in
+poverty, with a high-school degree, in single-parent families and in cities.
+
+```python
+import pandas as pd
+import statsmodels.api as sm
+from sklearn.covariance import EmpiricalCovariance, MinCovDet
+
+states = sm.datasets.statecrime.load_pandas().data
+X = states[["poverty", "hs_grad", "single", "urban"]]
+table = pd.DataFrame({"classical": EmpiricalCovariance().fit(X).mahalanobis(X),
+                      "robust": MinCovDet(random_state=0).fit(X).mahalanobis(X)}, index=X.index)
+print(f"limit (99%): {stats.chi2.ppf(0.99, 4):.1f}")
+print(table.sort_values("robust", ascending=False).head(6).round(1).to_string())
+```
+
+```output
+limit (99%): 13.3
+                      classical  robust
+state
+District of Columbia       36.9   237.7
+Alaska                      8.0    59.6
+Vermont                     7.2    39.2
+Utah                        8.1    35.1
+Wyoming                     6.3    27.2
+Mississippi                10.1    22.4
+```
+
+The classical distance finds the District of Columbia. The robust distance puts it much further out, since it no longer
+influences its own yardstick. With only 51 cases the robust estimate is itself uncertain, and states close to the limit
+should be regarded as candidates only.
+
+## Methods without an ellipse
+
+The Mahalanobis distance assumes that the bulk of the data forms a single elliptical cloud. Data with several clusters or
+curved shapes need other methods.
+
+The **local outlier factor** compares the density around a point with the density around its nearest neighbours [2]. A point
+in a sparse region whose neighbours also lie in sparse regions is ordinary. A point that is much more isolated than its
+neighbours is suspicious. The method adapts to clusters of different density and needs a distance, hence features on
+comparable scales.
+
+The **isolation forest** uses random trees [3]. Each tree splits the data by a randomly chosen variable at a random position,
+again and again, until every point is alone. Isolated points are separated after a few splits, and points in the middle of a
+crowd need many. The average number of splits over many trees gives a score. The method is fast, needs no distance, and works
+with many variables.
+
+The following data consist of two clusters, a dense and a loose one, with a few points between them.
+
+```python
+from sklearn.ensemble import IsolationForest
+from sklearn.neighbors import LocalOutlierFactor
+
+rng = np.random.default_rng(2)
+ring = rng.uniform(0, 2 * np.pi, 500)
+curve = np.c_[4 * np.cos(ring), 4 * np.sin(ring)] + rng.normal(0, 0.25, (500, 2))   # points on a ring
+blob = rng.normal([12, 0], 1, (300, 2))                                             # a loose cluster
+planted = np.array([[0, 0], [0.5, -0.5], [8, 0], [12, 6], [-7, 6]])
+data = np.r_[curve, blob, planted]
+truth = np.r_[np.zeros(800), np.ones(5)].astype(bool)
+
+scores = {"Mahalanobis": mahalanobis2(data, data.mean(axis=0), np.cov(data.T)),
+          "isolation forest": -IsolationForest(n_estimators=300, random_state=0).fit(data).score_samples(data),
+          "local outlier factor": -LocalOutlierFactor(n_neighbors=30).fit(data).negative_outlier_factor_}
+for name, s in scores.items():
+    rank = (-s).argsort().argsort()[truth] + 1
+    print(f"{name:<21} ranks of the five planted points among 805: {sorted(rank.tolist())}")
+```
+
+```output
+Mahalanobis           ranks of the five planted points among 805: [1, 2, 735, 742, 754]
+isolation forest      ranks of the five planted points among 805: [1, 2, 42, 53, 87]
+local outlier factor  ranks of the five planted points among 805: [1, 2, 3, 4, 6]
+```
+
+The five planted points should occupy the first ranks. The Mahalanobis distance fails for the points in the middle of the
+ring, because the centre of an ellipse is for it the most ordinary place of all. The local outlier factor places all five
+among the first six, since it looks only at the neighbourhood. The isolation forest lies in between. No method is the best
+for all shapes, and a comparison of two methods on the same data is often instructive.
+
+All these methods return a ranking and not a decision. The parameter `contamination` of scikit-learn only fixes how many
+points are to be called outliers. It expresses an expectation and is not estimated from the data.
+
+## Influence on a model
+
+A point can be far from the centre without doing any harm, and a point of moderate distance can change a result. If a
+regression is the goal, the better question is how much the result depends on single cases. The direct way is to leave out
+one case at a time.
+
+```python
+def slope(x, y):
+    return np.polyfit(x, y, 1)[0]
+
+for v in ("hs_grad", "urban", "single"):
+    x, y = states[v].to_numpy(), states["murder"].to_numpy()
+    change = np.array([slope(np.delete(x, i), np.delete(y, i)) for i in range(len(x))]) - slope(x, y)
+    i = np.abs(change).argmax()
+    without = np.delete(np.arange(len(x)), i)
+    print(f"{v:<8} slope {slope(x, y):6.3f}, without {states.index[i]}: {slope(x[without], y[without]):6.3f},"
+                    f"  correlation {np.corrcoef(x, y)[0, 1]:5.2f} -> {np.corrcoef(x[without], y[without])[0, 1]:5.2f}")
+rest = states.drop("District of Columbia")
+print("correlation with hs_grad without the District of Columbia:", round(rest["hs_grad"].corr(rest["murder"]), 2))
+```
+
+```output
+hs_grad  slope -0.494, without Louisiana: -0.450,  correlation -0.46 -> -0.43
+urban    slope  0.052, without District of Columbia:  0.018,  correlation  0.30 ->  0.15
+single   slope  0.668, without District of Columbia:  0.515,  correlation  0.88 ->  0.76
+correlation with hs_grad without the District of Columbia: -0.71
+```
+
+For two of the three variables the District of Columbia is the most influential case. Without it the relation between the
+murder rate and the share of the urban population almost disappears. A statement about cities and crime based on this table
+would be a statement about one city. For education the slope hardly depends on any single case. The share of graduates in the
+District of Columbia is average, and a point in the middle of the range of $x$ cannot turn the line. It does add scatter, and
+without it the correlation becomes much stronger, $-0.71$ in place of $-0.46$.
+
+## Working with the candidates
+
+The steps of Chapter 10 apply here as well. For each candidate we ask which variables make it unusual. A helpful device is to
+compare the point with the values that would be expected from the other variables. For the person of 190 cm the regression
+predicts 86 kg, and the recorded 50 kg might be a typing error for 80 or 90.
+
+If many variables are included, every point becomes unusual in some respect, and the distances lose their contrast (Math &
+Optimization, Chapter 3). It is then better to check groups of related variables separately than to use all columns at once.
+
+## Summary
+
+Cases can be unusual through the combination of their values. The Mahalanobis distance measures the distance from the centre
+relative to the spread in each direction and detects such cases in elliptical data. With a robust covariance the outliers
+cannot hide themselves.
+
+The local outlier factor and the isolation forest do not assume an ellipse. All methods deliver a ranking of candidates. For
+a model the influence of single cases on the result is more important than their distance, and it can be measured by leaving
+them out.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.covariance import EmpiricalCovariance, MinCovDet
+
+rng = np.random.default_rng(4)
+for share in (0.02, 0.1, 0.25, 0.4):
+    k = int(300 * share)
+    X = rng.multivariate_normal([0, 0], [[1, 0.9], [0.9, 1]], 300)
+    X[:k] = rng.multivariate_normal([2, -2], [[0.05, 0], [0, 0.05]], k)       # a cluster of outliers
+    row = [(est.fit(X).mahalanobis(X)[:k] > 13.8).mean() for est in (EmpiricalCovariance(), MinCovDet(random_state=0))]
+    print(f"{share:>4.0%} outliers: found by classical distance {row[0]:4.0%}, by robust distance {row[1]:4.0%}")
+```
+
+```output
+  2% outliers: found by classical distance 100%, by robust distance 100%
+ 10% outliers: found by classical distance   0%, by robust distance 100%
+ 25% outliers: found by classical distance   0%, by robust distance 100%
+ 40% outliers: found by classical distance   0%, by robust distance   0%
+```
+
+With a few outliers both distances work. As the cluster grows, the classical distance adapts to it and finds nothing. Move
+the cluster closer to the centre, and find out when the robust distance fails too.
+
+## Exercise
+
+### 1. A distance by hand
+
+Two standardized variables have the correlation $0.8$. Compute $d^2$ for the points $(2, 2)$ and $(2, -2)$.
+
+*Hint.* The inverse of $\begin{pmatrix}1 & \rho\\ \rho & 1\end{pmatrix}$ is
+$\frac{1}{1 - \rho^2}\begin{pmatrix}1 & -\rho\\ -\rho & 1\end{pmatrix}$.
+
+<details>
+<summary>Solution</summary>
+
+For $(a, b)$ the formula gives $d^2 = (a^2 - 2\rho ab + b^2)/(1 - \rho^2)$. For $(2, 2)$ this is
+$(8 - 6.4)/0.36 \approx 4.4$, and for $(2, -2)$ it is $(8 + 6.4)/0.36 = 40$. Both points have the same distance from the
+centre in the ordinary sense.
+</details>
+
+### 2. Expected false alarms
+
+A table contains 10,000 rows of normally distributed data in five variables without any error. How many rows exceed the 99.9%
+limit of the chi-squared distribution? What does this mean for the use of the limit?
+
+<details>
+<summary>Solution</summary>
+
+About 10 rows. A row above the limit is not proof of an error. The limit is useful if the number of exceedances is far
+greater than expected, or if single distances are far above it.
+</details>
+
+### 3. Explaining a distance
+
+Complete the function. It predicts each variable of a case from the other variables by linear regression and returns the
+deviations in units of the residual standard deviation.
+
+```
+import numpy as np
+
+def conditional_z(X, i):
+    out = []
+    for j in range(X.shape[1]):
+        A = np.c_[np.ones(len(X)), np.delete(X, j, axis=1)]
+        coef = np.linalg.lstsq(A, X[:, j], rcond=None)[0]
+        res = ...
+        out.append(...)
+    return np.round(out, 1)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import statsmodels.api as sm
+
+def conditional_z(X, i):
+    out = []
+    for j in range(X.shape[1]):
+        A = np.c_[np.ones(len(X)), np.delete(X, j, axis=1)]
+        coef = np.linalg.lstsq(A, X[:, j], rcond=None)[0]
+        res = X[:, j] - A @ coef
+        out.append(res[i] / res.std(ddof=X.shape[1]))
+    return np.round(out, 1)
+
+states = sm.datasets.statecrime.load_pandas().data
+columns = ["poverty", "hs_grad", "single", "urban"]
+i = states.index.get_loc("District of Columbia")
+print(dict(zip(columns, conditional_z(states[columns].to_numpy(), i).tolist())))
+```
+
+```output
+{'poverty': 1.5, 'hs_grad': 3.3, 'single': 4.2, 'urban': 0.5}
+```
+
+Given its other values, the District of Columbia has an extremely high share of single-parent families, and its share of
+high-school graduates is higher than expected.
+</details>
+
+### 4. Distance and degrees of freedom
+
+For standard normal variables the expected value of $d^2$ is the number $k$ of variables. Use this to explain why an error of
+4 standard deviations in a single variable is easy to find with $k = 1$ and hard to find with $k = 100$.
+
+<details>
+<summary>Solution</summary>
+
+The error adds 16 to $d^2$. For $k = 1$ the usual values of $d^2$ lie below 7, and 16 stands out. For $k = 100$ the value of
+$d^2$ has the mean 100 and the standard deviation $\sqrt{200} \approx 14$. An additional 16 is only slightly more than one
+standard deviation and cannot be distinguished from ordinary variation. Checks of single variables remain necessary when
+there are many of them.
+</details>
+
+## References
+
+1. P. J. Rousseeuw and K. Van Driessen, "A fast algorithm for the minimum covariance determinant estimator", *Technometrics*
+   41 (1999), 212–223, [doi:10.1080/00401706.1999.10485670](https://doi.org/10.1080/00401706.1999.10485670). The algorithm
+   behind `MinCovDet`.
+2. M. M. Breunig, H.-P. Kriegel, R. T. Ng and J. Sander, "LOF: identifying density-based local outliers", *Proceedings of
+   SIGMOD 2000*, 93–104, [doi:10.1145/342009.335388](https://doi.org/10.1145/342009.335388). The local outlier factor.
+3. F. T. Liu, K. M. Ting and Z.-H. Zhou, "Isolation forest", *IEEE International Conference on Data Mining 2008*, 413–422,
+   [doi:10.1109/ICDM.2008.17](https://doi.org/10.1109/ICDM.2008.17). Isolation by random splits.
+4. scikit-learn User Guide, [Novelty and outlier detection](https://scikit-learn.org/stable/modules/outlier_detection.html).
+   A visual comparison of the methods on different shapes. Free.

@@ -1,0 +1,386 @@
+---
+course: data-wrangling-eda
+chapter: 09-imputation
+title: "Filling in Missing Values"
+order: 9
+---
+
+## The mean in every gap
+
+Most methods require complete tables. The quickest way to one is to put the mean of the column into every gap. This is called
+**mean imputation**. It keeps the average of the column and damages almost everything else. The variance shrinks, since many
+values now lie exactly in the middle, and the relation to other columns is diluted.
+
+**Example 1.** In a column of 1,000 values with standard deviation 10, half are missing completely at random and replaced by
+the mean. The sum of squared deviations now comes from only 500 values. The variance is halved, and the standard deviation
+falls to about $7.1$.
+
+What should we put into the gaps instead? The answer depends on the purpose. If we want to *describe* the data, the filled
+table should have the same distribution and the same relations as the complete one would have had. If we want to *predict*,
+the filling should help the model to give good predictions. This chapter treats the two purposes in turn.
+
+## Imputation with a regression
+
+If a column is related to others, they can be used to guess the missing values. In the following example $y$ depends on $x$,
+and half of the values of $y$ are missing, mostly for large $x$.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+n = 2000
+x = rng.normal(0, 1, n)
+y = 2 + 1.0 * x + rng.normal(0, 1, n)
+seen = rng.random(n) > 1 / (1 + np.exp(-2 * x))                  # missing at random, given x
+
+slope, intercept = np.polyfit(x[seen], y[seen], 1)
+predicted = intercept + slope * x
+sigma = (y[seen] - predicted[seen]).std(ddof=2)
+filled = {"all values (truth)": y,
+          "mean": np.where(seen, y, y[seen].mean()),
+          "regression": np.where(seen, y, predicted),
+          "regression + noise": np.where(seen, y, predicted + rng.normal(0, sigma, n))}
+for name, v in filled.items():
+    print(f"{name:<19} mean {v.mean():.2f}, sd {v.std():.2f}, slope {np.polyfit(x, v, 1)[0]:.2f}, correlation {np.corrcoef(x, v)[0, 1]:.2f}")
+```
+
+```output
+all values (truth)  mean 1.97, sd 1.40, slope 0.98, correlation 0.70
+mean                mean 1.40, sd 0.92, slope 0.33, correlation 0.36
+regression          mean 2.01, sd 1.24, slope 1.01, correlation 0.82
+regression + noise  mean 2.03, sd 1.44, slope 1.01, correlation 0.70
+```
+
+Mean imputation gives a wrong mean, a slope that is far too small and a weak correlation. Regression imputation corrects the
+mean and the slope. Yet the correlation is now too large and the standard deviation too small. All filled values lie exactly
+on the line, as if $x$ determined $y$ without any variation.
+
+The third method adds a random deviation of the right size to each prediction. It is called **stochastic regression
+imputation**. Mean, spread, slope and correlation now all agree with the complete data. For a description of the data the
+added noise is an improvement, although each single value becomes a worse guess.
+
+![Observed and filled values for mean, regression, and regression with noise](/figures/data-wrangling-eda/imputation-methods.png)
+*Figure 1. Observed values (blue) and filled values (orange) for three methods. Only the last one reproduces the scatter of the data. (Simulated data.)*
+
+## Uncertainty and multiple imputation
+
+A filled value is a guess, and the computer does not know this. If we analyse the filled table like a complete one, standard
+errors become too small and confidence intervals too short.
+
+**Multiple imputation** takes the uncertainty into account. The gaps are filled several times with different random draws,
+which gives $m$ complete tables. Each is analysed separately. This yields estimates $\hat\theta_1, \dots, \hat\theta_m$ with
+squared standard errors $u_1, \dots, u_m$. The final estimate is their mean $\bar\theta$, and its variance is
+
+$$
+T = \bar u + \Big(1 + \frac1m\Big) B, \qquad B = \frac{1}{m - 1}\sum_{k=1}^{m}(\hat\theta_k - \bar\theta)^2 . \tag{1}
+$$
+
+The first term is the average of the usual variances. The second measures how much the results differ between the tables, and
+so represents the ignorance caused by the gaps. The rule is due to Rubin. For correct results the parameters of the
+regression must be drawn at random as well, because they too are only estimated. Drawing a bootstrap sample before each
+regression achieves this.
+
+```python
+def analyse(x, v):
+    """Slope and its squared standard error."""
+    b, a = np.polyfit(x, v, 1)
+    s2 = ((v - a - b * x)**2).sum() / (len(x) - 2)
+    return b, s2 / ((x - x.mean())**2).sum()
+
+def multiple_imputation(x, y, seen, m, rng):
+    est, var = [], []
+    ids = np.flatnonzero(seen)
+    for _ in range(m):
+        s = rng.choice(ids, len(ids))                            # bootstrap sample of the observed cases
+        b, a = np.polyfit(x[s], y[s], 1)
+        sd = (y[s] - a - b * x[s]).std(ddof=2)
+        v = np.where(seen, y, a + b * x + rng.normal(0, sd, len(x)))
+        e, u = analyse(x, v)
+        est.append(e); var.append(u)
+    return np.mean(est), np.mean(var) + (1 + 1 / m) * np.var(est, ddof=1)
+
+hits, width = {"single, regression": 0, "single, with noise": 0, "multiple (m = 20)": 0}, {}
+for _ in range(500):
+    x = rng.normal(0, 1, 200); y = x + rng.normal(0, 1, 200)
+    seen = rng.random(200) > 1 / (1 + np.exp(-2 * x))
+    b, a = np.polyfit(x[seen], y[seen], 1); sd = (y[seen] - a - b * x[seen]).std(ddof=2)
+    for name, (e, v) in {"single, regression": analyse(x, np.where(seen, y, a + b * x)),
+                         "single, with noise": analyse(x, np.where(seen, y, a + b * x + rng.normal(0, sd, 200))),
+                         "multiple (m = 20)": multiple_imputation(x, y, seen, 20, rng)}.items():
+        hits[name] += abs(e - 1) < 1.96 * v**0.5
+        width[name] = width.get(name, 0) + 2 * 1.96 * v**0.5 / 500
+for name in hits:
+    print(f"{name:<19} 95% intervals contain the true slope in {hits[name] / 500:.0%}, average width {width[name]:.2f}")
+```
+
+```output
+single, regression  95% intervals contain the true slope in 58%, average width 0.20
+single, with noise  95% intervals contain the true slope in 71%, average width 0.28
+multiple (m = 20)   95% intervals contain the true slope in 95%, average width 0.50
+```
+
+The intervals from a single filled table miss the true slope far too often. Multiple imputation restores a coverage close to
+95% by making the intervals wider.
+
+## Several incomplete columns
+
+If gaps occur in many columns, each column can be predicted from all the others. The values needed for this are themselves
+incomplete, so the calculation is repeated. We start with the means, predict the first column from the others and replace its
+gaps, go on to the second column, and run through all columns several times. The procedure is called **chained equations**
+and is available in scikit-learn as `IterativeImputer`.
+
+A method without a model is **nearest-neighbour imputation**. For a row with a gap it searches the $k$ most similar rows,
+measured by the columns that both have, and takes the average of their values. It can follow curved relations. Like all
+methods based on distances it needs columns on comparable scales (Chapter 19), and it becomes slow for large tables.
+
+## Filling in for prediction
+
+For a predictive model the aim is a small error on new cases, which have gaps as well. Two observations change the picture.
+First, noise in the filled values only makes predictions worse, so it is left out. Second, the gap itself may carry
+information. A simple way to use it is an **indicator column** that is 1 where the value was missing.
+
+```python
+import warnings
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
+
+warnings.filterwarnings("ignore")
+rng = np.random.default_rng(0)
+n = 6000
+X = 0.8 * rng.normal(size=(n, 1)) + 0.6 * rng.normal(size=(n, 5))  # five correlated features
+y = X @ [1, 0.8, 0.5, 0, 0] + rng.normal(0, 0.5, n)
+models = {"mean": make_pipeline(SimpleImputer(), Ridge()),
+          "mean + indicator": make_pipeline(SimpleImputer(add_indicator=True), Ridge()),
+          "neighbours": make_pipeline(KNNImputer(n_neighbors=20), Ridge()),
+          "chained": make_pipeline(IterativeImputer(random_state=0), Ridge()),
+          "chained + indicator": make_pipeline(IterativeImputer(random_state=0, add_indicator=True), Ridge()),
+          "boosted trees, no filling": HistGradientBoostingRegressor(random_state=0)}
+gaps = {"random": rng.random(X.shape) < 0.3, "large values missing": rng.random(X.shape) < 1 / (1 + np.exp(-2 * (X - 0.5)))}
+print(f"{'test error (RMSE)':<27}" + "".join(f"{g:>22}" for g in gaps))
+for name, model in models.items():
+    row = f"{name:<27}"
+    for g in gaps.values():
+        Z = np.where(g, np.nan, X)
+        row += f"{((model.fit(Z[:3000], y[:3000]).predict(Z[3000:]) - y[3000:])**2).mean()**0.5:22.3f}"
+    print(row)
+```
+
+```output
+test error (RMSE)                          random  large values missing
+mean                                        0.907                 1.416
+mean + indicator                            0.907                 0.865
+neighbours                                  0.795                 1.341
+chained                                     0.766                 1.230
+chained + indicator                         0.767                 0.862
+boosted trees, no filling                   0.818                 0.792
+```
+
+With random gaps the methods that use the other columns are clearly better than the mean, and the indicator adds nothing. If
+large values tend to be missing, the situation is reversed. The indicator is worth more than the best guess of the value,
+because it says that the value was probably large. Boosted trees need no filling at all. At each split they send the missing
+values to the side on which the error is smaller, and thus use the gap as information by themselves.
+
+Theory supports the simple methods. Josse and co-authors show that even a constant in the gaps leads to optimal predictions
+if the model is flexible enough and there is a large amount of data [2]. For linear models and for small datasets a careful
+imputation is worthwhile.
+
+## Time series
+
+In a time series the neighbours in time are the best source. The concentration of carbon dioxide at Mauna Loa has been
+measured weekly since 1958, and 59 of the 2,284 values are missing.
+
+```python
+import pandas as pd
+import statsmodels.api as sm
+
+co2 = sm.datasets.co2.load_pandas().data["co2"]
+year = co2["1964"]
+print("missing:", co2.isna().sum(), " in 1964:", year.isna().sum())
+known = co2["1966":"1995"].interpolate("time")                   # only few and short gaps in this period
+
+def errors(length):                                              # delete a block of weeks at many places
+    total = np.zeros(4)
+    starts = range(60, len(known) - 30, 37)
+    for s in starts:
+        gap = known.index[s:s + length]
+        d = known.copy(); d[gap] = np.nan
+        yearly = (d - d.shift(52)).mean()
+        guesses = (d.fillna(d.mean()), d.ffill(), d.interpolate("time"), d.fillna(d.shift(52) + yearly))
+        total += [((g[gap] - known[gap])**2).mean() for g in guesses]
+    return (total / len(starts))**0.5
+
+table = pd.DataFrame({f"{k} weeks": errors(k) for k in (2, 6, 18)}, index=["mean", "last value", "linear", "last year + increase"])
+print(table.round(2).to_string())
+```
+
+```output
+missing: 59  in 1964: 21
+                      2 weeks  6 weeks  18 weeks
+mean                    11.70    11.75     11.86
+last value               0.62     1.05      2.53
+linear                   0.37     0.47      1.15
+last year + increase     0.64     0.70      0.70
+```
+
+The longest gap, in 1964, covers 18 weeks. To compare the methods we delete blocks of values that we know and measure the
+error of the filling in parts per million. This test is possible for every dataset and should precede the choice of a method.
+For short gaps a straight line between the neighbours is best. For a gap of 18 weeks the seasonal course matters, and the
+values of the previous year, raised by the average annual increase, are much better. Interpolation uses later values, which
+is permitted for a description of the past. In forecasting only earlier values are available.
+
+## Rules for practice
+
+The mean, the regression or the neighbours must be computed from the training data alone and then applied to the test data.
+Chapter 28 shows what happens otherwise, and the pipelines of Chapter 31 enforce it.
+
+Columns with very many gaps deserve a question before any filling. If 80% of the values are missing, the filled column
+consists mainly of guesses, and the indicator may be all that is useful. Every filled value should remain recognizable, so
+that nobody takes it for a measurement later. The target variable is never imputed for training, since the model would learn
+our guesses.
+
+## Summary
+
+Mean imputation reduces the spread and weakens relations. Regression imputation preserves the averages and the slopes, and
+only with added noise does it also preserve the spread. For correct standard errors the gaps are filled several times, and
+the results are combined by Rubin's rule.
+
+For prediction no noise is added. Filling from other columns helps when the gaps are random, and an indicator column helps
+when the gaps are informative. Boosted trees handle gaps themselves. Deleting known values and filling them again shows which
+method suits the data.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.datasets import load_diabetes
+from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
+
+X = load_diabetes().data / load_diabetes().data.std(axis=0)      # ten measurements of 442 patients
+rng = np.random.default_rng(1)
+for share in (0.05, 0.3, 0.6):
+    mask = rng.random(X.shape) < share
+    Z = np.where(mask, np.nan, X)
+    row = []
+    for imputer in (SimpleImputer(), KNNImputer(n_neighbors=10), IterativeImputer(random_state=0, max_iter=25)):
+        row.append(((imputer.fit_transform(Z) - X)[mask]**2).mean()**0.5)
+    print(f"{share:.0%} missing: error of mean {row[0]:.2f}, neighbours {row[1]:.2f}, chained {row[2]:.2f}")
+```
+
+```output
+5% missing: error of mean 1.01, neighbours 0.78, chained 0.67
+30% missing: error of mean 1.01, neighbours 0.84, chained 0.77
+60% missing: error of mean 1.00, neighbours 0.96, chained 0.95
+```
+
+The errors are measured in standard deviations, so the mean has an error of about 1. Some of the blood values are strongly
+related, which the chained equations use. Compute the error for each column separately and find out which columns can be
+filled well.
+
+## Exercise
+
+### 1. Shrinking spread
+
+A column has standard deviation $s$, and a share $p$ of its values is missing completely at random. What is the standard
+deviation after mean imputation? Evaluate it for $p = 0.2$ and $p = 0.5$.
+
+<details>
+<summary>Solution</summary>
+
+Only the share $1 - p$ contributes to the sum of squares, so the variance is $(1 - p)s^2$ and the standard deviation
+$s\sqrt{1 - p}$. This gives $0.89s$ and $0.71s$.
+</details>
+
+### 2. Rubin's rule
+
+Five filled tables give the estimates 2.1, 2.4, 1.9, 2.2 and 2.4, each with the standard error 0.3. Compute the combined
+estimate and its standard error.
+
+<details>
+<summary>Solution</summary>
+
+The mean is $2.2$. The deviations are $-0.1, 0.2, -0.3, 0, 0.2$, so $B = (0.01 + 0.04 + 0.09 + 0 + 0.04)/4 = 0.045$. Hence
+$T = 0.09 + 1.2 \times 0.045 = 0.144$, and the standard error is $0.38$ in place of $0.3$.
+</details>
+
+### 3. Chained equations from scratch
+
+Complete the function. It fills each column by a linear regression on all the others and repeats this several times.
+
+```
+import numpy as np
+
+def chained(Z, rounds=10):
+    gaps = np.isnan(Z)
+    X = np.where(gaps, np.nanmean(Z, axis=0), Z)
+    for _ in range(rounds):
+        for j in range(Z.shape[1]):
+            if gaps[:, j].any():
+                others = np.c_[np.ones(len(X)), np.delete(X, j, axis=1)]
+                ok = ~gaps[:, j]
+                coef = ...
+                X[gaps[:, j], j] = ...
+    return X
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def chained(Z, rounds=10):
+    gaps = np.isnan(Z)
+    X = np.where(gaps, np.nanmean(Z, axis=0), Z)
+    for _ in range(rounds):
+        for j in range(Z.shape[1]):
+            if gaps[:, j].any():
+                others = np.c_[np.ones(len(X)), np.delete(X, j, axis=1)]
+                ok = ~gaps[:, j]
+                coef = np.linalg.lstsq(others[ok], X[ok, j], rcond=None)[0]
+                X[gaps[:, j], j] = others[gaps[:, j]] @ coef
+    return X
+
+rng = np.random.default_rng(0)
+full = rng.normal(size=(1000, 1)) + 0.5 * rng.normal(size=(1000, 4))
+mask = rng.random(full.shape) < 0.2
+Z = np.where(mask, np.nan, full)
+for rounds in (0, 1, 10):
+    print(f"{rounds:>2} rounds: error {((chained(Z, rounds) - full)[mask]**2).mean()**0.5:.3f}")
+```
+
+```output
+ 0 rounds: error 1.112
+ 1 rounds: error 0.609
+10 rounds: error 0.602
+```
+
+With zero rounds the gaps contain the means. After one round most of the improvement has been achieved.
+</details>
+
+### 4. The best constant
+
+A linear model uses a feature whose gaps are filled with a constant $c$, together with an indicator column. Show that the
+predictions do not depend on the choice of $c$.
+
+<details>
+<summary>Solution</summary>
+
+The contribution of the two columns is $w x + v \cdot 0$ for an observed value and $w c + v$ for a missing one. Replacing $c$
+by $c'$ and $v$ by $v' = v + w(c - c')$ gives the same predictions in both cases. The set of possible models is therefore the
+same, and least squares finds the same predictions. With a penalty on the weights a small difference remains. Without the
+indicator the constant matters.
+</details>
+
+## References
+
+1. S. van Buuren, [*Flexible Imputation of Missing Data*](https://stefvanbuuren.name/fimd/), 2nd ed. The standard work on
+   multiple imputation and chained equations. Free online.
+2. J. Josse, J. M. Chen, N. Prost, E. Scornet and G. Varoquaux, "On the consistency of supervised learning with missing
+   values", [arXiv:1902.06931](https://arxiv.org/abs/1902.06931). Why simple imputation can be optimal for prediction. Free.
+3. J. A. C. Sterne et al., "Multiple imputation for missing data in epidemiological and clinical research: potential and
+   pitfalls", *BMJ* 338 (2009), b2393, [doi:10.1136/bmj.b2393](https://doi.org/10.1136/bmj.b2393). What can go wrong in
+   practice. Free.
+4. scikit-learn User Guide, [Imputation of missing values](https://scikit-learn.org/stable/modules/impute.html). The classes
+   used here, with examples. Free.
