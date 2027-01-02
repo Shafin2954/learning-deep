@@ -1,0 +1,295 @@
+---
+course: time-series-forecasting
+chapter: 13-seasonal-smoothing
+title: "Smoothing With a Season"
+order: 13
+---
+
+## One number for each month
+
+The sales of a toy shop are four times as high in December as in February. A forecast from a level and a slope would be wrong in almost every month. Peter Winters, a student of Holt, added a third component in 1960 [1]. Besides the level and the slope the method keeps $m$ **seasonal values**, one for each position in the period. Each of them is corrected whenever its month occurs.
+
+The method is known as **Holt–Winters**. It was invented for the planning of production and is still among the most widely used methods for series with a season.
+
+## The additive method
+
+With the level $\ell_t$, the slope $b_t$ and the seasonal values $s_t$ the additive form is
+
+$$
+\begin{aligned}
+\ell_t &= \alpha\,(y_t - s_{t-m}) + (1-\alpha)(\ell_{t-1} + b_{t-1}),\\
+b_t &= \beta\,(\ell_t - \ell_{t-1}) + (1-\beta)\,b_{t-1},\\
+s_t &= \gamma\,(y_t - \ell_{t-1} - b_{t-1}) + (1-\gamma)\,s_{t-m} .
+\end{aligned} \tag{1}
+$$
+
+The first line uses the observation after removal of the season. The third line compares the observation with the expected level, and the seasonal value of this month is moved by the share $\gamma$ towards the difference. The forecast combines all three parts,
+
+$$
+\hat y_{T+h|T} = \ell_T + h\,b_T + s_{T+h-m(k+1)} , \tag{2}
+$$
+
+where $k$ is the number of complete periods in $h - 1$. In words, the latest estimate for the month in question is used.
+
+In the multiplicative form the seasonal values are factors. The observation is divided by $s_{t-m}$ in the first line, and the forecast is $(\ell_T + h\,b_T)\cdot s$. This form fits if the swings grow with the level.
+
+```python
+import numpy as np
+
+def holt_winters(y, m, alpha, beta, gamma, level, slope, season, mult=False):
+    s = list(season); f = np.empty(len(y))
+    for t, v in enumerate(y):
+        base = level + slope
+        f[t] = base * s[t] if mult else base + s[t]
+        new = alpha * (v / s[t] if mult else v - s[t]) + (1 - alpha) * base
+        slope = beta * (new - level) + (1 - beta) * slope
+        s.append(gamma * (v / base if mult else v - base) + (1 - gamma) * s[t])
+        level = new
+    def forecast(h):
+        line = level + np.arange(1, h + 1) * slope
+        return line * np.resize(s[-m:], h) if mult else line + np.resize(s[-m:], h)
+    return f, forecast
+
+def start(y, m, mult=False):
+    first, second = y[:m].mean(), y[m:2 * m].mean(); slope = (second - first) / m
+    line = first + slope * (np.arange(2 * m) - (m - 1) / 2)
+    d = (y[:2 * m] / line if mult else y[:2 * m] - line).reshape(2, m).mean(axis=0)
+    return line[0] - slope, slope, d
+
+quarters = np.array([12.0, 20, 30, 18, 16, 24, 34, 22])
+level, slope, season = start(quarters, 4)
+print(f"level {level:.2f}, slope {slope:.2f}, seasonal values {season}")
+```
+
+```output
+level 17.50, slope 1.00, seasonal values [-6.5  0.5  9.5 -3.5]
+```
+
+The starting values come from the first two years. The level is the mean of the first year, moved back to the beginning, the slope is the difference between the two yearly means per step, and the seasonal values are the mean deviations from this line.
+
+## Fitting and comparing
+
+The three parameters are found by minimizing the squared one-step errors. In the library the starting values are estimated as well.
+
+```python
+from scipy.optimize import minimize
+from statsmodels.datasets import elec_equip
+from statsmodels.tsa.holtwinters import ExponentialSmoothing
+
+def fit(y, m, mult=False):
+    init = start(y, m, mult)
+    loss = lambda p: np.mean((y - holt_winters(y, m, *p, *init, mult)[0])[m:]**2)
+    r = min((minimize(loss, (a, 0.01, g), bounds=[(0, 1)] * 3, method="L-BFGS-B") for a in (0.2, 0.7) for g in (0.1, 0.5)), key=lambda r: r.fun)
+    return r.x, holt_winters(y, m, *r.x, *init, mult)
+
+y = elec_equip.load_pandas().data.iloc[:, 0].to_numpy(); past, future = y[:-24], y[-24:]
+for name, mult in (("additive", False), ("multiplicative", True)):
+    p, (_, forecast) = fit(past, 12, mult)
+    lib = ExponentialSmoothing(past, trend="add", seasonal="mul" if mult else "add", seasonal_periods=12, initialization_method="estimated").fit()
+    print(f"{name:<15} alpha {p[0]:.2f} beta {p[1]:.2f} gamma {p[2]:.2f}   mean error over 24 months: own {np.abs(future - forecast(24)).mean():.2f}, library {np.abs(future - lib.forecast(24)).mean():.2f}")
+print(f"{'seasonal naive':<15} mean error over 24 months: {np.abs(future - np.resize(past[-12:], 24)).mean():.2f}")
+```
+
+```output
+additive        alpha 0.67 beta 0.00 gamma 0.45   mean error over 24 months: own 1.66, library 2.64
+multiplicative  alpha 0.70 beta 0.00 gamma 0.41   mean error over 24 months: own 2.30, library 3.70
+seasonal naive  mean error over 24 months: 3.78
+```
+
+
+![Forecast of the turnover by Holt–Winters and the components of the method](/figures/time-series-forecasting/holt-winters.png)
+*Figure 1. Above: the turnover and the forecast of the additive method for the last two years. Below: the level and the seasonal part as the method saw them over time. In the crisis the level falls within a few months.*
+
+The level follows changes quickly, with a large $\alpha$, while the slope is almost fixed, which is a common result. The seasonal values are corrected by almost half of each deviation, so that they describe mainly the last three years. The starting values are treated differently in the two programs, and their forecasts differ noticeably, although both use the same equations.
+
+## Additive or multiplicative
+
+For the turnover the additive form is somewhat better, since the swings have hardly grown with the level. For a strongly growing series the multiplicative form is clearly superior.
+
+```python
+rng = np.random.default_rng(0); t = np.arange(144)
+grow = np.exp(4 + 0.015 * t) * (1 + 0.25 * np.sin(2 * np.pi * t / 12)) * np.exp(rng.normal(0, 0.03, 144))
+a, b = grow[:120], grow[120:]
+for name, f in (("additive", fit(a, 12)[1][1](24)), ("multiplicative", fit(a, 12, True)[1][1](24)), ("additive on the logarithm", np.exp(fit(np.log(a), 12)[1][1](24)))):
+    print(f"{name:<26} mean percentage error {100 * np.abs(f / b - 1).mean():.1f}")
+```
+
+```output
+additive                   mean percentage error 5.5
+multiplicative             mean percentage error 3.0
+additive on the logarithm  mean percentage error 2.6
+```
+
+
+The logarithm turns the multiplicative season into an additive one, and the exponential growth becomes a straight line. It has the further advantage that the forecasts cannot become negative. The multiplicative method is not defined for series that contain zeros.
+
+## The seasonal parameter
+
+The size of $\gamma$ decides how quickly the pattern may change. Each seasonal value is updated only once per period. With $\gamma = 0.1$ and monthly data, a change of the December business needs about ten years until most of it has been learned. With $\gamma = 0.5$ two or three years are sufficient, and single unusual Decembers have a strong influence on the next forecast.
+
+With daily data and a yearly season 365 values would have to be estimated, each from a few observations. The method is not made for this. For long seasons smooth curves are used (Chapter 19), and for several seasons STL (Chapter 7) or regression.
+
+```python
+def backtest(y, method, first, h, step):
+    return np.array([y[e:e + h] - method(y[:e], h) for e in range(first, len(y) - h + 1, step)])
+
+methods = {"seasonal naive": lambda p, h: np.resize(p[-12:], h), "Holt-Winters": lambda p, h: fit(p, 12)[1][1](h)}
+def damped(p, h):
+    return ExponentialSmoothing(p, trend="add", damped_trend=True, seasonal="add", seasonal_periods=12, initialization_method="estimated").fit().forecast(h)
+methods["damped, library"] = damped
+print("mean absolute error at the horizon  " + "".join(f"{h:>6}" for h in (1, 3, 6, 12)))
+for name, f in methods.items():
+    e = np.abs(backtest(y, f, 120, 12, 6)).mean(axis=0)
+    print(f"{name:<36}" + "".join(f"{e[h - 1]:6.2f}" for h in (1, 3, 6, 12)))
+```
+
+```output
+mean absolute error at the horizon       1     3     6    12
+seasonal naive                        7.15  7.31  6.98  7.08
+Holt-Winters                          2.89  3.66  5.21  8.58
+damped, library                       3.01  3.45  4.70  6.83
+```
+
+
+For short horizons the smoothing methods are far better than the repetition of the last year, since they know the present level. At twelve months the undamped method is worse than the simple rule, as it extends each recent rise or fall for a whole year. The damped version avoids this and is the best of the three from the third month on.
+
+**Example 1.** A brewery plans with Holt–Winters forecasts of weekly sales, with $m = 52$. In one summer a football championship raises the sales of four weeks by 40%. With $\gamma = 0.3$ the forecasts for the same weeks of the next year are 12% too high, although there is no championship. The planner replaces the four values by estimates without the event before the method is updated, and adds the effect by hand for the next championship.
+
+## The family of methods
+
+Trend and season can each be absent, additive or multiplicative, and the trend may be damped. This gives a table of methods, in which the ones so far have their places.
+
+| Trend | No season | Additive season | Multiplicative season |
+|---|---|---|---|
+| none | simple smoothing | level and season | level and factors |
+| additive | Holt | Holt–Winters, additive | Holt–Winters, multiplicative |
+| additive, damped | damped trend | damped, additive | damped, multiplicative |
+
+With the addition of a model for the errors the family is called **ETS**, for error, trend and season. The next chapter shows how one member is chosen automatically.
+
+## Summary
+
+The method of Holt and Winters keeps a level, a slope and one seasonal value for each position in the period. All of them are corrected with each new observation, at speeds given by $\alpha$, $\beta$ and $\gamma$. The additive form suits swings of constant size, and the multiplicative form, or the logarithm, swings that grow with the level.
+
+The method reacts quickly to changes of the level and is strong for short horizons. It needs at least two complete periods for its start, and it is not suited for very long or several seasons. Single events should be removed before the update.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from statsmodels.datasets import co2
+from statsmodels.tsa.holtwinters import ExponentialSmoothing
+
+y = co2.load_pandas().data["co2"].resample("MS").mean().interpolate()
+past, future = y[:-60], y[-60:]
+for trend, damped in ((None, False), ("add", False), ("add", True)):
+    m = ExponentialSmoothing(past, trend=trend, damped_trend=damped, seasonal="add", seasonal_periods=12, initialization_method="estimated").fit()
+    f = m.forecast(60)
+    print(f"trend {str(trend):<5} damped {damped!s:<6} mean error {np.abs(future - f).mean():.2f}, error in the last month {(future - f).iloc[-1]:.2f}")
+```
+
+```output
+trend None  damped False  mean error 4.46, error in the last month 8.65
+trend add   damped False  mean error 1.56, error in the last month 2.52
+trend add   damped True   mean error 1.73, error in the last month 3.12
+```
+
+
+Add `seasonal="mul"`. Then examine `m.season` and compare the first with the last twelve values. Has the seasonal pattern grown?
+
+## Exercise
+
+### 1. By hand
+
+Quarterly data: the level is 100, the slope 2, and the seasonal values of the last four quarters are $10, -5, -15, 10$. Give the additive forecasts for the next five quarters.
+
+<details>
+<summary>Solution</summary>
+
+$102 + 10 = 112$, $104 - 5 = 99$, $106 - 15 = 91$, $108 + 10 = 118$ and $110 + 10 = 120$.
+</details>
+
+### 2. Factors
+
+The same with the factors $1.1, 0.95, 0.85, 1.1$ in the multiplicative form.
+
+<details>
+<summary>Solution</summary>
+
+$102 \cdot 1.1 = 112.2$, $104 \cdot 0.95 = 98.8$, $106 \cdot 0.85 = 90.1$, $108 \cdot 1.1 = 118.8$ and $110 \cdot 1.1 = 121$.
+</details>
+
+### 3. Level and season without a trend
+
+Write a version without a slope and compare its one-step errors on the turnover with those of the full method with $\beta = 0$.
+
+```
+for t, v in enumerate(y):
+    f[t] = level + s[t]
+    e = v - f[t]
+    level += alpha * e
+    s.append(s[t] + ... * e)
+```
+
+<details>
+<summary>Solution</summary>
+
+In this form of the equations the seasonal value is corrected by the one-step error, $s_t = s_{t-m} + \gamma(y_t - \ell_{t-1} - s_{t-m})$, which is (1) with $b = 0$.
+
+```python
+import numpy as np
+from statsmodels.datasets import elec_equip
+
+y = elec_equip.load_pandas().data.iloc[:, 0].to_numpy()
+def level_season(y, m, alpha, gamma):
+    level = y[:m].mean(); s = list(y[:m] - level); f = np.empty(len(y))
+    for t, v in enumerate(y):
+        f[t] = level + s[t]; e = v - f[t]
+        level += alpha * e; s.append(s[t] + gamma * e)
+    return f
+
+for alpha in (0.2, 0.5, 0.8):
+    print(f"alpha {alpha}:", *[f"gamma {g}: {np.sqrt(np.mean((y - level_season(y, 12, alpha, g))[24:]**2)):.2f}" for g in (0.0, 0.2, 0.5)])
+```
+
+```output
+alpha 0.2: gamma 0.0: 6.62 gamma 0.2: 4.70 gamma 0.5: 4.44
+alpha 0.5: gamma 0.0: 6.27 gamma 0.2: 3.50 gamma 0.5: 3.10
+alpha 0.8: gamma 0.0: 6.66 gamma 0.2: 3.56 gamma 0.5: 3.08
+```
+
+</details>
+
+### 4. A change of the season
+
+Simulate ten years of monthly data in which the peak jumps from July to December after five years. Plot or print the one-step errors by year for $\gamma = 0.1$ and $\gamma = 0.5$.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); t = np.arange(120)
+y = 100 + 15 * np.cos(2 * np.pi * (t - np.where(t < 60, 6, 11)) / 12) + rng.normal(0, 1, 120)
+for gamma in (0.1, 0.5):
+    level = y[:12].mean(); s = list(y[:12] - level); e = []
+    for k, v in enumerate(y):
+        e.append(v - level - s[k]); level += 0.1 * e[-1]; s.append(s[k] + gamma * e[-1])
+    print(f"gamma {gamma}: mean absolute error by year", np.abs(e).reshape(10, 12).mean(axis=1).round(1))
+```
+
+```output
+gamma 0.1: mean absolute error by year [ 0.   0.9  0.9  0.8  1.1 18.7 17.1 15.4 13.7 12.5]
+gamma 0.5: mean absolute error by year [ 0.   0.9  0.8  1.   1.1 18.5  9.6  5.   2.3  1.4]
+```
+
+
+After the break the larger parameter needs about four years and the smaller one more than the rest of the series. In the quiet years the smaller one is slightly better.
+</details>
+
+## References
+
+1. P. R. Winters, "Forecasting sales by exponentially weighted moving averages", *Management Science* 6 (1960), 324–342, [doi:10.1287/mnsc.6.3.324](https://doi.org/10.1287/mnsc.6.3.324). The original paper.
+2. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*, [Section 8.3, Methods with seasonality](https://otexts.com/fpp3/holt-winters.html) and [Section 8.4, A taxonomy](https://otexts.com/fpp3/taxonomy.html). Free online.
+3. statsmodels, [Exponential smoothing](https://www.statsmodels.org/stable/examples/notebooks/generated/exponential_smoothing.html). Worked examples. Free.

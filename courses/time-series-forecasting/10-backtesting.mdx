@@ -1,0 +1,287 @@
+---
+course: time-series-forecasting
+chapter: 10-backtesting
+title: "Backtesting"
+order: 10
+---
+
+## Forecasting the past
+
+Nobody wants to wait three years to learn whether a forecasting method is good. Instead we go back in time. We pretend that it is January 2012, give the method only the data that were known then, and compare its forecasts with what really happened. Repeated for many dates, this gives an honest picture. The procedure is called **backtesting**, or evaluation with a rolling origin.
+
+The **origin** is the last moment whose data the method may use. It moves forward step by step, and at each origin a complete forecast is made.
+
+![Training and test periods for a rolling origin with a growing and with a sliding window](/figures/time-series-forecasting/rolling-origin.png)
+*Figure 1. Rolling origin. Blue are the data used for training and orange the predicted steps. Above, the training data grow, and below, a window of fixed length slides along.*
+
+## Why a random division is wrong
+
+In ordinary machine learning the rows are divided at random. For time series this has two consequences. The model sees values from after the test period, and values directly before and after a test point are almost copies of it. Both make the result too good.
+
+```python
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import KFold, TimeSeriesSplit, cross_val_score
+from statsmodels.datasets import elec_equip
+
+y = elec_equip.load_pandas().data.iloc[:, 0]
+X = np.column_stack([np.arange(len(y)), y.index.month])                  # time and month as features
+forest = RandomForestRegressor(200, random_state=0)
+for name, cv in (("random division", KFold(10, shuffle=True, random_state=0)), ("rolling origin, 12 months", TimeSeriesSplit(10, test_size=12))):
+    print(f"{name:<26} mean absolute error {-cross_val_score(forest, X, y, cv=cv, scoring='neg_mean_absolute_error').mean():.2f}")
+```
+
+```output
+random division            mean absolute error 4.51
+rolling origin, 12 months  mean absolute error 6.72
+```
+
+With the random division the forest only has to fill gaps between known months. In real use it must predict beyond the last month, which is a different and harder task, and the error is much larger.
+
+A random division can be valid in a special case. If the model uses only past values of the series as features and its errors are uncorrelated, ordinary cross-validation gives correct results [2]. As soon as features carry information about the time, or the rules change, the rolling origin is the only safe choice.
+
+## The design of a backtest
+
+Five decisions define a backtest.
+
+1. **The first origin.** Enough data must lie before it, with a season at least two or three complete years.
+2. **The horizon.** It should be the one that is needed later.
+3. **The step between the origins.** A step of 1 gives the most forecasts. A larger step saves time. If a forecast is made every Monday in practice, the origins should be Mondays.
+4. **The window.** A growing window uses all past data. A sliding window keeps a fixed length and forgets old data, which helps when the rules have changed.
+5. **The refitting.** In principle the model is fitted anew at each origin. If this is too expensive, the parameters are kept for some steps, and only the data are updated.
+
+```python
+def backtest(y, method, first, h, step=1, window=None):
+    """Errors of all forecasts: one row for each origin, one column for each horizon."""
+    y = np.asarray(y, float); errors = []
+    for end in range(first, len(y) - h + 1, step):
+        past = y[max(0, end - window) if window else 0:end]
+        errors.append(y[end:end + h] - method(past, h))
+    return np.array(errors)
+
+seasonal_naive = lambda p, h: np.resize(p[-12:], h)
+average = lambda k: (lambda p, h: np.resize(p[-12 * k:].reshape(k, 12).mean(axis=0), h))
+v = y.to_numpy()
+print("mean absolute error at the horizons 1 to 12, origins from 2005 on")
+for name, f in (("last year", seasonal_naive), ("mean of 2 years", average(2)), ("mean of 5 years", average(5)), ("mean of 10 years", average(10))):
+    e = backtest(v, f, first=120, h=12)
+    print(f"{name:<17} {np.abs(e).mean():.2f}   ({len(e)} origins, {e.size} errors)")
+```
+
+```output
+mean absolute error at the horizons 1 to 12, origins from 2005 on
+last year         7.15   (126 origins, 1512 errors)
+mean of 2 years   8.11   (126 origins, 1512 errors)
+mean of 5 years   8.87   (126 origins, 1512 errors)
+mean of 10 years  11.27   (126 origins, 1512 errors)
+```
+
+Recent data are more useful than old ones in this series, since its level moves.
+
+## Dependence between the origins
+
+With 126 origins and 12 horizons there are more than 1,500 errors. They are by no means independent. The forecasts from March and from April concern almost the same months, and during the crisis all methods fail together. The effective number of observations is closer to the number of non-overlapping periods, which is about 11 years here.
+
+```python
+e1, e2 = (np.abs(backtest(v, f, 120, 12)).mean(axis=1) for f in (seasonal_naive, average(2)))
+d = e1 - e2
+block = d[:120].reshape(10, 12).mean(axis=1)
+print(f"difference of the errors {d.mean():.2f}; standard error if all origins were independent {d.std(ddof=1) / np.sqrt(len(d)):.2f}, from yearly blocks {block.std(ddof=1) / np.sqrt(10):.2f}")
+years = y.index[120:120 + len(d)].year
+print("difference by year of the origin:", {int(k): round(float(d[years == k].mean()), 1) for k in np.unique(years)})
+```
+
+```output
+difference of the errors -0.96; standard error if all origins were independent 0.19, from yearly blocks 0.56
+difference by year of the origin: {2005: -1.5, 2006: -2.9, 2007: -3.4, 2008: 0.6, 2009: -2.3, 2010: 2.6, 2011: -0.9, 2012: -0.5, 2013: -1.5, 2014: -0.0, 2015: -0.6}
+```
+
+The second line shows that the comparison is decided by single years. A report should therefore include the errors for each year, and not only the mean.
+
+## Validation inside the backtest
+
+A method may have settings, such as the number of years that are averaged. If the best setting is chosen by the backtest and the same backtest is then reported, the result is too good, as with any selection on test data. Two ways avoid this.
+
+The periods can be divided into three parts: the early origins for fitting, the middle ones for choosing, and the last ones for the final judgement. Or the choice is made anew at each origin with the errors known up to then. The second way imitates real use completely.
+
+```python
+ks = range(1, 9); table = np.array([np.abs(backtest(v, average(k), 120, 12)).mean(axis=1) for k in ks])   # method x origin
+n = table.shape[1]; chosen = []
+for i in range(24, n):
+    known = table[:, :i - 11].mean(axis=1)                               # errors whose 12 months have passed
+    chosen.append(table[known.argmin(), i])
+print(f"chosen anew at each origin: {np.mean(chosen):.2f}")
+print(f"best in hindsight:          {table[:, 24:].mean(axis=1).min():.2f}")
+print(f"last year only:             {table[0, 24:].mean():.2f}")
+```
+
+```output
+chosen anew at each origin: 7.54
+best in hindsight:          7.24
+last year only:             7.24
+```
+
+In this series averaging over more years never pays, so that the choice can only do harm. It costs 0.3 units, because in some periods a longer average had been slightly better before. The first line is the quality to be expected in use, and the second is known only afterwards.
+
+The index `i - 11` matters. At the origin $i$ the errors of the forecasts made in the last 11 months are not yet complete, as their targets lie partly in the future. Using them would be a leak.
+
+## Leaks that occur often
+
+Several errors make a backtest look better than reality.
+
+- **Preparation on the whole series.** Scaling, filling of gaps, seasonal adjustment or the choice of $\lambda$ must use data up to the origin only.
+- **Features from the future.** The weather of the target day is not known in advance. Only its forecast is, and the backtest must use archived forecasts.
+- **Revised data.** Economic figures are corrected for months after their first publication. The numbers of today were not available at that time.
+- **Delays.** If sales are reported two days late, the last two days are missing at the moment of the forecast.
+- **Survivors.** A test on the companies that exist today leaves out those that have failed.
+
+```python
+import pandas as pd
+from statsmodels.tsa.seasonal import STL
+
+s = y.asfreq("MS"); honest, leaky = [], []
+full = s - STL(s, period=12, robust=True).fit().resid                      # smoothed with the whole series
+for end in range(120, len(s) - 11, 6):
+    past = s[:end]; clean = past - STL(past, period=12, robust=True).fit().resid
+    target = s[end:end + 12].to_numpy()
+    honest.append(np.abs(target[0] - (s.iloc[end - 12] + clean.iloc[-1] - clean.iloc[-13])))
+    leaky.append(np.abs(target[0] - (s.iloc[end - 12] + full.iloc[end - 1] - full.iloc[end - 13])))
+print(f"error for the next month: smoothing with past data {np.mean(honest):.2f}, with the whole series {np.mean(leaky):.2f}")
+```
+
+```output
+error for the next month: smoothing with past data 5.20, with the whole series 4.55
+```
+
+Both forecasts use the same formula, last year's value plus the recent change. In the second the change was computed from a smoothed series that already knows the following months.
+
+**Example 1.** A team develops a forecast of admissions to a hospital. In the backtest the error is 6%, and in the first weeks of use 11%. The cause is found in the feature "number of patients on the ward in the morning". In the archive it contains the final numbers, with all late registrations. In the morning itself a fifth of the entries is missing. After the archive has been rebuilt with the values that were known at 7 o'clock, the backtest shows 10.5%.
+
+## Cost and refitting
+
+With 1,000 series, 100 origins and a model that needs a second, a backtest lasts more than a day. Fewer origins, a larger step or a sample of series reduce the time. Keeping the parameters and updating only the data usually changes the result little. The library offers this for its models with the method `append`.
+
+## Summary
+
+A backtest repeats the situation of a forecast at many past moments. At each origin the method uses only what was known then. A random division gives results that are too good, because the model sees the future and close neighbours of the test points.
+
+The horizon, the step, the window and the refitting should correspond to the later use. The errors of neighbouring origins are strongly dependent, so that the results should be shown by year. Settings are chosen inside the backtest, and preparation steps must be repeated at each origin.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+from pathlib import Path
+
+y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv", index_col="ds", parse_dates=True)["y"].to_numpy() / 1000
+def backtest(y, method, first, h, step):
+    return np.array([y[end:end + h] - method(y[:end], h) for end in range(first, len(y) - h + 1, step)])
+week = lambda p, h: np.resize(p[-168:], h)
+mixed = lambda p, h: np.resize(p[-168:], h) + (p[-24:].mean() - p[-192:-168].mean())     # correct by the level of the last day
+for name, f in (("last week", week), ("last week, corrected level", mixed)):
+    e = np.abs(backtest(y, f, 24 * 28, 24, 24))
+    print(f"{name:<27} error {e.mean():.3f} GW, worst day {e.mean(axis=1).max():.3f} GW, {len(e)} origins")
+```
+
+```output
+last week                   error 0.687 GW, worst day 2.906 GW, 122 origins
+last week, corrected level  error 0.717 GW, worst day 2.268 GW, 122 origins
+```
+
+Find the date of the worst day. Then compute the error for each weekday of the origin separately.
+
+## Exercise
+
+### 1. Counting origins
+
+A series has 60 months. The first origin lies after 36 months, the horizon is 6 and the step 3. How many forecasts are made, and which months does the last one concern?
+
+<details>
+<summary>Solution</summary>
+
+The origins are 36, 39, 42, 45, 48, 51 and 54, which are seven. The last forecast concerns the months 55 to 60.
+</details>
+
+### 2. Which window
+
+Give a reason for a growing and one for a sliding window in the forecast of the demand for electricity.
+
+<details>
+<summary>Solution</summary>
+
+The effect of holidays and of extreme temperatures is learned only from many years, which speaks for a growing window. New equipment such as heat pumps and solar panels changes the daily pattern, and old data then mislead, which speaks for a sliding window. A compromise is to keep all data and to give old ones smaller weights.
+</details>
+
+### 3. An evaluation with a gap
+
+The data are reported with a delay of two steps, and the forecast must cover the three steps after the origin. Extend the function `backtest` by a parameter `delay`.
+
+```
+def backtest(y, method, first, h, delay=0):
+    errors = []
+    for end in range(first, len(y) - h + 1):
+        f = method(y[:end - delay], ...)
+        errors.append(y[end:end + h] - f[...])
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def backtest(y, method, first, h, delay=0):
+    errors = []
+    for end in range(first, len(y) - h + 1):
+        f = method(y[:end - delay], h + delay)
+        errors.append(y[end:end + h] - f[delay:])
+    return np.array(errors)
+
+rng = np.random.default_rng(0); walk = rng.normal(size=3000).cumsum()
+naive = lambda p, h: np.full(h, p[-1])
+for d in (0, 2, 5):
+    e = backtest(walk, naive, 100, 3, d)
+    print(f"delay {d}: RMSE for the next three steps {np.sqrt(np.mean(e**2, axis=0)).round(2)}")
+```
+
+```output
+delay 0: RMSE for the next three steps [1.   1.4  1.71]
+delay 2: RMSE for the next three steps [1.71 1.99 2.23]
+delay 5: RMSE for the next three steps [2.43 2.62 2.8 ]
+```
+
+For a random walk the delay acts like a longer horizon, and the errors grow like $\sqrt{h + d}$.
+</details>
+
+### 4. A winner by chance
+
+Create 50 "methods" whose errors for 24 months are independent random numbers of the same size. Select the best on the first 12 months, and compare its error there with the error on the last 12.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); first, second = [], []
+for _ in range(2000):
+    e = np.abs(rng.normal(size=(50, 24))); k = e[:, :12].mean(axis=1).argmin()
+    first.append(e[k, :12].mean()); second.append(e[k, 12:].mean())
+print(f"selected method: first year {np.mean(first):.2f}, second year {np.mean(second):.2f}, all methods {np.sqrt(2 / np.pi):.2f}")
+```
+
+```output
+selected method: first year 0.45, second year 0.80, all methods 0.80
+```
+
+The winner was only lucky. Its advantage disappears in the second year. This is the reason for a final test period that is not used for any choice.
+</details>
+
+## References
+
+1. L. J. Tashman, "Out-of-sample tests of forecasting accuracy: an analysis and review", *International Journal of Forecasting* 16 (2000), 437–450, [doi:10.1016/S0169-2070(00)00065-0](https://doi.org/10.1016/S0169-2070(00)00065-0). The rolling origin and its variants.
+2. C. Bergmeir, R. J. Hyndman and B. Koo, "A note on the validity of cross-validation for evaluating autoregressive time series prediction", *Computational Statistics & Data Analysis* 120 (2018), 70–83, [doi:10.1016/j.csda.2017.11.003](https://doi.org/10.1016/j.csda.2017.11.003). When ordinary cross-validation is allowed.
+3. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*, [Section 5.10, Time series cross-validation](https://otexts.com/fpp3/tscv.html). Free online.
+4. scikit-learn, [Cross-validation of time series data](https://scikit-learn.org/stable/modules/cross_validation.html#cross-validation-of-time-series-data). The class `TimeSeriesSplit`. Free.

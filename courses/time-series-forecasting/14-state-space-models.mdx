@@ -1,0 +1,344 @@
+---
+course: time-series-forecasting
+chapter: 14-state-space-models
+title: "State Space Models and the Kalman Filter"
+order: 14
+---
+
+## What is seen and what is meant
+
+A navigation device receives a position from satellites every second, with an error of several metres. The true position of the car is not observed. It is known, however, how a car moves, and that it does not jump. From both, the knowledge about the movement and the imprecise measurements, the device computes an estimate that is better than either alone.
+
+Many time series have this structure. Behind the observations there is a hidden **state**, such as a position, a level or a slope, which changes according to known rules. A model that separates the two is called a **state space model**. It gives the smoothing methods of the last chapters a foundation in probability, from which intervals, a criterion for selection and the treatment of gaps follow.
+
+## Two equations
+
+The simplest case is the local level model of Chapter 11,
+
+$$
+\begin{aligned}
+y_t &= \mu_t + \varepsilon_t, & \varepsilon_t &\sim \mathcal N(0, r),\\
+\mu_{t+1} &= \mu_t + \eta_t, & \eta_t &\sim \mathcal N(0, q) .
+\end{aligned} \tag{1}
+$$
+
+The first line is the **observation equation**. It says how the measurement arises from the state. The second is the **state equation** and describes the change of the state from one step to the next. Both contain noise, with the variances $r$ and $q$.
+
+## The Kalman filter
+
+The question is what we know about $\mu_t$ after the observations $y_1, \dots, y_t$. Under normal distributions the answer is a normal distribution again, with a mean $a$ and a variance $P$. The **Kalman filter** updates these two numbers in two steps [1].
+
+*Correction.* Before the observation the state has the mean $a$ and the variance $P$. The observation has the expected value $a$ and the variance $F = P + r$. After the value $y_t$ has been seen,
+
+$$
+K = \frac{P}{P + r}, \qquad a \leftarrow a + K\,(y_t - a), \qquad P \leftarrow (1 - K)\,P . \tag{2}
+$$
+
+The number $K$ between 0 and 1 is called the **gain**. It compares the uncertainty of the state with that of the whole observation. If the state is uncertain and the measurement precise, $K$ is close to 1, and the estimate follows the observation.
+
+*Prediction.* Until the next step the state may change. The mean stays, and the variance grows, $P \leftarrow P + q$.
+
+The correction has the same form as exponential smoothing, with $K$ in the place of $\alpha$. The difference is that the gain is computed from the uncertainties and may change with time.
+
+```python
+import numpy as np
+from statsmodels.datasets import nile
+
+def kalman_level(y, q, r, a=0.0, P=1e7):
+    """Filtered means and variances, gains, and the log-likelihood."""
+    out, loglik = [], 0.0
+    for i, v in enumerate(y):
+        if np.isnan(v): K = 0.0                                     # nothing to learn from a gap
+        else:
+            F = P + r; K = P / F
+            if i > 0: loglik += -0.5 * (np.log(2 * np.pi * F) + (v - a)**2 / F)
+            a = a + K * (v - a); P = (1 - K) * P
+        out.append((a, P, K)); P = P + q
+    return np.array(out), loglik
+
+river = nile.load_pandas().data["volume"].to_numpy(float)
+out, _ = kalman_level(river, q=1469.0, r=15099.0)
+print("gain in the steps 1, 2, 5, 20, 100:", out[[0, 1, 4, 19, 99], 2].round(3))
+print("standard deviation of the level:   ", np.sqrt(out[[0, 1, 4, 19, 99], 1]).round(1))
+```
+
+```output
+gain in the steps 1, 2, 5, 20, 100: [0.998 0.523 0.297 0.267 0.267]
+standard deviation of the level:    [122.8  88.9  66.9  63.5  63.5]
+```
+
+At the start nothing is known about the level, which is expressed by a huge variance $P$. The first observation is therefore accepted completely. After about 20 steps the gain has settled at 0.27. From then on the filter *is* exponential smoothing with this $\alpha$.
+
+## Estimating the variances
+
+The variances $q$ and $r$ are usually unknown. The filter provides, as a by-product, the distribution of each observation given the past, a normal distribution with the mean $a$ and the variance $F$. The product of all these densities is the **likelihood** of the data. Its logarithm is
+
+$$
+\ln L = -\frac12\sum_t\Bigl(\ln(2\pi F_t) + \frac{(y_t - a_t)^2}{F_t}\Bigr) . \tag{3}
+$$
+
+The variances that maximize it are the estimates.
+
+```python
+from scipy.optimize import minimize
+import statsmodels.api as sm
+
+r = minimize(lambda p: -kalman_level(river, *np.exp(p))[1], np.log([1000.0, 10000.0]), method="Nelder-Mead")
+lib = sm.tsa.UnobservedComponents(river, "local level").fit(disp=False)
+print("own:        q = {:.0f}, r = {:.0f}".format(*np.exp(r.x)))
+print("statsmodels: q = {:.0f}, r = {:.0f}".format(lib.params[1], lib.params[0]))
+```
+
+```output
+own:        q = 1468, r = 15100
+statsmodels: q = 1479, r = 15078
+```
+
+## Gaps, forecasts and smoothing
+
+Missing values need no special treatment. At a gap the correction is left out, and only the uncertainty grows. A forecast is the same as a gap at the end. The filter runs on without observations, and the variance of the predicted observation is $P + hq + r$ after $h$ steps.
+
+For the analysis of the past one wants to use all data, including those after the time $t$. A second run backwards through the series provides this. It is called the **Kalman smoother**. The smoothed level is more precise than the filtered one, and it must not be used in a backtest, as it contains the future.
+
+![The flow of the Nile with the filtered level, gaps and a forecast](/figures/time-series-forecasting/kalman-nile.png)
+*Figure 1. The flow of the Nile with the level according to the Kalman filter and its 95% band. Two sections of the data were removed. The uncertainty grows in the gaps and in the forecast, and it shrinks as soon as observations arrive again.*
+
+```python
+gaps = river.copy(); gaps[20:40] = np.nan; gaps[60:80] = np.nan
+g, _ = kalman_level(gaps, *np.exp(r.x))
+q, v = np.exp(r.x)
+print("half width of the 95% band of the level")
+for name, i in (("before the first gap", 19), ("in the middle of it", 29), ("at its end", 39), ("five years later", 44)):
+    print(f"{name:<21} {1.96 * np.sqrt(g[i, 1]):.0f}")
+```
+
+```output
+half width of the 95% band of the level
+before the first gap  124
+in the middle of it   268
+at its end            358
+five years later      129
+```
+
+## The general form
+
+With vectors and matrices many models take the same form,
+
+$$
+y_t = Z\,x_t + \varepsilon_t, \qquad x_{t+1} = T\,x_t + \eta_t , \tag{4}
+$$
+
+where $x_t$ is the vector of the states, $T$ describes their movement and $Z$ the observation. For a level with a slope the state is $x = (\mu, b)$ with
+
+$$
+T = \begin{pmatrix}1 & 1\\ 0 & 1\end{pmatrix}, \qquad Z = \begin{pmatrix}1 & 0\end{pmatrix} . \tag{5}
+$$
+
+The new level is the old one plus the slope, and only the level is observed. A season adds further states, and ARIMA models can be written in this form as well. One program for the filter is sufficient for all of them.
+
+```python
+def kalman(y, T, Z, Q, r, x, P):
+    states, loglik = [], 0.0
+    for v in y:
+        F = Z @ P @ Z + r; K = P @ Z / F; e = v - Z @ x
+        loglik += -0.5 * (np.log(2 * np.pi * F) + e**2 / F)
+        x = x + K * e; P = P - np.outer(K, Z @ P)
+        states.append(x.copy()); x = T @ x; P = T @ P @ T.T + Q
+    return np.array(states), loglik
+
+rng = np.random.default_rng(0); n = 200; dt = 1.0                     # a car with a changing speed, measured with an error of 10 m
+speed = 15 + rng.normal(0, 0.5, n).cumsum(); position = speed.cumsum(); measured = position + rng.normal(0, 10, n)
+T = np.array([[1, dt], [0, 1]]); Z = np.array([1.0, 0.0])
+s, _ = kalman(measured, T, Z, np.diag([0.0, 0.25]), 100.0, np.array([0.0, 10.0]), np.diag([1e4, 1e2]))
+print(f"position: error of the measurement {np.sqrt(np.mean((measured - position)[20:]**2)):.1f} m, of the filter {np.sqrt(np.mean((s[:, 0] - position)[20:]**2)):.1f} m")
+print(f"speed:    error from differences {np.sqrt(np.mean((np.diff(measured) - speed[1:])[20:]**2)):.1f} m/s, of the filter {np.sqrt(np.mean((s[:, 1] - speed)[20:]**2)):.1f} m/s")
+```
+
+```output
+position: error of the measurement 10.2 m, of the filter 4.8 m
+speed:    error from differences 14.5 m/s, of the filter 1.1 m/s
+```
+
+The speed was never measured. The filter infers it from the positions, with a much smaller error than the differences of successive measurements.
+
+**Example 1.** A farm measures the moisture of the soil by radio sensors, which fail for hours when their batteries are cold. A state space model with a slowly falling moisture and jumps at known times of irrigation fills the gaps and gives a band for each hour. The irrigation is started when the lower limit of the band falls below a threshold. During long gaps the band widens, and the irrigation starts earlier, which is the careful choice.
+
+## ETS models and automatic selection
+
+The methods of Chapters 11 to 13 correspond to state space models in which a single random number $e_t$ drives all the states. For simple smoothing
+
+$$
+y_t = \ell_{t-1} + e_t, \qquad \ell_t = \ell_{t-1} + \alpha\,e_t . \tag{6}
+$$
+
+These are the **ETS models**. Their forecasts agree with those of the smoothing methods, and in addition they have a likelihood. Members of the family can therefore be compared by an information criterion such as
+
+$$
+\text{AICc} = -2\ln L + 2k + \frac{2k(k+1)}{n - k - 1} , \tag{7}
+$$
+
+where $k$ is the number of estimated quantities and $n$ that of the observations. It rewards a good fit and punishes every additional parameter. The model with the smallest value is chosen. The comparison needs no test period and uses all data [2].
+
+```python
+import pandas as pd
+import warnings
+from statsmodels.datasets import elec_equip
+from statsmodels.tsa.exponential_smoothing.ets import ETSModel
+
+warnings.simplefilter("ignore")
+y = elec_equip.load_pandas().data.iloc[:, 0].asfreq("MS"); past, future = y[:-24], y[-24:]
+rows = []
+for error in ("add", "mul"):
+    for trend, damped in ((None, False), ("add", False), ("add", True)):
+        for season in (None, "add", "mul"):
+            m = ETSModel(past, error=error, trend=trend, damped_trend=damped, seasonal=season, seasonal_periods=12 if season else None).fit(disp=False)
+            rows.append((f"{error}, {trend}{' damped' if damped else ''}, {season}", m.aicc, np.abs(future - m.forecast(24)).mean()))
+print(pd.DataFrame(rows, columns=["error, trend, season", "AICc", "test error"]).sort_values("AICc").head(5).round(2).to_string(index=False))
+```
+
+```output
+error, trend, season    AICc  test error
+mul, add damped, mul 1168.67        5.03
+      mul, None, mul 1172.91        4.61
+       mul, add, mul 1174.66        5.02
+add, add damped, mul 1179.27        4.86
+      add, None, mul 1182.41        4.55
+```
+
+The best models all contain a season. Among them the differences are small, and the order by the AICc is not the order on the test data. The criterion removes the clearly unsuitable models reliably. The choice among the good ones has little influence.
+
+## Intervals
+
+As the model describes a probability distribution, intervals follow from it. For complicated members they are found by simulation. Many possible futures are drawn from the model, and the quantiles are read off.
+
+```python
+m = ETSModel(past, error="add", trend=None, seasonal="add", seasonal_periods=12).fit(disp=False)
+paths = m.simulate(24, anchor="end", repetitions=2000, rng=np.random.default_rng(0))
+low, high = paths.quantile(0.025, axis=1), paths.quantile(0.975, axis=1)
+print("width of the 95% interval after 1, 6, 12 and 24 months:", (high - low).iloc[[0, 5, 11, 23]].round(1).tolist())
+print("share of the true values inside:", np.mean((future.to_numpy() > low) & (future.to_numpy() < high)))
+```
+
+```output
+width of the 95% interval after 1, 6, 12 and 24 months: [11.5, 20.2, 26.4, 37.8]
+share of the true values inside: 1.0
+```
+
+## Summary
+
+A state space model separates a hidden state from its imprecise observation. The Kalman filter updates the mean and the variance of the state with each observation, and the gain results from the two uncertainties. Gaps and forecasts are steps without a correction. The variances are estimated by maximum likelihood.
+
+Exponential smoothing is a special case, in which the gain has reached its constant value. The ETS models give every member of the family a likelihood, so that models can be compared by the AICc and intervals can be simulated.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import statsmodels.api as sm
+from statsmodels.datasets import co2
+
+y = co2.load_pandas().data["co2"].resample("MS").mean().interpolate()
+past, future = y[:-36], y[-36:]
+m = sm.tsa.UnobservedComponents(past, "local linear trend", seasonal=12).fit(disp=False, maxiter=200)
+f = m.get_forecast(36); ci = f.conf_int()
+print("mean error over 36 months:", np.abs(future - f.predicted_mean).mean().round(2))
+print("share inside the 95% interval:", ((future > ci.iloc[:, 0]) & (future < ci.iloc[:, 1])).mean().round(2))
+```
+
+```output
+mean error over 36 months: 0.88
+share inside the 95% interval: 1.0
+```
+
+Set 100 random values of `past` to `np.nan` and fit the model again. How much does the forecast change?
+
+## Exercise
+
+### 1. One step of the filter
+
+The level has the mean 20 and the variance 4. The observation noise has the variance 12. The value 28 is observed. Compute the gain, the new mean and the new variance. What changes if $r = 1$?
+
+<details>
+<summary>Solution</summary>
+
+$K = 4/16 = 0.25$, the mean $20 + 0.25 \cdot 8 = 22$ and the variance $0.75 \cdot 4 = 3$. With $r = 1$ the gain is $0.8$, the mean 26.4 and the variance 0.8.
+</details>
+
+### 2. The steady state
+
+In the steady state the variance before the correction is the same at each step, $P = (1 - K)P + q$. Show that $KP = q$, and derive formula (5) of Chapter 11 for $r = 1$.
+
+<details>
+<summary>Solution</summary>
+
+From $P = P - KP + q$ follows $KP = q$. With $K = P/(P + 1)$ this gives $P^2 = q(P + 1)$ and $P = (q + \sqrt{q^2 + 4q})/2$. Then $K = q/P = 2q/(q + \sqrt{q^2 + 4q}) = (-q + \sqrt{q^2 + 4q})/2$ after multiplication of the numerator and the denominator by $\sqrt{q^2 + 4q} - q$.
+</details>
+
+### 3. Two instruments
+
+Two instruments measure the same slowly changing temperature with the variances 1 and 4. Extend the filter by performing the correction twice in each step. Compare the error with the use of each instrument alone and with the mean of both.
+
+```
+for v1, v2 in zip(y1, y2):
+    for v, r in ((v1, 1.0), (v2, 4.0)):
+        K = ...; a += ...; P *= ...
+    P += q
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); n = 5000; q = 0.05
+x = rng.normal(0, np.sqrt(q), n).cumsum(); y1 = x + rng.normal(0, 1, n); y2 = x + rng.normal(0, 2, n)
+def run(*instruments):
+    a, P, out = 0.0, 10.0, []
+    for values in zip(*[y for y, _ in instruments]):
+        for v, (_, r) in zip(values, instruments):
+            K = P / (P + r); a += K * (v - a); P *= 1 - K
+        out.append(a); P += q
+    return np.sqrt(np.mean((np.array(out) - x)**2))
+print(f"first {run((y1, 1.0)):.3f}, second {run((y2, 4.0)):.3f}, mean of both {run(((y1 + y2) / 2, 1.25)):.3f}, both in the filter {run((y1, 1.0), (y2, 4.0)):.3f}")
+```
+
+```output
+first 0.455, second 0.667, mean of both 0.490, both in the filter 0.432
+```
+
+The filter weights each instrument by its precision. The plain mean is even worse than the better instrument alone.
+</details>
+
+### 4. What the AICc selects
+
+Simulate 60 series of length 60 from a level with noise (local level model, $q = 0.1$, $r = 1$). How often does the AICc prefer the ETS model without a trend to that with an additive trend?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import warnings
+from statsmodels.tsa.exponential_smoothing.ets import ETSModel
+
+warnings.simplefilter("ignore"); rng = np.random.default_rng(0); wins = 0
+for _ in range(60):
+    y = 50 + rng.normal(0, np.sqrt(0.1), 60).cumsum() + rng.normal(size=60)
+    wins += ETSModel(y, trend=None).fit(disp=False).aicc < ETSModel(y, trend="add").fit(disp=False).aicc
+print(f"model without a trend preferred in {wins / 60:.0%} of the cases")
+```
+
+```output
+model without a trend preferred in 77% of the cases
+```
+
+The criterion finds the simpler model in most cases, and not always, since random walks sometimes look like trends.
+</details>
+
+## References
+
+1. R. E. Kalman, "A new approach to linear filtering and prediction problems", *Journal of Basic Engineering* 82 (1960), 35–45, [doi:10.1115/1.3662552](https://doi.org/10.1115/1.3662552). The original paper.
+2. R. J. Hyndman, A. B. Koehler, R. D. Snyder and S. Grose, "A state space framework for automatic forecasting using exponential smoothing methods", *International Journal of Forecasting* 18 (2002), 439–454, [doi:10.1016/S0169-2070(01)00110-8](https://doi.org/10.1016/S0169-2070(01)00110-8). The ETS models and their selection.
+3. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*, [Section 8.5, Innovations state space models](https://otexts.com/fpp3/ets.html). Free online.
+4. statsmodels, [Time series analysis by state space methods](https://www.statsmodels.org/stable/statespace.html). `UnobservedComponents` and the general form (4). Free.

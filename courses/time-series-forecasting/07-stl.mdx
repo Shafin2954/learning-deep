@@ -1,0 +1,329 @@
+---
+course: time-series-forecasting
+chapter: 07-stl
+title: "Decomposition With STL"
+order: 7
+---
+
+## Local curves instead of averages
+
+Moving averages give every month in the window the same weight and stop at the ends. A better smoother gives near months more weight than distant ones, fits a small line instead of a mean, and works up to the last observation. This is the idea of **loess**, a local regression. The decomposition that is built on it is called **STL**, for "seasonal and trend decomposition using loess" [1].
+
+STL handles seasons of any period, allows the season to change over the years, provides values at both ends, and can ignore outliers. It has become the standard tool for decomposition.
+
+![STL decomposition of the turnover with a slowly changing season](/figures/time-series-forecasting/stl-decomposition.png)
+*Figure 1. STL decomposition of the turnover. The trend is available up to both ends, and the pattern of the season changes slowly over the years. The bars mark 10 units.*
+
+## Loess
+
+For the value of the smooth curve at the time $t_0$, a straight line is fitted to the $q$ nearest observations by weighted least squares. The weights fall with the distance according to the tricube function
+
+$$
+w(t) = \Bigl(1 - \Bigl|\frac{t - t_0}{d}\Bigr|^3\Bigr)^3 , \tag{1}
+$$
+
+where $d$ is the distance to the farthest of the $q$ observations. The value of the line at $t_0$ is the result. The calculation is repeated for each time.
+
+```python
+import numpy as np
+
+def loess(y, q, weights=None):
+    n = len(y); t = np.arange(n); out = np.empty(n)
+    weights = np.ones(n) if weights is None else weights
+    for i in range(n):
+        d = np.abs(t - i); near = np.argsort(d, kind="stable")[:q]
+        w = (1 - (d[near] / (d[near].max() + 1e-9))**3)**3 * weights[near]
+        x = t[near] - i; W = w.sum(); mx, my = (w @ x) / W, (w @ y[near]) / W
+        slope = (w @ ((x - mx) * (y[near] - my))) / (w @ (x - mx)**2)
+        out[i] = my - slope * mx                                          # value of the line at x = 0
+    return out
+
+rng = np.random.default_rng(0); t = np.arange(120)
+truth = 10 * np.sin(t / 20); noisy = truth + rng.normal(0, 3, 120)
+for q in (7, 15, 31, 61):
+    s = loess(noisy, q)
+    print(f"q = {q:>2}: error {np.sqrt(np.mean((s - truth)**2)):.2f}, at the last point {abs(s[-1] - truth[-1]):.2f}")
+```
+
+```output
+q =  7: error 1.55, at the last point 3.50
+q = 15: error 1.13, at the last point 3.19
+q = 31: error 0.70, at the last point 1.27
+q = 61: error 1.26, at the last point 2.78
+```
+
+
+A small $q$ follows the noise, and a large one flattens the curve. At the last point the error is larger than on average, since neighbours are available on one side only. The choice of the window is the same compromise between variance and bias as with nearest neighbours.
+
+## The steps of STL
+
+The algorithm alternates between season and trend until both settle. In each round the following happens.
+
+1. Subtract the present trend from the series.
+2. Divide the result into 12 series, one for all Januaries, one for all Februaries and so on. Smooth each of them by loess. This gives a season that can change from year to year.
+3. Remove from this preliminary season any slow movement that it has taken up from the trend, by moving averages.
+4. Subtract the season from the series, and smooth the result by loess. This is the new trend.
+
+Step 2 is the essential difference from the classical procedure, which used one mean for all Januaries.
+
+```python
+def stl(y, m, seasonal, trend, rounds=5, weights=None):
+    n = len(y); T = np.zeros(n); average = lambda v, k: np.convolve(v, np.ones(k) / k, mode="valid")
+    for _ in range(rounds):
+        d = y - T; C = np.empty(n + 2 * m)
+        for i in range(m):                                                # one smooth curve for each month
+            s = loess(d[i::m], seasonal, None if weights is None else weights[i::m])
+            C[i::m] = np.r_[2 * s[0] - s[1], s, 2 * s[-1] - s[-2]]         # continue it by one period on both sides
+        low = loess(average(average(average(C, m), m), 3), m + 1 - m % 2)  # slow part of the season
+        S = C[m:-m] - low
+        T = loess(y - S, trend, weights)
+    return T, S, y - T - S
+
+from statsmodels.datasets import elec_equip
+from statsmodels.tsa.seasonal import STL
+
+y = elec_equip.load_pandas().data.iloc[:, 0][-252:]                       # 21 complete years
+T, S, R = stl(y.to_numpy(), 12, seasonal=7, trend=23)
+lib = STL(y, period=12, seasonal=7, trend=23).fit()
+print(f"largest difference from statsmodels: trend {np.abs(T - lib.trend).max():.2f}, season {np.abs(S - lib.seasonal).max():.2f}")
+print(f"standard deviations: trend {lib.trend.std():.1f}, season {lib.seasonal.std():.1f}, remainder {lib.resid.std():.1f}")
+```
+
+```output
+largest difference from statsmodels: trend 0.01, season 0.02
+standard deviations: trend 11.9, season 8.7, remainder 1.8
+```
+
+
+The short version reproduces the library closely. The remaining differences are largest at the ends, where the seasonal curves are continued in a slightly different way.
+
+## The two windows
+
+Two numbers have to be chosen. The window of the season, `seasonal`, counts years. It must be odd and at least 7. A small value lets the season change quickly, and a large one keeps it almost constant. The window of the trend, `trend`, counts months. Its default is the smallest odd number above $1.5\,m/(1 - 1.5/\text{seasonal})$.
+
+```python
+from statsmodels.datasets import co2
+
+carbon = co2.load_pandas().data["co2"].resample("MS").mean().interpolate()
+print("seasonal curves   window   spread between highest and lowest month, 1965 and 1995")
+for kind, degree, s in (("lines", 1, 7), ("lines", 1, 21), ("lines", 1, 101), ("constants", 0, 101)):
+    r = STL(carbon, period=12, seasonal=s, seasonal_deg=degree).fit().seasonal
+    print(f"{kind:<15}   {s:>6}   {np.ptp(r['1965']):.2f}   {np.ptp(r['1995']):.2f}")
+```
+
+```output
+seasonal curves   window   spread between highest and lowest month, 1965 and 1995
+lines                  7   5.65   6.51
+lines                 21   5.64   6.45
+lines                101   5.67   6.50
+constants            101   6.02   6.10
+```
+
+
+With local lines the seasonal swing of the carbon dioxide grows from 1965 to 1995 for every window. Measurements confirm this growth, which is attributed mainly to stronger plant growth in the north. With local constants (`seasonal_deg=0`) and a very large window the procedure becomes similar to the classical one. The season is then almost the same in all years, and the change is hidden in the remainder.
+
+## Resistance to outliers
+
+With the option `robust=True` an outer loop is added. After each pass the size of the remainders is examined, and observations with unusually large ones receive a smaller weight in all regressions, down to zero. Strikes and wrong entries then hardly influence trend and season, and they appear where they belong, in the remainder.
+
+```python
+import pandas as pd
+z = y.copy(); z["2004-05"] -= 60
+i = z.index.get_loc(pd.Timestamp("2004-05-01"))
+for robust in (False, True):
+    a, b = STL(y, period=12, robust=robust).fit(), STL(z, period=12, robust=robust).fit()
+    print(f"robust = {robust!s:<5}  largest change of the trend {np.abs(a.trend - b.trend).max():4.1f}, of the season {np.abs(a.seasonal - b.seasonal).max():4.1f}, remainder of the month {b.resid.iloc[i]:6.1f}")
+```
+
+```output
+robust = False  largest change of the trend  4.8, of the season 15.8, remainder of the month  -38.5
+robust = True   largest change of the trend  0.3, of the season  1.2, remainder of the month  -58.0
+```
+
+
+Without the option part of the disturbance flows into trend and season. With it almost the whole 60 units remain in the remainder. This makes the method a good detector of outliers in series with a season (Data Wrangling & EDA, Chapter 10).
+
+## Several seasons
+
+Hourly data often have two seasons, the day and the week. The extension **MSTL** removes them one after the other, beginning with the shortest period, and repeats the process.
+
+```python
+import statsmodels.api as sm
+from pathlib import Path
+from statsmodels.tsa.seasonal import MSTL
+
+demand = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv", index_col="ds", parse_dates=True)["y"] / 1000
+r = MSTL(demand, periods=(24, 168)).fit()
+print("standard deviations (GW): series {:.2f}, trend {:.2f}, day {:.2f}, week {:.2f}, remainder {:.2f}".format(
+    demand.std(), r.trend.std(), r.seasonal["seasonal_24"].std(), r.seasonal["seasonal_168"].std(), r.resid.std()))
+print("hours with the largest remainders:", [str(t)[:16] for t in r.resid.abs().nlargest(40).index.normalize().unique()[:4]])
+```
+
+```output
+standard deviations (GW): series 1.74, trend 0.54, day 1.34, week 0.73, remainder 0.57
+hours with the largest remainders: ['2012-01-26 00:00', '2012-01-31 00:00', '2012-01-17 00:00', '2012-02-15 00:00']
+```
+
+
+![Electricity demand split into trend, daily season, weekly season and remainder](/figures/time-series-forecasting/mstl-demand.png)
+*Figure 2. Four weeks of the electricity demand, split by MSTL. The daily and weekly parts are regular, and the trend hardly moves within a month. The remainder shows unusual days, such as the public holiday on Monday, 12 March, and the warm days that followed.*
+
+The days with the largest remainders deserve an explanation. The 26th of January is Australia Day, a public holiday. Other unusual days follow the weather, which no fixed rhythm can contain.
+
+**Example 1.** A provider of videos wants to know whether a new start page has increased the use. The raw numbers rise by 12% in the month after the change. An STL decomposition with the weekly and the yearly season shows that 9% is usual for this month, as it is November. In the adjusted series a rise of about 3% remains, which is also within the range of the remainder in earlier months. No effect can be claimed from this comparison alone.
+
+## Forecasts from a decomposition
+
+STL provides a simple method of forecasting. The adjusted series is forecast by a method without a season, and the last seasonal year is repeated. The class `STLForecast` connects both steps.
+
+```python
+from statsmodels.tsa.forecasting.stl import STLForecast
+from statsmodels.tsa.holtwinters import SimpleExpSmoothing
+
+y = y.asfreq("MS"); errors = []
+for end in range(130, len(y) - 11, 4):                        # 28 starting points, always the next 12 months
+    past, future = y[:end], y[end:end + 12].to_numpy()
+    f = STLForecast(past, SimpleExpSmoothing, model_kwargs={"initialization_method": "estimated"}, period=12).fit().forecast(12)
+    errors.append([np.abs(future - f).mean(), np.abs(future - past[-12:].to_numpy()).mean()])
+print("mean absolute error: STL with smoothing {:.2f}, last year repeated {:.2f}".format(*np.mean(errors, axis=0)))
+```
+
+```output
+mean absolute error: STL with smoothing 5.48, last year repeated 7.29
+```
+
+
+Exponential smoothing is the subject of Chapter 11. A multiplicative season is treated by taking logarithms before and the exponential afterwards, since STL itself is additive.
+
+## Summary
+
+STL splits a series with the help of local regressions. Each position of the season has its own smooth curve over the years, so that the season may change. Trend and season are available up to the last observation, and the robust form keeps outliers in the remainder.
+
+The window of the season determines how quickly it may change, and the window of the trend how smooth the trend is. MSTL treats several seasons. Together with a simple method for the adjusted series, STL can also be used for forecasts.
+
+## Try it Yourself
+
+```python
+import matplotlib.pyplot as plt
+import numpy as np
+from statsmodels.datasets import elec_equip
+from statsmodels.tsa.seasonal import STL
+
+y = elec_equip.load_pandas().data.iloc[:, 0]
+for s in (7, 35):
+    r = STL(y, period=12, seasonal=s, robust=True).fit()
+    aug = r.seasonal[r.seasonal.index.month == 8]
+    print(f"seasonal window {s:>2}: August from {aug.iloc[0]:.1f} in 1995 to {aug.iloc[-1]:.1f} in {aug.index[-1].year}; remainder {r.resid.std():.2f}")
+r.plot(); plt.show()
+```
+
+```output
+seasonal window  7: August from -7.3 in 1995 to -12.8 in 2015; remainder 3.05
+seasonal window 35: August from -8.8 in 1995 to -13.2 in 2015; remainder 2.91
+```
+
+
+Change the window of the trend with `trend=13` and `trend=61`. Where does the crisis appear in each case?
+
+## Exercise
+
+### 1. Weights
+
+Compute the tricube weights (1) for the relative distances $0, 0.5, 0.8$ and $1$.
+
+<details>
+<summary>Solution</summary>
+
+$1$, $(1 - 0.125)^3 \approx 0.67$, $(1 - 0.512)^3 \approx 0.12$ and $0$. The weight falls slowly at first and then quickly.
+</details>
+
+### 2. Which window
+
+A seasonal pattern depends on school holidays that have changed gradually over 30 years. Another depends on the position of the sun. Which seasonal windows are suitable?
+
+<details>
+<summary>Solution</summary>
+
+A small window, such as 7 to 13, for the first, so that the pattern can follow the change. A large window for the second, as the pattern is constant and more years give a more precise estimate.
+</details>
+
+### 3. Robust weights
+
+The outer loop uses the weights $\rho = (1 - u^2)^2$ for $u = |R|/(6\operatorname{median}|R|) < 1$ and 0 otherwise. Extend the function `loess` from the text by an outer loop and apply it to a series with two outliers.
+
+```
+w = np.ones(n)
+for _ in range(5):
+    s = loess(y, q, w)
+    u = np.abs(y - s) / (...)
+    w = ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def loess(y, q, weights):
+    n = len(y); t = np.arange(n); out = np.empty(n)
+    for i in range(n):
+        d = np.abs(t - i); near = np.argsort(d, kind="stable")[:q]
+        w = (1 - (d[near] / (d[near].max() + 1e-9))**3)**3 * weights[near] + 1e-12
+        c = np.polyfit(t[near] - i, y[near], 1, w=np.sqrt(w)); out[i] = c[1]
+    return out
+
+rng = np.random.default_rng(0); t = np.arange(100)
+truth = 5 * np.sin(t / 15); y = truth + rng.normal(0, 0.5, 100); y[[30, 70]] += 15
+w = np.ones(100); print(f"error without weights: {np.abs(loess(y, 21, w) - truth).max():.2f}")
+for _ in range(5):
+    s = loess(y, 21, w); u = np.abs(y - s) / (6 * np.median(np.abs(y - s)))
+    w = np.where(u < 1, (1 - u**2)**2, 0)
+print(f"error with robust weights: {np.abs(s - truth).max():.2f}, weights of the outliers {w[[30, 70]]}")
+```
+
+```output
+error without weights: 1.58
+error with robust weights: 0.46, weights of the outliers [0. 0.]
+```
+
+</details>
+
+### 4. Detecting planted outliers
+
+Add 10 errors of $\pm 15$ at random places to the turnover. Mark values as outliers if the remainder of STL exceeds 3 robust standard deviations ($1.4826$ times the median absolute deviation). Compare the numbers of errors that are found with and without the option `robust`.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from statsmodels.datasets import elec_equip
+from statsmodels.tsa.seasonal import STL
+
+y = elec_equip.load_pandas().data.iloc[:, 0]; rng = np.random.default_rng(0)
+found = {False: [], True: []}; false = {False: [], True: []}
+for _ in range(10):
+    z = y.copy(); k = rng.choice(len(y), 10, replace=False); z.iloc[k] += rng.choice([-15, 15], 10)
+    for robust in found:
+        r = STL(z, period=12, robust=robust).fit().resid.to_numpy()
+        flag = np.abs(r - np.median(r)) > 3 * 1.4826 * np.median(np.abs(r - np.median(r)))
+        found[robust].append(flag[k].mean()); false[robust].append(flag.sum() - flag[k].sum())
+for robust in found: print(f"robust = {robust!s:<5}: found {np.mean(found[robust]):.0%}, other months marked {np.mean(false[robust]):.1f}")
+```
+
+```output
+robust = False: found 93%, other months marked 8.8
+robust = True : found 96%, other months marked 33.8
+```
+
+
+The robust form finds more of the planted errors and keeps them out of trend and season. It also marks many other months. Its curves follow the normal months closely, so that their remainders are small and the limit of three deviations is low. Some of the marked months belong to the crisis, when the real turnover fell abruptly. In practice the limit is set higher, and every marked value is examined.
+</details>
+
+## References
+
+1. R. B. Cleveland, W. S. Cleveland, J. E. McRae and I. Terpenning, "STL: a seasonal-trend decomposition procedure based on loess", *Journal of Official Statistics* 6 (1990), 3–73. The original description, with the choice of the windows.
+2. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*, [Section 3.6, STL decomposition](https://otexts.com/fpp3/stl.html). Free online.
+3. K. Bandara, R. J. Hyndman and C. Bergmeir, "MSTL: a seasonal-trend decomposition algorithm for time series with multiple seasonal patterns", [arXiv:2107.13462](https://arxiv.org/abs/2107.13462) (2021). The extension to several seasons. Free.
+4. statsmodels, [STL decomposition](https://www.statsmodels.org/stable/examples/notebooks/generated/stl_decomposition.html). Worked examples. Free.
