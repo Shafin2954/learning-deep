@@ -1,0 +1,344 @@
+---
+course: data-wrangling-eda
+chapter: 30-distribution-shift
+title: "When the Data Change"
+order: 30
+---
+
+## Yesterday's customers
+
+A model learns from the past and is used in the future. Between the two the world moves. New products appear, a sensor is
+replaced, a competitor closes, a law changes. If the distribution of the data in use differs from that in training, we speak
+of **distribution shift**. The model may then become worse without any change in its code and without an error message.
+
+Let $x$ stand for the features and $y$ for the target. Their joint distribution can be written in two ways,
+$p(x, y) = p(x)\,p(y \mid x) = p(y)\,p(x \mid y)$. Three simple kinds of shift correspond to the parts that change.
+
+With a **covariate shift** the distribution $p(x)$ of the features changes, while the relation $p(y \mid x)$ remains. More
+young people buy insurance, but the risk of a person of a given age is the same as before. With a **label shift** the
+frequency $p(y)$ of the classes changes. In a wave of influenza more patients have the disease, and the symptoms of the ill
+are the same as always. With a **concept shift** the relation $p(y \mid x)$ itself changes. The same income no longer means
+the same ability to repay, because rents have risen.
+
+## Consequences for a model
+
+A concept shift always harms. For a covariate shift the matter is more subtle. If the model describes the relation correctly
+everywhere, it remains right when other values of $x$ become frequent. It fails where it was wrong before and where few
+training data were available.
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import LinearRegression
+
+def truth(x):
+    return np.sin(x) + 0.3 * x
+
+rng = np.random.default_rng(0)
+x_train = rng.normal(2, 1, 2000)
+y_train = truth(x_train) + rng.normal(0, 0.2, 2000)
+models = {"line": LinearRegression(), "boosted trees": HistGradientBoostingRegressor(random_state=0)}
+for m in models.values():
+    m.fit(x_train[:, None], y_train)
+print(f"{'mean of x in use':<18}" + "".join(f"{name:>15}" for name in models))
+for centre in (2, 3, 4, 6):
+    x = rng.normal(centre, 1, 5000)
+    y = truth(x) + rng.normal(0, 0.2, 5000)
+    print(f"{centre:<18}" + "".join(f"{((m.predict(x[:, None]) - y)**2).mean()**0.5:15.2f}" for m in models.values()))
+```
+
+```output
+mean of x in use             line  boosted trees
+2                            0.47           0.21
+3                            0.54           0.22
+4                            0.70           0.37
+6                            0.92           1.55
+```
+
+The relation between $x$ and $y$ is the same in all four rows. The line was a compromise for the region around 2 and becomes
+worse as soon as the cases move. The flexible model remains good as long as the new cases lie in the region of the training
+data. At 6 it has no data and fails as well.
+
+![A fitted line and boosted trees inside and outside the range of the training data](/figures/data-wrangling-eda/covariate-shift.png)
+*Figure 1. Training data (grey) and two models. The curves are reliable only where training data exist. New cases on the right (orange axis marks) are predicted badly by both. (Simulated data.)*
+
+## Comparing column by column
+
+To detect a shift we compare each feature between the training data and recent data. For numeric columns the
+**Kolmogorov–Smirnov statistic** is useful. It is the largest vertical distance between the two empirical distribution
+functions of Chapter 12 and lies between 0 and 1. For categories the shares are compared.
+
+In the practice of credit scoring the **population stability index** is common. The range is divided into bins, for example
+the deciles of the training data. Let $p_b$ and $q_b$ be the shares of the training data and of the new data in bin $b$. Then
+
+$$
+\mathrm{PSI} = \sum_b (q_b - p_b)\,\ln\frac{q_b}{p_b} . \tag{1}
+$$
+
+It is zero for equal shares and grows with every difference. Traditional limits call values below $0.1$ small and values
+above $0.25$ large. These limits are conventions without a theoretical basis.
+
+```python
+from scipy import stats
+
+def psi(a, b, bins=10):
+    edges = np.quantile(a, np.linspace(0, 1, bins + 1)[1:-1])
+    p = np.bincount(np.searchsorted(edges, a), minlength=bins) / len(a)
+    q = np.bincount(np.searchsorted(edges, b), minlength=bins) / len(b)
+    p, q = np.maximum(p, 1e-4), np.maximum(q, 1e-4)
+    return ((q - p) * np.log(q / p)).sum()
+
+rng = np.random.default_rng(1)
+a = rng.normal(0, 1, 20_000)
+for shift in (0, 0.05, 0.3, 0.6):
+    b = rng.normal(shift, 1, 20_000)
+    test = stats.ks_2samp(a, b)
+    print(f"shift by {shift:<4} sd: KS {test.statistic:.3f} (p = {test.pvalue:.0e}), PSI {psi(a, b):.3f}")
+```
+
+```output
+shift by 0    sd: KS 0.006 (p = 9e-01), PSI 0.001
+shift by 0.05 sd: KS 0.026 (p = 2e-06), PSI 0.004
+shift by 0.3  sd: KS 0.127 (p = 2e-140), PSI 0.098
+shift by 0.6  sd: KS 0.240 (p = 0e+00), PSI 0.356
+```
+
+With 20,000 cases even a shift of a twentieth of a standard deviation is highly significant. For large datasets p-values are
+therefore no help, since almost every difference is "significant". What matters is the size of the difference and its effect
+on the predictions.
+
+## A classifier as a detector
+
+Two datasets can agree in every single column and differ in the combinations. To find such differences we let a model search
+for them. We label the training rows with 0 and the new rows with 1, and train a classifier to distinguish the two. This is
+called **adversarial validation** or a classifier two-sample test [1]. If the distributions are equal, the classifier can
+only guess, and its AUC in cross-validation is near $0.5$. A value near 1 means that the two datasets are easy to tell apart.
+
+```python
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.inspection import permutation_importance
+from sklearn.model_selection import cross_val_score, train_test_split
+
+def customers(n, rng, corr, app):
+    z = rng.multivariate_normal([0, 0], [[1, corr], [corr, 1]], n)
+    return pd.DataFrame({"income": z[:, 0], "spending": z[:, 1], "uses_app": rng.random(n) < app, "age": rng.normal(45, 12, n)}).astype(float)
+
+def adversarial(a, b):
+    X, s = pd.concat([a, b], ignore_index=True), np.r_[np.zeros(len(a)), np.ones(len(b))]
+    clf = HistGradientBoostingClassifier(max_iter=80, random_state=0)
+    auc = cross_val_score(clf, X, s, cv=5, scoring="roc_auc").mean()
+    Xa, Xb, sa, sb = train_test_split(X, s, random_state=0)
+    imp = permutation_importance(clf.fit(Xa, sa), Xb, sb, scoring="roc_auc", n_repeats=5, random_state=0).importances_mean
+    return auc, dict(zip(X.columns, imp.round(2).tolist()))
+
+rng = np.random.default_rng(2)
+base = customers(4000, rng, corr=0.7, app=0.3)
+for name, other in (("no change", customers(4000, rng, 0.7, 0.3)), ("more app users", customers(4000, rng, 0.7, 0.6)),
+                    ("relation changed", customers(4000, rng, 0.0, 0.3))):
+    auc, imp = adversarial(base, other)
+    print(f"{name:<17} AUC {auc:.2f}, importance {imp}")
+```
+
+```output
+no change         AUC 0.49, importance {'income': 0.02, 'spending': 0.0, 'uses_app': -0.0, 'age': 0.0}
+more app users    AUC 0.63, importance {'income': 0.0, 'spending': -0.0, 'uses_app': 0.13, 'age': 0.0}
+relation changed  AUC 0.69, importance {'income': 0.21, 'spending': 0.21, 'uses_app': 0.0, 'age': 0.0}
+```
+
+In the third case income and spending have the same distributions as before, and no comparison of single columns would report
+anything. The classifier finds the changed relation. The importance of the features shows where to look.
+
+The method has a second use. If the training data and the test data of a project are easy to distinguish, a random validation
+will not predict the test result. One can then build a validation set from those training rows that look most like the test
+data. Features that serve only to recognize the period, such as a growing customer number, are removed.
+
+## What to do about a shift
+
+The first step is to find the **cause**. Many shifts are errors. A unit was changed from euros to cents, a field is no longer
+filled, a join loses rows. Such faults are repaired in the data.
+
+If the change is real and labelled data from the new situation exist, the model is **trained again**, with more weight on
+recent data or on recent data alone. How far back the training data should reach is a question for the validation by time.
+
+For a pure covariate shift the training cases can be **weighted**. Each case receives the weight
+$w(x) = p_{\text{new}}(x)/p_{\text{old}}(x)$, so that the weighted training data resemble the new data. The ratio follows
+from the adversarial classifier. If $\hat s(x)$ is its estimated probability that a case is new and both samples have the
+same size, then $w(x) = \hat s(x)/(1 - \hat s(x))$.
+
+```python
+rng = np.random.default_rng(3)
+x_new = rng.normal(3.5, 0.7, 2000)                                # features of the new cases, without targets
+both, s = np.r_[x_train, x_new][:, None], np.r_[np.zeros(2000), np.ones(2000)]
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import PolynomialFeatures
+clf = make_pipeline(PolynomialFeatures(2), LogisticRegression()).fit(both, s)
+p = clf.predict_proba(x_train[:, None])[:, 1]
+w = p / (1 - p)
+y_new = truth(x_new) + rng.normal(0, 0.2, 2000)
+for name, weights in (("equal weights", None), ("weighted", w)):
+    m = LinearRegression().fit(x_train[:, None], y_train, sample_weight=weights)
+    print(f"line, {name:<14} error on new cases {((m.predict(x_new[:, None]) - y_new)**2).mean()**0.5:.2f}")
+print(f"effective number of cases: {w.sum()**2 / (w**2).sum():.0f} of 2000")
+```
+
+```output
+line, equal weights  error on new cases 0.64
+line, weighted       error on new cases 0.25
+effective number of cases: 298 of 2000
+```
+
+The weighted line fits the new region much better. The price is that a few cases carry most of the weight. The effective
+number of cases, $(\sum w)^2/\sum w^2$, measures the loss. If the new cases lie where no old ones exist, weighting cannot
+help.
+
+For a label shift the predicted probabilities can be corrected by the new frequencies of the classes, as shown in Chapter 3
+of Probability & Statistics for a changed base rate. For a concept shift only new labels help.
+
+## Monitoring
+
+A model in use is watched continuously. The inputs are compared with the training data each day or week, as well as the share
+of missing values and unknown categories. The distribution of the predictions is a very useful summary, because it reacts to
+all features at once. Rabanser and co-authors compared many methods for detecting shifts and found that tests on the outputs
+of a classifier work well [2].
+
+The true outcome is often known only after weeks or months. As soon as it arrives, the quality is computed and compared with
+that of a simple baseline. An alarm should be rare and lead to a fixed action. If it rings every day, nobody listens.
+
+## Summary
+
+The distribution of the data can change in the features, in the frequency of the classes, or in the relation between them. A
+change in the features harms a model where it was inaccurate or had no data. A change of the relation always harms.
+
+Single columns are compared by the Kolmogorov–Smirnov statistic or the stability index, whole tables by a classifier that
+tries to tell old from new. Errors in the data are repaired. Real changes call for new training, weights or corrected base
+rates. The inputs, the predictions and finally the outcomes are monitored in use.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import statsmodels.api as sm
+from scipy import stats
+
+sea = sm.datasets.elnino.load_pandas().data.set_index("YEAR")      # monthly sea temperatures 1950-2010
+early, late = sea.loc[1950:1976].to_numpy().ravel(), sea.loc[1977:2010].to_numpy().ravel()
+print(f"all months: mean {early.mean():.2f} -> {late.mean():.2f}, KS {stats.ks_2samp(early, late).statistic:.2f}")
+for month in ("JAN", "APR", "JUL", "OCT"):
+    a, b = sea.loc[1950:1976, month], sea.loc[1977:2010, month]
+    r = stats.ks_2samp(a, b)
+    print(f"{month}: mean {a.mean():.2f} -> {b.mean():.2f}, KS {r.statistic:.2f}, p = {r.pvalue:.3f}")
+```
+
+```output
+all months: mean 22.81 -> 23.32, KS 0.10
+JAN: mean 24.04 -> 24.67, KS 0.43, p = 0.005
+APR: mean 25.15 -> 25.58, KS 0.22, p = 0.369
+JUL: mean 21.52 -> 21.92, KS 0.34, p = 0.045
+OCT: mean 20.51 -> 21.14, KS 0.33, p = 0.053
+```
+
+For all months together the seasonal differences hide much of the change. Within a single month the distributions before and
+after the mid-1970s differ visibly. Compare two halves of the early period with each other to see how large the statistic
+becomes without a shift.
+
+## Exercise
+
+### 1. Naming the shift
+
+Which kind of shift is present? (a) A bank opens branches in a second country, and the relation between income and default is
+the same there. (b) Spammers invent a new wording. (c) During a campaign the share of buyers among the visitors doubles, and
+the buyers behave as before.
+
+<details>
+<summary>Solution</summary>
+
+(a) Covariate shift, if the relation is really the same. (b) Concept shift, since the same words now have a different meaning
+for the class. In part it is also a shift of the features, because new words appear. (c) Label shift.
+</details>
+
+### 2. The index by hand
+
+In the training data the three bins contain 50%, 30% and 20%, in the new data 40%, 30% and 30%. Compute the PSI.
+
+<details>
+<summary>Solution</summary>
+
+$(0.4 - 0.5)\ln 0.8 + 0 + (0.3 - 0.2)\ln 1.5 = 0.0223 + 0.0405 = 0.063$. By the usual convention this is a small change.
+</details>
+
+### 3. Correcting a changed base rate
+
+A classifier was trained with a share $\pi$ of positive cases. In use the share is $\pi'$, and the distribution of the
+features within each class is unchanged. Complete the function that corrects the predicted probabilities.
+
+*Hint.* The odds change by the factor $\frac{\pi'/(1 - \pi')}{\pi/(1 - \pi)}$.
+
+```
+import numpy as np
+
+def adjust(p, pi, pi_new):
+    odds = p / (1 - p) * ...
+    return ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss
+
+def adjust(p, pi, pi_new):
+    odds = p / (1 - p) * (pi_new / (1 - pi_new)) / (pi / (1 - pi))
+    return odds / (1 + odds)
+
+rng = np.random.default_rng(0)
+def sample(n, share):
+    y = (rng.random(n) < share).astype(int)
+    return rng.normal(0, 1, (n, 2)) + 1.2 * y[:, None], y
+
+X, y = sample(5000, 0.5)
+m = LogisticRegression().fit(X, y)
+Xn, yn = sample(20_000, 0.1)
+p = m.predict_proba(Xn)[:, 1]
+q = adjust(p, 0.5, 0.1)
+print(f"true share {yn.mean():.3f}; average prediction {p.mean():.3f}, corrected {q.mean():.3f}")
+print(f"log loss {log_loss(yn, p):.3f}, corrected {log_loss(yn, q):.3f}")
+```
+
+```output
+true share 0.102; average prediction 0.313, corrected 0.097
+log loss 0.420, corrected 0.223
+```
+
+The order of the cases does not change, so the AUC stays the same. The probabilities become correct again.
+</details>
+
+### 4. The weight from a classifier
+
+Let $s = 1$ denote the new data and $s = 0$ the old data, with equal sample sizes. Show that
+$\frac{P(s = 1 \mid x)}{P(s = 0 \mid x)} = \frac{p_{\text{new}}(x)}{p_{\text{old}}(x)}$. Why does the weighted average of the
+training losses estimate the error on the new data?
+
+<details>
+<summary>Solution</summary>
+
+By Bayes' theorem $P(s = 1 \mid x) \propto p_{\text{new}}(x) \cdot \frac12$ and
+$P(s = 0 \mid x) \propto p_{\text{old}}(x) \cdot \frac12$ with the same constant, and the quotient gives the claim. For a
+loss $\ell(x, y)$ and an unchanged $p(y \mid x)$ we have
+$E_{\text{old}}[w(x)\,\ell] = \iint \frac{p_{\text{new}}(x)}{p_{\text{old}}(x)}\,\ell\;p_{\text{old}}(x)\,p(y \mid x)\,dx\,dy = E_{\text{new}}[\ell]$.
+The identity requires $p_{\text{old}}(x) > 0$ wherever $p_{\text{new}}(x) > 0$.
+</details>
+
+## References
+
+1. D. Lopez-Paz and M. Oquab, "Revisiting classifier two-sample tests", [arXiv:1610.06545](https://arxiv.org/abs/1610.06545).
+   The theory of detecting a difference with a classifier. Free.
+2. S. Rabanser, S. Günnemann and Z. C. Lipton, "Failing loudly: an empirical study of methods for detecting dataset shift",
+   [arXiv:1810.11953](https://arxiv.org/abs/1810.11953). A comparison of detection methods. Free.
+3. D. Sculley et al.,
+   ["Hidden technical debt in machine learning systems"](https://papers.nips.cc/paper_files/paper/2015/hash/86df7dcfd896fcaf2674f757a2463eba-Abstract.html),
+   *Advances in Neural Information Processing Systems* 28 (2015). Why models in operation need monitoring. Free.

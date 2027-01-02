@@ -41,9 +41,9 @@ const HOME_COURSES: Record<string, { tagline: string; chapters: number; badge: s
     badge: 'Ch 1 – 35',
   },
   'data-wrangling-eda': {
-    tagline: '14 chapters: EDA workflow, missing data, feature engineering, leakage, and leak-proof sklearn Pipelines.',
-    chapters: 15,
-    badge: 'Ch 1 – 15',
+    tagline: '32 short chapters: loading and checking data, joins, missing values, outliers, exploration, feature engineering, leakage, validation, and pipelines, with figures and references.',
+    chapters: 33,
+    badge: 'Ch 1 – 33',
   },
   'classical-ml': {
     tagline: '16 chapters: every algorithm from linear regression through XGBoost, clustering, and UMAP — with math.',

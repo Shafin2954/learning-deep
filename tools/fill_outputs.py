@@ -17,6 +17,7 @@ import re
 import sys
 import time
 import traceback
+import types
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 # OpenMP spin-waits make sklearn/numpy crawl when several runs share the CPU.
@@ -48,7 +49,9 @@ def main():
     text = open(path, encoding="utf-8").read()
     lines = text.split("\n")
     blocks = parse(lines)
-    ns = {"__name__": "__main__"}
+    module = types.ModuleType("__main__")  # a real module, so that classes defined in a chapter can be pickled as on the kernel
+    sys.modules["__main__"] = module
+    ns = vars(module)
     edits = []  # (python_end, existing_output_block_or_None, new_output)
     for bi, (kind, s, e) in enumerate(blocks):
         if kind != "python":

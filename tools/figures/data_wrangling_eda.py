@@ -331,6 +331,44 @@ def selection_leak():
     ax.set_yticks([1, 0], ["selection before\nthe cross-validation", "selection inside\nthe cross-validation"]); ax.set_ylim(-.5, 1.5); ax.set_xlim(20, 102); ax.grid(axis="y", visible=False); ax.set_xlabel("estimated accuracy in %"); return fig
 
 
+@figure
+def validation_uses():
+    import re
+    t = open(OUT.parents[3] / "courses/data-wrangling-eda/29-validation-schemes.mdx").read(); g = lambda k: float(re.search(r"^  " + re.escape(k) + r" +([\d.]+)$", t, re.M)[1]); N = [("known shops,\nsame period", "known shops, same period", "random rows"), ("known shops,\nnext quarter", "known shops, next quarter", "later weeks"), ("new shops,\nsame period", "new shops, same period", "other shops"), ("new shops,\nnext quarter", "new shops, next quarter", "other shops, later weeks")]; fig, ax = plt.subplots(figsize=(8.4, 3.6)); x = np.arange(4); U = [g(n[1]) for n in N]; E = [g(n[2]) for n in N]; ax.bar(x - .2, U, .37, color=BLUE, label="error in use"); ax.bar(x + .2, E, .37, color="#a9c9f3", label="estimate by the matching division")
+    for i in range(4): ax.text(i - .2, U[i] + .04, f"{U[i]:.2f}", ha="center", color=INK, fontsize=11); ax.text(i + .2, E[i] + .04, f"{E[i]:.2f}\n" if 0 else f"{E[i]:.2f}", ha="center", color=INK, fontsize=11)
+    ax.axhline(E[0], color=MUTED, lw=1.2, ls=(0, (4, 3)), zorder=0); ax.set_xticks(x, [f"{n[0]}" for n in N]); ax.grid(axis="x", visible=False); ax.set_ylim(0, 3.7); ax.set_ylabel("RMSE"); ax.legend(frameon=False, loc="upper left"); return fig
+
+
+@figure
+def covariate_shift():
+    from sklearn.ensemble import HistGradientBoostingRegressor as H
+    from sklearn.linear_model import LinearRegression as L
+    T = lambda x: np.sin(x) + .3 * x; r = np.random.default_rng(0); x = r.normal(2, 1, 2000); y = T(x) + r.normal(0, .2, 2000); g = np.linspace(-1.5, 8.5, 500); fig, ax = plt.subplots(figsize=(7.6, 3.8)); ax.scatter(x[:600], y[:600], s=8, color="#9aa7b5", alpha=.5, lw=0); ax.plot(g, T(g), color=INK, lw=1.5, ls=(0, (4, 3)))
+    for m, c in ((L(), AQUA), (H(random_state=0), BLUE)): ax.plot(g, m.fit(x[:, None], y).predict(g[:, None]), color=c, lw=2.3)
+    n = np.random.default_rng(5).normal(6, 1, 60); ax.plot(n, np.full(60, -1.25), "|", color=ORANGE, ms=13, mew=1.6); label(ax, (6, -.93), "new cases", ha="center"); label(ax, (7.4, 3.45), "truth", ha="center"); label(ax, (7.2, .66), "boosted trees", ha="center"); label(ax, (-.6, 1.15), "line", ha="center"); ax.set_ylim(-1.5, 3.9); ax.set_xlim(-1.5, 8.5); ax.set_xlabel("x"); ax.set_ylabel("y"); return fig
+
+
+@figure
+def pipeline_flow():
+    from matplotlib.patches import FancyBboxPatch as B
+    fig, ax = plt.subplots(figsize=(9.6, 3.6)); ax.axis("off"); ax.set_xlim(0, 10); ax.set_ylim(0, 3.9); X = [2.9, 5.1, 7.3]; N = ["fill gaps", "scale", "model"]; M = ["medians", "means, sds", "weights"]
+    for y, c, t, m in ((2.9, BLUE, "training data", ("fit +\ntransform", "fit +\ntransform", "fit")), (.35, ORANGE, "new data", ("transform", "transform", "predict"))):
+        ax.text(.95, y + .33, t, ha="center", va="center", color=INK, fontsize=12.5)
+        for k, x in enumerate(X): ax.add_patch(B((x - .72, y), 1.44, .66, boxstyle="round,pad=.06", fc="white", ec=c, lw=2)); ax.text(x, y + .33, f"{N[k]}", ha="center", va="center", color=INK, fontsize=12.5)
+        for a, b in zip([1.75] + [x + .8 for x in X], [x - .8 for x in X] + [9.0]):
+            if b < 9 or y < 1: ax.annotate("", (b, y + .33), (a, y + .33), arrowprops=dict(arrowstyle="-|>", color=c, lw=1.8))
+    ax.text(9.05, .68, "predictions", va="center", color=INK, fontsize=12.5)
+    for x, m in zip(X, M): ax.annotate("", (x, 2.02), (x, 2.82), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=1.5)); ax.annotate("", (x, 1.1), (x, 1.62), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=1.5)); ax.text(x, 1.82, m, ha="center", va="center", color=INK, fontsize=12)
+    ax.text(.95, 1.82, "stored values", ha="center", va="center", color=MUTED, fontsize=12); ax.set_xlim(0, 10.3); return fig
+
+
+@figure
+def serving_skew():
+    r = np.random.default_rng(0); n = 400; fig, axes = plt.subplots(1, 2, figsize=(8.6, 2.9), sharey=True); e = np.linspace(0, 1, 11)
+    for ax, v, c, t in zip(axes, ((np.argsort(np.argsort(r.normal(size=n))) + 1) / n, np.ones(n)), (BLUE, ORANGE), ("whole test table", "one customer at a time")): h = 100 * np.histogram(v, e)[0] / n; ax.bar(e[:-1] + .05, h, .09, color=c); ax.set_title(t); ax.set_xlabel("rank feature"); ax.grid(axis="x", visible=False)
+    axes[0].set_ylabel("customers in %"); axes[0].set_ylim(0, 105); return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:

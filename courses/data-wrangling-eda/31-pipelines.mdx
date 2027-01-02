@@ -1,0 +1,386 @@
+---
+course: data-wrangling-eda
+chapter: 31-pipelines
+title: "Pipelines"
+order: 31
+---
+
+## Many steps, one object
+
+By the time a model is trained, a table has gone through a series of steps. Gaps were filled, numbers transformed and scaled,
+categories encoded. Each step has learned something from the training data. In use all of them must be repeated in the same
+order with the same numbers. If the steps are scattered over a notebook, sooner or later one is forgotten, or one is fitted
+to the wrong data.
+
+A **pipeline** combines all steps and the model into a single object. It is fitted once, and it accepts raw data. This solves
+three problems at the same time. The steps are learned only from the training part, also within each fold of a
+cross-validation. The settings of all steps can be tuned together. And exactly the same calculation runs in training and in
+use.
+
+## Two methods
+
+In scikit-learn every preparatory step is a **transformer** with two methods. The method `fit` looks at the training data and
+stores what it learns. The method `transform` applies the stored values to any data. A model has `fit` and `predict`. The
+pipeline calls these methods in turn.
+
+```python
+import numpy as np
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+rng = np.random.default_rng(0)
+X = rng.normal([50, 3], [10, 1], (200, 2)); y = 0.1 * X[:, 0] - X[:, 1] + rng.normal(0, 0.5, 200)
+X[rng.random(X.shape) < 0.1] = np.nan
+X_train, X_test, y_train, y_test = X[:150], X[150:], y[:150], y[150:]
+
+pipe = make_pipeline(SimpleImputer(strategy="median"), StandardScaler(), Ridge()).fit(X_train, y_train)
+
+medians = np.nanmedian(X_train, axis=0)                           # the same steps by hand
+Z = np.where(np.isnan(X_train), medians, X_train)
+mean, sd = Z.mean(axis=0), Z.std(axis=0)
+ridge = Ridge().fit((Z - mean) / sd, y_train)
+by_hand = ridge.predict((np.where(np.isnan(X_test), medians, X_test) - mean) / sd)
+print("identical predictions:", np.allclose(pipe.predict(X_test), by_hand))
+print("stored by the first step:", pipe[0].statistics_.round(2), " by the second:", pipe[1].mean_.round(2), pipe[1].scale_.round(2))
+```
+
+```output
+identical predictions: True
+stored by the first step: [48.65  3.11]  by the second: [48.75  3.12] [9.89 0.97]
+```
+
+
+The version by hand is longer, and it must be written twice, once for training and once for prediction. In the pipeline the
+median, the mean and the standard deviation are stored in the steps. Attributes that were learned from data end with an
+underscore by convention.
+
+![Flow of training data and new data through a pipeline](/figures/data-wrangling-eda/pipeline-flow.png)
+*Figure 1. In training each step learns (fit) and passes the transformed data on. In use the same steps only transform, with the stored values.*
+
+## Different columns, different steps
+
+Real tables have columns of several kinds. The class `ColumnTransformer` sends each group of columns through its own steps
+and places the results side by side. We use the election survey of 1996. The target is the vote, and some of the answers are
+deleted to imitate a real survey.
+
+```python
+import pandas as pd
+import statsmodels.api as sm
+from sklearn.compose import make_column_transformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import OneHotEncoder, PowerTransformer
+
+raw = sm.datasets.anes96.load_pandas().data
+survey = pd.DataFrame({"population": raw["popul"], "tv_news": raw["TVnews"], "age": raw["age"], "income": raw["income"],
+                       "position": raw["selfLR"].map({1: "far left", 2: "left", 3: "rather left", 4: "centre", 5: "rather right",
+                                                      6: "right", 7: "far right"}),
+                       "education": raw["educ"].astype(int).astype(str)})
+rng = np.random.default_rng(1)
+for c in ("income", "position"):
+    survey.loc[rng.random(len(survey)) < 0.15, c] = np.nan
+vote = raw["vote"].astype(int)
+X_train, X_test, y_train, y_test = train_test_split(survey, vote, test_size=0.3, stratify=vote, random_state=0)
+
+skewed, numeric, categories = ["population"], ["tv_news", "age", "income"], ["position", "education"]
+prepare = make_column_transformer(
+    (PowerTransformer(), skewed),
+    (make_pipeline(SimpleImputer(strategy="median", add_indicator=True), StandardScaler()), numeric),
+    (make_pipeline(SimpleImputer(strategy="constant", fill_value="no answer"),
+                   OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=10, sparse_output=False)), categories),
+    verbose_feature_names_out=False)
+model = make_pipeline(prepare, LogisticRegression(max_iter=1000)).fit(X_train, y_train)
+print(f"test accuracy {model.score(X_test, y_test):.3f}, always the larger class {1 - y_test.mean():.3f}")
+```
+
+```output
+test accuracy 0.746, always the larger class 0.585
+```
+
+
+The lists of columns are the only place at which the structure of the table is described. Columns that are in none of the
+lists are dropped. With `remainder="passthrough"` they would be passed on unchanged. For reasons of safety the explicit list
+is preferable, since a new column in the file then cannot slip into the model unnoticed.
+
+## Looking inside
+
+A pipeline is not a closed box. Its steps can be addressed by position or name, and the names of the created columns can be
+retrieved.
+
+```python
+names = model[:-1].get_feature_names_out()
+weights = pd.Series(model[-1].coef_[0], index=names).sort_values()
+print(len(names), "columns after the preparation")
+print(pd.concat([weights.head(3), weights.tail(3)]).round(2).to_string())
+```
+
+```output
+20 columns after the preparation
+position_left           -2.17
+position_rather left    -1.52
+position_far left       -1.48
+position_rather right    1.13
+position_far right       2.01
+position_right           2.17
+```
+
+
+The expression `model[:-1]` is the pipeline without the last step. It returns the table that the model really sees. This
+table should be examined at least once, since many errors become visible in it, such as a column of zeros, a category with a
+strange name or remaining gaps.
+
+## Tuning all steps together
+
+Each setting of each step has a name of the form `step__parameter`, and the names are chained for nested steps. A search can
+thus compare variants of the preparation. Whole steps can be exchanged in the same way, by giving the name of the step and a
+list of objects. The class `Pipeline` allows us to choose the names ourselves.
+
+```python
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import GridSearchCV
+from sklearn.pipeline import Pipeline
+
+full = Pipeline([("prepare", prepare), ("model", LogisticRegression(max_iter=1000))])
+grid = {"prepare__pipeline-1__simpleimputer__strategy": ["median", "mean"],
+        "prepare__pipeline-2__onehotencoder__min_frequency": [2, 10, 40],
+        "model": [LogisticRegression(max_iter=1000), RandomForestClassifier(100, min_samples_leaf=5, random_state=0)]}
+search = GridSearchCV(full, grid, cv=5, scoring="neg_log_loss").fit(X_train, y_train)
+for k, v in search.best_params_.items():
+    print(f"{k.split('__')[-1]:<14} {type(v).__name__ if k == 'model' else v}")
+print(f"log loss in cross-validation {-search.best_score_:.3f}, on the test data {-search.score(X_test, y_test):.3f}")
+```
+
+```output
+model          LogisticRegression
+strategy       mean
+min_frequency  10
+log loss in cross-validation 0.486, on the test data 0.501
+```
+
+
+For every combination and every fold the whole pipeline is fitted anew. Medians, categories and scales are always learned
+from the training part of the fold. The leaks of Chapter 28 cannot occur, as long as no learned step is carried out before
+the pipeline.
+
+The cross-validated log loss of the winner is slightly smaller than that on the test data. A part of the difference is
+chance, and a part is the optimism of a choice among twelve variants.
+
+## New data in use
+
+In use the pipeline receives a table with the same column names. Rows may have gaps and unknown categories, as these cases
+were planned for.
+
+```python
+new = pd.DataFrame([{"population": 500, "tv_news": 7, "age": 35, "income": np.nan, "position": "centre", "education": "6"},
+                    {"population": 0, "tv_news": 0, "age": 62, "income": 15, "position": "libertarian", "education": "4"}])
+print("probability of a vote for Dole:", search.predict_proba(new)[:, 1].round(2))
+try:
+    search.predict(new.drop(columns="age"))
+except ValueError as e:
+    print("error:", str(e).split("\n")[0])
+```
+
+```output
+probability of a vote for Dole: [0.2  0.51]
+error: columns are missing: {'age'}
+```
+
+
+The missing income is replaced by the median of the training data, and the unknown position is treated like a rare one. A
+missing *column*, by contrast, leads to an error. This is the desired behaviour. A faulty file should stop the program and
+not produce silent nonsense.
+
+The pipeline does not check whether the values make sense. An income in the wrong unit would be accepted. The checks of
+Chapter 4 belong in front of it.
+
+## Saving and loading
+
+A fitted pipeline is stored as a file and loaded by the program that uses it. In Python the library `joblib` is common. Two
+precautions are necessary. The file is tied to the versions of the libraries, so the versions are recorded with it. And a
+file of this kind can execute any program code when it is loaded. It must never come from an untrusted source. The
+scikit-learn documentation describes safer formats [2].
+
+```python
+import io
+import joblib
+import sklearn
+
+buffer = io.BytesIO()                                             # stands for a file
+joblib.dump({"model": search.best_estimator_, "sklearn": sklearn.__version__, "columns": list(X_train.columns)}, buffer)
+buffer.seek(0)
+package = joblib.load(buffer)
+same = np.array_equal(package["model"].predict_proba(X_test), search.predict_proba(X_test))
+print(f"size {len(buffer.getvalue()) / 1024:.0f} kB, same predictions after loading: {same}")
+```
+
+```output
+size 6 kB, same predictions after loading: True
+```
+
+
+Together with the model one should keep a few rows of raw data with the expected predictions. When the program is installed
+elsewhere, these rows show whether it calculates correctly.
+
+## What stays outside
+
+Not every operation fits into a pipeline. Steps that change the number of rows, such as removing duplicates or aggregating
+purchases to customers, come before it. Joins with other tables are also carried out before. These steps must obey the rules
+about the moment of prediction (Chapter 26) and must run in the same way in use. It is a good practice to put them into one
+function that is called by the training program and by the program in use.
+
+The transformation of the *target* is a special case, since the steps of a pipeline change only the features. The class
+`TransformedTargetRegressor` fits a model to the transformed target and transforms the predictions back. The correction for
+the mean from Chapter 18 has to be added separately.
+
+## Summary
+
+A pipeline joins the preparation and the model into one object. Each step learns from the training data with `fit` and
+applies the stored values with `transform`. A `ColumnTransformer` treats groups of columns in different ways.
+
+In a cross-validation the whole pipeline is fitted in each fold, which prevents leaks from preparation. All settings can be
+tuned together. The fitted object accepts raw data, handles the gaps and unknown categories that were planned for, and can be
+stored with its version and a few test rows. Steps that change the number of rows stay outside in a common function.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import statsmodels.api as sm
+from sklearn.compose import make_column_transformer
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import OneHotEncoder, SplineTransformer, StandardScaler
+
+fair = sm.datasets.fair.load_pandas().data
+y = (fair["affairs"] > 0).astype(int)
+X = fair.drop(columns="affairs")
+cv = StratifiedKFold(5, shuffle=True, random_state=0)
+plain = make_pipeline(StandardScaler(), LogisticRegression())
+careful = make_pipeline(make_column_transformer((SplineTransformer(4), ["yrs_married"]),
+                                                (OneHotEncoder(handle_unknown="ignore"), ["occupation", "occupation_husb", "rate_marriage"]),
+                                                remainder=StandardScaler()), LogisticRegression(max_iter=1000))
+for name, m in (("all columns as numbers", plain), ("suited to each column", careful), ("boosted trees", HistGradientBoostingClassifier(max_iter=80))):
+    print(f"{name:<23} AUC {cross_val_score(m, X, y, cv=cv, scoring='roc_auc').mean():.4f}")
+```
+
+```output
+all columns as numbers  AUC 0.7425
+suited to each column   AUC 0.7534
+boosted trees           AUC 0.7396
+```
+
+
+The careful preparation brings only a small gain here. This is a frequent result, and the comparison with a simple pipeline
+shows whether the additional steps are worth their complexity. What would go wrong with this dataset in a plain `KFold(5)`
+without shuffling (Chapter 27)?
+
+## Exercise
+
+### 1. What is learned?
+
+Name what `fit` stores in each of these steps: `SimpleImputer(strategy="mean")`, `OneHotEncoder()`, `MinMaxScaler()`,
+`PCA(3)`, `FunctionTransformer(np.log1p)`.
+
+<details>
+<summary>Solution</summary>
+
+The mean of each column; the list of categories of each column; the minimum and the maximum of each column; the means and
+three directions; nothing. The last step treats each row by itself and could also be applied before the pipeline without a
+leak.
+</details>
+
+### 2. Find the error
+
+What is wrong with this program?
+`scaler = StandardScaler().fit(X_train); Z_train = scaler.transform(X_train); Z_test = scaler.fit_transform(X_test)`
+
+<details>
+<summary>Solution</summary>
+
+The last call fits the scaler again, this time to the test data. The test data are scaled with their own mean and standard
+deviation, so a difference between the two datasets disappears, and the model receives values on another scale than in
+training. The right call is `scaler.transform(X_test)`.
+</details>
+
+### 3. A small pipeline
+
+Complete the class, which reproduces the core of the scikit-learn pipeline.
+
+```
+class Chain:
+    def __init__(self, *steps):
+        self.steps = steps
+    def fit(self, X, y=None):
+        for s in self.steps[:-1]:
+            X = ...
+        self.steps[-1].fit(X, y)
+        return self
+    def predict(self, X):
+        for s in self.steps[:-1]:
+            X = ...
+        return ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.datasets import load_diabetes
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import PolynomialFeatures, StandardScaler
+
+class Chain:
+    def __init__(self, *steps):
+        self.steps = steps
+    def fit(self, X, y=None):
+        for s in self.steps[:-1]:
+            X = s.fit_transform(X, y)
+        self.steps[-1].fit(X, y)
+        return self
+    def predict(self, X):
+        for s in self.steps[:-1]:
+            X = s.transform(X)
+        return self.steps[-1].predict(X)
+
+X, y = load_diabetes(return_X_y=True)
+ours = Chain(StandardScaler(), PolynomialFeatures(2), StandardScaler(), Ridge(10)).fit(X[:300], y[:300])
+theirs = make_pipeline(StandardScaler(), PolynomialFeatures(2), StandardScaler(), Ridge(10)).fit(X[:300], y[:300])
+print(np.allclose(ours.predict(X[300:]), theirs.predict(X[300:])))
+```
+
+```output
+True
+```
+
+
+In `fit` the method `fit_transform` is called, and in `predict` only `transform`. For a target encoder this difference is
+essential, since its `fit_transform` returns the values computed out of fold (Chapter 23).
+</details>
+
+### 4. The cost of a search
+
+A search compares 4 settings of the preparation, 5 settings of the model and uses 10 folds. How many times is the whole
+pipeline fitted? How can the preparation be reused if it is slow?
+
+<details>
+<summary>Solution</summary>
+
+$4 \times 5 \times 10 = 200$ fits, and one more on all data at the end. The preparation depends only on its own setting and
+the fold, so $4 \times 10 = 40$ different fits would suffice. With the option `memory` the pipeline stores the results of
+fitted transformers on disk and reuses them.
+</details>
+
+## References
+
+1. scikit-learn User Guide, [Pipelines and composite estimators](https://scikit-learn.org/stable/modules/compose.html).
+   Pipelines, column transformers, caching, and transformed targets. Free.
+2. scikit-learn User Guide, [Model persistence](https://scikit-learn.org/stable/model_persistence.html). Ways to store a
+   model, with their risks. Free.
+3. L. Buitinck et al., "API design for machine learning software: experiences from the scikit-learn project",
+   [arXiv:1309.0238](https://arxiv.org/abs/1309.0238). The reasons for the methods `fit`, `transform` and `predict`. Free.

@@ -178,35 +178,33 @@ ch. 1–34.
 ---
 
 ### 4. Data Wrangling & EDA
-1. Data types & measurement scales
-2. Loading messy data; encodings; dtypes & memory
-3. Tidy data & reshaping for analysis
-4. Missing data: MCAR/MAR/MNAR; imputation strategies ●
-5. Outliers: detection & treatment
-6. EDA workflow: distributions, relationships, contingency ●
-7. Correlation: Pearson vs Spearman vs mutual information ●
-8. Feature engineering: numeric (binning, transforms) ●
-9. Feature engineering: categorical (one-hot/target/ordinal) ●
-10. Feature engineering: datetime, text, cyclical
-11. Scaling & transforms (standard, power, quantile)
-12. **Data leakage** — every flavor, and how to kill it ●
-13. **Validation strategy** that matches your test set ●
-14. sklearn Pipelines & ColumnTransformer (leak-proof) ●
+Written in the book style of CLAUDE.md rule 13, one topic per chapter.
+
+*Loading and checking:* 1. Measurement scales · 2. Reading text files · 3. Column types and memory · 4. Data quality checks
+*Shape:* 5. Tidy data · 6. Joining tables · 7. Record linkage
+*Missing and unusual values:* 8. Missing-data mechanisms · 9. Imputation · 10. Outliers · 11. Multivariate outliers
+*Exploration:* 12. One variable · 13. Two variables · 14. Contingency tables · 15. Correlation · 16. Mutual information ·
+17. An exploration from question to report
+*Features:* 18. Power transforms · 19. Scaling · 20. Bins and splines · 21. Interactions · 22. Categorical encoding ·
+23. Target encoding · 24. Dates and cycles · 25. Text · 26. Aggregates
+*Validation and pipelines:* 27. Target leakage · 28. Leakage from preparation and selection · 29. Planning the evaluation ·
+30. Distribution shift · 31. Pipelines · 32. Custom transformers
 
 **Under the Trench**
-- *Adversarial validation* — train a classifier to detect train/test drift.
-- *Target/leave-one-out encoding with CV folds* — encoding without leaking the target.
-- *Weight of evidence & information value* — credit-scoring feature transforms.
-- *Entity/record linkage & fuzzy joins* — deduplicate and match dirty keys.
-- *Imbalanced data: SMOTE family vs class weights* — when resampling actually helps.
-- *Great Expectations / data contracts* — automated data-quality gates.
-- *Feature stores & training/serving skew* — keep offline and online features identical.
+- *Weight of evidence and information value* — the logarithm of the odds of each bin as a feature, and a sum over the bins as a measure of its strength; the standard language of credit scoring.
+- *SMOTE and its variants* — artificial cases of a rare class, interpolated between neighbours; class weights or a shifted decision threshold are often simpler and keep the probabilities usable.
+- *Selection models and pattern mixtures* — models for data that are missing not at random, which state the assumed mechanism explicitly.
+- *Collective entity linkage* — joins records by using the relations between them, for example shared addresses or co-authors, in addition to the names.
+- *Maximal information coefficient* — a score for dependence of any shape on a scale from 0 to 1, whose power is lower than that of simpler tests in many cases.
+- *Distance correlation and HSIC* — measures of dependence that are zero only for independence and work for whole vectors.
+- *Data contracts* — agreements between the producers and users of a table on columns, types, meaning and delay, checked automatically.
+- *Feature stores* — systems that compute, version and serve features for training and use from one definition, with point-in-time joins.
+- *Slowly changing dimensions* — tables that keep each version of a record with its period of validity, so that past states can be reconstructed.
+- *Differential privacy* — adds controlled noise to statistics so that no single person can be recognized from them.
 
-**Capstone — Leak-proof pipeline on real messy data.** Produce a full EDA report,
-principled missing/outlier handling, engineered features, and a CV scheme **proven
-to track a held-out test** (build adversarial validation to confirm no drift).
-Deliverable: a reproducible pipeline where CV ≈ holdout, plus a writeup of every
-leakage risk you closed. *Uses:* ch. 1–14.
+**Capstone — From raw files to an honest score.** One messy dataset of at least two tables, from loading to a stored
+pipeline: checks, joins, missing and unusual values, exploration, features, a register of leaks, a validation plan written
+beforehand, and a test set that is opened once. The validated result must agree with the test result. *Uses:* ch. 1–32.
 
 ---
 

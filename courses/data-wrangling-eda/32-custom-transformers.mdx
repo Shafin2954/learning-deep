@@ -1,0 +1,379 @@
+---
+course: data-wrangling-eda
+chapter: 32-custom-transformers
+title: "Writing and Testing Your Own Steps"
+order: 32
+---
+
+## Steps without memory
+
+The library does not contain every step that a project needs. The ratio of two columns, the distance to the nearest station
+or the rule of a certain company have to be written by ourselves. To be used in a pipeline such a step must follow the same
+interface as all the others.
+
+If a step treats each row by itself and learns nothing, an ordinary function is sufficient. `FunctionTransformer` turns it
+into a transformer.
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.preprocessing import FunctionTransformer
+
+def add_ratios(d):
+    d = d.copy()                                                  # the input must not be changed
+    d["debt_ratio"] = d["debt"] / d["income"].where(d["income"] > 0)
+    d["log_income"] = np.log1p(d["income"])
+    return d
+
+step = FunctionTransformer(add_ratios)
+t = pd.DataFrame({"income": [3000, 0, 5200], "debt": [900, 400, 0]})
+print(step.fit_transform(t).round(2).to_string())
+print("input unchanged:", list(t.columns))
+```
+
+```output
+   income  debt  debt_ratio  log_income
+0    3000   900         0.3        8.01
+1       0   400         NaN        0.00
+2    5200     0         0.0        8.56
+input unchanged: ['income', 'debt']
+```
+
+
+Division by zero was considered in the function. An income of zero gives a missing ratio and not an infinite one, and a later
+step of the pipeline can fill the gap.
+
+## Steps that learn
+
+A step that learns from the training data is written as a class. As an example we build a transformer that clips extreme
+values at quantiles of the training data (Chapter 10).
+
+```python
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.utils.validation import check_is_fitted, validate_data
+
+class Clipper(TransformerMixin, BaseEstimator):
+    """Limits each column to the range between two quantiles of the training data."""
+
+    def __init__(self, low=0.01, high=0.99):
+        self.low = low                                            # only store the settings, unchanged
+        self.high = high
+
+    def fit(self, X, y=None):
+        X = validate_data(self, X, dtype=float, ensure_all_finite="allow-nan")
+        self.lower_, self.upper_ = np.nanquantile(X, [self.low, self.high], axis=0)
+        return self
+
+    def transform(self, X):
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False, dtype=float, ensure_all_finite="allow-nan")
+        return np.clip(X, self.lower_, self.upper_)
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(self.feature_names_in_ if input_features is None else input_features, dtype=object)
+
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        tags.input_tags.allow_nan = True                          # gaps are passed on, not rejected
+        return tags
+
+rng = np.random.default_rng(0)
+train = pd.DataFrame({"amount": rng.lognormal(3, 1, 1000), "age": rng.normal(40, 10, 1000)})
+c = Clipper(high=0.95).fit(train)
+print(c, " limits:", c.lower_.round(1), c.upper_.round(1))
+print(c.transform(pd.DataFrame({"amount": [0.5, 20, 9999], "age": [25, 40, 200]})).round(1).tolist())
+```
+
+```output
+Clipper(high=0.95)  limits: [ 1.8 16.2] [91.3 56.4]
+[[1.8, 25.0], [20.0, 40.0], [91.3, 56.4]]
+```
+
+
+The class follows a few rules, on which the rest of the library relies. The constructor only stores its arguments under the
+same names. It does not check or convert them, since a search creates copies of the object and sets new values later.
+Everything that is learned is created in `fit` and ends with an underscore. The method `fit` returns the object itself.
+`transform` changes neither the object nor the input.
+
+The two base classes contribute the rest. `BaseEstimator` provides the methods `get_params` and `set_params`, which a grid
+search needs. `TransformerMixin` provides `fit_transform`. The function `validate_data` converts the input, remembers the
+number and the names of the columns, and reports an error if they do not agree later.
+
+## Automatic checks
+
+scikit-learn contains a collection of tests for estimators. It tries unusual inputs, compares copies, and checks that the
+rules are observed.
+
+```python
+from sklearn.utils.estimator_checks import check_estimator
+
+class Careless(TransformerMixin, BaseEstimator):
+    def __init__(self, factor=2):
+        self.factor = factor
+    def fit(self, X, y=None):
+        self.mean_ = np.mean(X, axis=0)
+        return self
+    def transform(self, X):
+        X -= self.mean_                                           # changes the input in place
+        return X * self.factor
+
+for est in (Clipper(), Careless()):
+    results = check_estimator(est, on_fail=None, on_skip=None)
+    failed = [r["check_name"] for r in results if r["status"] == "failed"]
+    print(f"{type(est).__name__:<9} {len(failed)} of {len(results)} checks failed", failed[:2])
+```
+
+```output
+Clipper   0 of 46 checks failed []
+Careless  17 of 47 checks failed ['check_n_features_in_after_fitting', 'check_estimators_dtypes']
+```
+
+
+The second class looks harmless. It does not check its input, however, and its `transform` subtracts the mean from the
+original array, so that a second call gives a different result. Errors of this kind are hard to find in a long program and
+easy to find with a test.
+
+A class may also fail checks that are irrelevant for a project with a fixed kind of input. Each failure should be understood,
+and not every one has to be repaired.
+
+## Tests of the meaning
+
+The automatic checks know nothing about the purpose of the step. Four further tests are worthwhile for almost every
+transformer that is written for a project.
+
+The first compares the result with a **small example worked out by hand**. The second checks that **rows are independent**.
+The transformation of a row must not depend on which other rows are in the same table, because in use rows often arrive one
+at a time. The third checks that the **order of the rows** does not matter. The fourth checks **difficult inputs**, such as a
+gap, an unknown category and a single row.
+
+```python
+def check_rows(transformer, X):
+    """The same result for the whole table, for single rows, and for shuffled rows."""
+    whole = np.asarray(transformer.transform(X), float)
+    single = np.vstack([np.asarray(transformer.transform(X.iloc[[i]]), float) for i in range(len(X))])
+    order = np.random.default_rng(0).permutation(len(X))
+    shuffled = np.asarray(transformer.transform(X.iloc[order]), float)
+    return bool(np.allclose(whole, single, equal_nan=True)), bool(np.allclose(whole[order], shuffled, equal_nan=True))
+
+class RankScaler(TransformerMixin, BaseEstimator):
+    """Faulty: uses the ranks within the table that is being transformed."""
+    def fit(self, X, y=None):
+        self.n_ = len(X); return self
+    def transform(self, X):
+        return X.rank(pct=True)
+
+new = pd.DataFrame({"amount": rng.lognormal(3, 1, 30), "age": rng.normal(40, 10, 30)})
+print("Clipper    (single rows, order):", check_rows(Clipper().fit(train), new))
+print("RankScaler (single rows, order):", check_rows(RankScaler().fit(train), new))
+```
+
+```output
+Clipper    (single rows, order): (True, True)
+RankScaler (single rows, order): (False, True)
+```
+
+
+The second transformer works perfectly in every evaluation on a complete test table. In use, with one row at a time, every
+customer receives the rank 1. The test finds the fault in a fraction of a second.
+
+![Distribution of a feature in the evaluation and in use for the faulty transformer](/figures/data-wrangling-eda/serving-skew.png)
+*Figure 1. Values of the faulty rank feature for a whole test table and for the same customers sent one by one. The model receives inputs in use that it has never seen. (Simulated data.)*
+
+## The same calculation in both places
+
+The difference between the features in training and those in use is called **training–serving skew**. Apart from errors like
+the one above it arises when the features are computed by two different programs, for instance in Python for training and in
+a database for the application. Small differences in rounding, in time zones or in the treatment of gaps are then almost
+unavoidable.
+
+The best protection is to use one and the same code. Where this is impossible, the features of real requests are stored in
+the application and compared with those that the training program computes for the same requests. Systems that manage
+features in one place for both purposes are known as **feature stores**.
+
+## Documentation
+
+A transformer is used by others, and by ourselves a year later. The description at the beginning of the class states what the
+step does, which columns it expects and what it returns for gaps. Gebru and co-authors propose a similar sheet of questions
+for whole datasets, on their origin, composition, collection and permitted use [3]. A page with the answers for each dataset
+of a project saves many questions and prevents many misuses.
+
+## Summary
+
+Steps without memory are written as functions and wrapped in `FunctionTransformer`. Steps that learn are classes whose
+constructor only stores settings, whose `fit` creates the learned attributes, and whose `transform` changes neither the
+object nor the input. `check_estimator` tests these rules.
+
+Tests of the meaning compare the result with an example worked out by hand and verify that each row is treated independently
+of the others. The same code should compute the features in training and in use. A short description belongs to every step
+and every dataset.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin, clone
+
+class GroupMedianImputer(TransformerMixin, BaseEstimator):
+    """Fills gaps in `value` with the median of the group, or the overall median for unknown groups."""
+    def __init__(self, group, value):
+        self.group = group; self.value = value
+    def fit(self, X, y=None):
+        self.medians_ = X.groupby(self.group)[self.value].median().dropna()
+        self.overall_ = X[self.value].median()
+        return self
+    def transform(self, X):
+        X = X.copy()
+        guess = X[self.group].map(self.medians_).fillna(self.overall_)
+        X[self.value] = X[self.value].fillna(guess)
+        return X
+
+train = pd.DataFrame({"kind": ["cat", "cat", "cat", "dog", "dog", "fish"], "weight": [4.0, 5.0, np.nan, 20.0, 30.0, np.nan]})
+new = pd.DataFrame({"kind": ["cat", "dog", "fish", "horse"], "weight": [np.nan, 12.0, np.nan, np.nan]})
+imp = GroupMedianImputer("kind", "weight").fit(train)
+print(imp.transform(new).to_string(index=False))
+print("a fresh copy has the settings and nothing learned:", clone(imp), hasattr(clone(imp), "medians_"))
+```
+
+```output
+ kind  weight
+  cat     4.5
+  dog    12.0
+ fish    12.5
+horse    12.5
+a fresh copy has the settings and nothing learned: GroupMedianImputer(group='kind', value='weight') False
+```
+
+
+No weight of a fish is known, and a horse does not occur at all, so both receive the overall median. Add the number of
+training cases in the group as a second column, and write the four tests of this chapter for the class.
+
+## Exercise
+
+### 1. Breaking the rules
+
+Name the rule that is broken, and a consequence: (a) The constructor contains `self.columns = list(columns)`. (b) `fit`
+stores its result in `self.threshold`, which is also the name of a setting. (c) `transform` updates a running mean with the
+new data.
+
+<details>
+<summary>Solution</summary>
+
+(a) The argument is changed in the constructor. `clone` checks that the stored value is identical to the one given and
+reports an error. (b) The setting is overwritten by the learned value. A copy of the object then starts with another setting,
+and a second `fit` gives a different result. (c) `transform` changes the object. The result of a row then depends on how many
+rows were transformed before, and the test data influence the step.
+</details>
+
+### 2. Where does it belong?
+
+Which of these steps needs a class and which can be a function: (a) replacing $-999$ by a missing value, (b) replacing rare
+categories by "other", (c) extracting the weekday, (d) the distance of a customer to the nearest shop from a fixed list, (e)
+the distance to the centre of the training data?
+
+<details>
+<summary>Solution</summary>
+
+(b) and (e) learn from the training data and need a class. (a), (c) and (d) are functions. In (d) the list of shops is a
+fixed argument. If it is updated every month, the version belonging to each training row must be used, or the future slips
+in.
+</details>
+
+### 3. A transformer for rare categories
+
+Complete the class and test it with an unknown category and a gap.
+
+```
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
+
+class RareGrouper(TransformerMixin, BaseEstimator):
+    def __init__(self, min_count=10):
+        self.min_count = min_count
+    def fit(self, X, y=None):
+        self.kept_ = {c: ... for c in X.columns}
+        return self
+    def transform(self, X):
+        return pd.DataFrame({c: ... for c in X.columns}, index=X.index)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
+
+class RareGrouper(TransformerMixin, BaseEstimator):
+    def __init__(self, min_count=10):
+        self.min_count = min_count
+    def fit(self, X, y=None):
+        self.kept_ = {c: set(n.index[n >= self.min_count]) for c in X.columns for n in [X[c].value_counts()]}
+        return self
+    def transform(self, X):
+        return pd.DataFrame({c: X[c].where(X[c].isin(self.kept_[c]) | X[c].isna(), "other") for c in X.columns}, index=X.index)
+
+train = pd.DataFrame({"city": ["Dhaka"] * 20 + ["Khulna"] * 12 + ["Feni"] * 2})
+new = pd.DataFrame({"city": ["Dhaka", "Feni", "Paris", None]})
+print(RareGrouper().fit(train).transform(new)["city"].tolist())
+```
+
+```output
+['Dhaka', 'other', 'other', nan]
+```
+
+
+The gap is kept and not counted as "other", since an unknown city and a missing answer are different things. A later step
+decides about the gap.
+</details>
+
+### 4. Out of fold or not?
+
+A transformer adds the average target of the 10 nearest training rows as a feature. What goes wrong if `fit_transform` is
+inherited from `TransformerMixin`? Describe a correct version.
+
+<details>
+<summary>Solution</summary>
+
+The inherited method calls `fit` and then `transform` on the same rows. Each row finds itself among its nearest neighbours,
+and its own target enters the feature. This is the leak of Chapter 23. The class needs a `fit_transform` of its own, which
+divides the training rows into folds and looks for the neighbours of each row in the other folds only, and which finally fits
+the object on all rows for later use. `transform` uses all training rows.
+</details>
+
+## Under the Trench
+
+Rare and advanced topics you should at least know the name of. You won't need them daily, but you'll stop being surprised
+when you meet them.
+
+- **Weight of evidence and information value** — the logarithm of the odds of each bin as a feature, and a sum over the bins
+  as a measure of its strength; the standard language of credit scoring.
+- **SMOTE and its variants** — artificial cases of a rare class, interpolated between neighbours [4]; class weights or a
+  shifted decision threshold are often simpler and keep the probabilities usable.
+- **Selection models and pattern mixtures** — models for data that are missing not at random, which state the assumed
+  mechanism explicitly.
+- **Collective entity linkage** — joins records by using the relations between them, for example shared addresses or
+  co-authors, in addition to the names.
+- **Maximal information coefficient** — a score for dependence of any shape on a scale from 0 to 1, whose power is lower than
+  that of simpler tests in many cases.
+- **Distance correlation and HSIC** — measures of dependence that are zero only for independence and work for whole vectors.
+- **Data contracts** — agreements between the producers and users of a table on columns, types, meaning and delay, checked
+  automatically.
+- **Feature stores** — systems that compute, version and serve features for training and use from one definition, with
+  point-in-time joins.
+- **Slowly changing dimensions** — tables that keep each version of a record with its period of validity, so that past states
+  can be reconstructed.
+- **Differential privacy** — adds controlled noise to statistics so that no single person can be recognized from them.
+
+## References
+
+1. scikit-learn, [Developing scikit-learn estimators](https://scikit-learn.org/stable/developers/develop.html). The full list
+   of rules and the tests. Free.
+2. D. Sculley et al.,
+   ["Hidden technical debt in machine learning systems"](https://papers.nips.cc/paper_files/paper/2015/hash/86df7dcfd896fcaf2674f757a2463eba-Abstract.html),
+   *Advances in Neural Information Processing Systems* 28 (2015). The problems of pipelines in operation. Free.
+3. T. Gebru et al., "Datasheets for datasets", [arXiv:1803.09010](https://arxiv.org/abs/1803.09010). Questions for the
+   documentation of a dataset. Free.
+4. N. V. Chawla, K. W. Bowyer, L. O. Hall and W. P. Kegelmeyer, "SMOTE: synthetic minority over-sampling technique", *Journal
+   of Artificial Intelligence Research* 16 (2002), 321–357, [doi:10.1613/jair.953](https://doi.org/10.1613/jair.953). The
+   source of artificial cases for rare classes. Free.

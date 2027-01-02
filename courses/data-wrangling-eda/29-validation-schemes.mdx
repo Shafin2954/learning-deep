@@ -1,0 +1,317 @@
+---
+course: data-wrangling-eda
+chapter: 29-validation-schemes
+title: "Planning the Evaluation"
+order: 29
+---
+
+## Imitating the future
+
+A validation result is a forecast. It should tell us how well the model will work when it is used. This forecast is right
+only if the validation imitates the use. Chapters 31 and 32 of Probability & Statistics explained the technique of
+cross-validation and the ways to divide dependent data. This chapter is about the decision that comes before, namely which
+division belongs to which application.
+
+Three questions lead to it. Will the model meet **new units**, such as new customers, or units that it knows from training?
+Will it be applied to a **later time** than that of the training data, and how much later? Which information will be
+**available** for the new cases at that moment?
+
+## Three uses of one model
+
+A chain of 60 shops wants to predict its weekly sales. The same data can serve for different purposes. The model may forecast
+the next quarter for the existing shops. It may estimate the sales of a newly opened shop from its properties. Or it may do
+both at once. The data are simulated, so that we can compute the error that occurs in each use and compare it with what the
+divisions predict.
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.model_selection import GroupKFold, KFold
+
+def sales(shops, weeks, rng, level, drift):
+    d = pd.DataFrame([(s, w) for s in shops for w in weeks], columns=["shop", "week"])
+    d["size"] = level["size"][d["shop"]]
+    d["hidden"] = level["hidden"][d["shop"]] + drift[d["week"]]   # not visible to the model
+    d["promo"] = rng.random(len(d)) < 0.2
+    d["y"] = 2 * d["size"] + d["hidden"] + 1.5 * d["promo"] + rng.normal(0, 1, len(d))
+    return d
+
+rng = np.random.default_rng(0)
+level = {"size": rng.normal(0, 1, 160), "hidden": rng.normal(0, 1.5, 160)}
+drift = np.cumsum(rng.normal(0, 0.15, 130))                       # the market moves slowly
+old, new, past, later = np.arange(60), np.arange(60, 160), np.arange(104), np.arange(104, 117)
+train = sales(old, past, rng, level, drift)
+features = ["shop", "size", "week", "promo"]
+rmse = lambda m, d: ((m.predict(d[features]) - d["y"])**2).mean()**0.5
+model = lambda: HistGradientBoostingRegressor(max_iter=150, random_state=0)
+final = model().fit(train[features], train["y"])
+print("error in use:")
+for name, d in (("known shops, same period", sales(old, past, rng, level, drift)), ("known shops, next quarter", sales(old, later, rng, level, drift)),
+                ("new shops, same period", sales(new, past, rng, level, drift)), ("new shops, next quarter", sales(new, later, rng, level, drift))):
+    print(f"  {name:<27} {rmse(final, d):.2f}")
+```
+
+```output
+error in use:
+  known shops, same period    1.03
+  known shops, next quarter   1.16
+  new shops, same period      2.96
+  new shops, next quarter     2.88
+```
+
+The error depends strongly on the use. It is smallest for known shops in the period of the training data and largest for new
+shops. Now we estimate the error from the training data alone, with four kinds of division.
+
+```python
+def score(splits):
+    return np.mean([rmse(model().fit(train.iloc[a][features], train.iloc[a]["y"]), train.iloc[b]) for a, b in splits])
+
+week, shop = train["week"].to_numpy(), train["shop"].to_numpy()
+by_time = [(np.flatnonzero(week < s), np.flatnonzero((week >= s) & (week < s + 13))) for s in (52, 65, 78, 91)]
+fold = shop % 5
+both = [(np.flatnonzero((week < s) & (fold != k)), np.flatnonzero((week >= s) & (week < s + 13) & (fold == k)))
+        for s in (52, 78, 91) for k in range(5)]
+print("estimated error:")
+for name, splits in (("random rows", list(KFold(5, shuffle=True, random_state=0).split(train))), ("later weeks", by_time),
+                     ("other shops", list(GroupKFold(5).split(train, groups=shop))), ("other shops, later weeks", both)):
+    print(f"  {name:<27} {score(splits):.2f}")
+```
+
+```output
+estimated error:
+  random rows                 1.04
+  later weeks                 1.10
+  other shops                 2.48
+  other shops, later weeks    2.53
+```
+
+![Error in use and estimated error for four divisions](/figures/data-wrangling-eda/validation-uses.png)
+*Figure 1. Error in four uses of the model (dark) and the estimate by the matching division of the training data (light). The random division describes only the first use. (Simulated data.)*
+
+Each division describes one of the four uses. The random division is not wrong in itself. It answers the question how well
+the model fills gaps in a table of known shops and weeks. This is seldom the question that is asked. For new shops it
+promises an error that is only about a third of the real one. The model has learned the level of each known shop from its
+number, and this knowledge is useless for a shop with a new number.
+
+The estimates do not agree exactly with the errors in use. They are averages over different shops and weeks, and the models
+in the folds were trained with fewer data. With 60 shops the uncertainty about a new shop remains considerable. For such
+questions the number of shops counts and not the number of rows.
+
+## The horizon
+
+If predictions are needed for a date in the distance, the validation must keep the same distance. A shop that orders goods
+four weeks in advance needs a forecast for the fifth week from now. In validation a gap of four weeks is then left between
+the training and the test part. Without the gap the model would use sales figures that are not yet known at the time of the
+order.
+
+A delay in the data acts in the same way. If the accounts of a week are complete only ten days later, the last ten days are
+missing in use and have to be missing in validation.
+
+## The size of the test set
+
+A test set of $n$ cases gives an accuracy $p$ with a standard error of $\sqrt{p(1 - p)/n}$. To decide whether a new model is
+better than an old one the difference must be larger than its uncertainty.
+
+**Example 1.** Two models have accuracies near 90%. With 500 test cases the standard error of each is
+$\sqrt{0.9 \times 0.1/500} \approx 1.3$ percentage points. A difference of one point says nothing. With 50,000 cases the
+standard error is $0.13$ points, and the same difference is clear.
+
+Since both models are tested on the same cases, a comparison case by case is more precise. We compute the difference of the
+losses for each case and its standard error. If the cases form groups, the differences are first averaged within the groups.
+
+```python
+rng = np.random.default_rng(1)
+n = 1000
+hard = rng.normal(0, 1, n)                                        # some cases are difficult for every model
+a = (hard + rng.normal(0, 0.3, n)) < 1.2
+b = (hard + rng.normal(0, 0.3, n)) < 1.3
+se = lambda v: v.std(ddof=1) / n**0.5
+d = b.astype(float) - a.astype(float)
+print(f"accuracies {a.mean():.3f} and {b.mean():.3f}, each with standard error {se(a.astype(float)):.3f}")
+print(f"difference {d.mean():.3f}; standard error if treated as independent {(se(a*1.0)**2 + se(b*1.0)**2)**0.5:.3f}, paired {se(d):.3f}")
+```
+
+```output
+accuracies 0.885 and 0.907, each with standard error 0.010
+difference 0.022; standard error if treated as independent 0.014, paired 0.008
+```
+
+The paired standard error is smaller, because the difficulty of the cases affects both models in the same way and cancels
+out.
+
+## Selection and evaluation
+
+Chapter 28 showed that the best of many validation results is too high. If there are enough data, the solution is a division
+into three parts, for training, for choosing and for the final test. With few data **nested cross-validation** replaces it.
+An outer loop divides the data into folds for the evaluation. Within each outer training part an inner cross-validation
+selects the settings. The outer test fold never influences a choice.
+
+```python
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_score
+from sklearn.svm import SVC
+
+grid = {"C": np.logspace(-1, 3, 9), "gamma": np.logspace(-4, 1, 8)}
+best, nested = [], []
+for seed in range(4):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(80, 10))
+    y = (X[:, 0] + 1.5 * rng.normal(size=80) > 0).astype(int)
+    search = GridSearchCV(SVC(), grid, cv=StratifiedKFold(5, shuffle=True, random_state=seed))
+    best.append(search.fit(X, y).best_score_)
+    nested.append(cross_val_score(search, X, y, cv=StratifiedKFold(5, shuffle=True, random_state=seed + 99)).mean())
+print(f"best of 72 settings: {np.mean(best):.3f}, nested cross-validation: {np.mean(nested):.3f}")
+```
+
+```output
+best of 72 settings: 0.691, nested cross-validation: 0.622
+```
+
+With 80 cases and 72 settings the best value is about seven percentage points too optimistic. The nested value does not
+evaluate one particular setting. It evaluates the whole procedure, including the search.
+
+## A written plan
+
+The evaluation is planned before the first model is trained. A plan of half a page is sufficient. It states the unit, the
+moment of the prediction and the horizon. It names the division that imitates the use, and the test data that are put away.
+It fixes one main measure of quality that corresponds to the purpose, and a few secondary ones. It names a **baseline**, such
+as the value of the last week, the average of the group, or the present method of the company. A model whose result is not
+compared with a simple alternative cannot be judged.
+
+The results should also be reported for important subgroups, such as small shops or rare diseases. A good average can hide a
+poor performance for a part of the cases.
+
+If the validation and the first results in use disagree, three explanations are to be examined: the division did not imitate
+the use, the data contain a leak (Chapters 27 and 28), or the world has changed. The last case is the subject of the next
+chapter.
+
+## Summary
+
+A validation must imitate the use of the model. New units require a division by units, later use requires a division by time
+with the same horizon, and both together require a division by both. A random division answers only how well gaps in known
+data are filled.
+
+The uncertainty of a result depends on the number of independent units. Two models are compared case by case. If settings are
+selected, the evaluation needs separate data or a nested cross-validation. The plan, including a baseline, is written down
+before the first model.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import statsmodels.api as sm
+
+co2 = sm.datasets.co2.load_pandas().data["co2"].interpolate("time").to_numpy()
+t = np.arange(len(co2))
+for horizon in (1, 4, 13, 26, 52):
+    origins = np.arange(1000, len(co2) - horizon, 13)
+    last = np.abs(co2[origins + horizon] - co2[origins]).mean()
+    year = np.abs(co2[origins + horizon] - co2[origins + horizon - 52]).mean()
+    growth = np.abs(co2[origins + horizon] - co2[origins + horizon - 52] - (co2[origins] - co2[origins - 52])).mean()
+    print(f"{horizon:>2} weeks ahead: last value {last:.2f}, same week last year {year:.2f}, last year + recent growth {growth:.2f}")
+```
+
+```output
+ 1 weeks ahead: last value 0.44, same week last year 1.59, last year + recent growth 0.49
+ 4 weeks ahead: last value 1.18, same week last year 1.58, last year + recent growth 0.61
+13 weeks ahead: last value 2.66, same week last year 1.56, last year + recent growth 0.58
+26 weeks ahead: last value 3.49, same week last year 1.54, last year + recent growth 0.62
+52 weeks ahead: last value 1.53, same week last year 1.53, last year + recent growth 0.90
+```
+
+Three simple baselines for the concentration of carbon dioxide are compared for five horizons. Which is the best for one
+week, and which for half a year? A result without its horizon has no meaning. Add a model of your own and test it with the
+same origins.
+
+## Exercise
+
+### 1. Choosing a division
+
+Propose a division for each use: (a) A model reads X-ray images in hospitals that did not supply training data. (b) A music
+service recommends songs to its present users next week. (c) A model fills single missing values in a finished survey.
+
+<details>
+<summary>Solution</summary>
+
+(a) By hospitals, so that each test fold consists of hospitals not used in training. A division by patients would not be
+sufficient, since the devices differ. (b) By time, with the same users on both sides. (c) Randomly, because the missing
+values lie between the known ones. This holds if they are missing at random.
+</details>
+
+### 2. Necessary size
+
+How many test cases are needed to estimate an accuracy of about 95% with a standard error of half a percentage point? How
+many if the cases come in groups of 20 that behave almost identically?
+
+<details>
+<summary>Solution</summary>
+
+From $0.95 \times 0.05/n = 0.005^2$ it follows that $n = 1{,}900$. If the 20 cases of a group carry hardly more information
+than one, 1,900 *groups* are needed, hence up to 38,000 cases.
+</details>
+
+### 3. Rolling origins with a gap
+
+Complete the generator. For each origin the training part ends `gap` steps before the test part, which has `horizon` steps.
+
+```
+import numpy as np
+
+def rolling(n, first, horizon, gap, step):
+    """Yields index arrays (train, test) for observations 0 ... n-1 in time order."""
+    start = first
+    while start + horizon <= n:
+        yield ..., ...
+        start += step
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def rolling(n, first, horizon, gap, step):
+    """Yields index arrays (train, test) for observations 0 ... n-1 in time order."""
+    start = first
+    while start + horizon <= n:
+        yield np.arange(0, start - gap), np.arange(start, start + horizon)
+        start += step
+
+for tr, te in rolling(n=30, first=15, horizon=5, gap=3, step=5):
+    print(f"train 0-{tr[-1]}, test {te[0]}-{te[-1]}")
+```
+
+```output
+train 0-11, test 15-19
+train 0-16, test 20-24
+train 0-21, test 25-29
+```
+
+The training part grows with every origin, as it would in use when the model is trained again at regular intervals.
+</details>
+
+### 4. Random rows and new units
+
+Each unit has a hidden level with variance $\tau^2$, and single values scatter around it with variance $\sigma^2$. A flexible
+model knows the unit. Each unit has $m$ training rows. Compute the expected squared error for a new row of a known unit and
+for a row of a new unit, if the model predicts the average of the unit or, for new units, the overall average. Insert
+$\tau = 1.5$, $\sigma = 1$ and $m = 100$.
+
+<details>
+<summary>Solution</summary>
+
+For a known unit the error consists of the new deviation and the error of the average, $\sigma^2 + \sigma^2/m = 1.01$, with
+the root $1.00$. For a new unit the level is unknown, and the error is $\tau^2 + \sigma^2 = 3.25$ (plus a small term for the
+overall average), with the root $1.80$. The random division measures the first value even when the second is needed.
+</details>
+
+## References
+
+1. R. J. Hyndman and G. Athanasopoulos, [*Forecasting: Principles and Practice*](https://otexts.com/fpp3/), 3rd ed., Chapter 5.
+   Baselines, rolling origins and the evaluation of forecasts. Free online.
+2. scikit-learn User Guide,
+   [Cross-validation: evaluating estimator performance](https://scikit-learn.org/stable/modules/cross_validation.html). All
+   splitters with pictures, including groups and time series. Free.
+3. M. Kuhn and K. Johnson, [*Feature Engineering and Selection*](https://bookdown.org/max/FES/), Chapter 3. Resampling,
+   tuning and comparison of models. Free online.

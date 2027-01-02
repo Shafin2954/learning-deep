@@ -43,15 +43,16 @@ first two exists on the branch `ccr-b10808ff-y3iti6` and is deliberately not mer
 
 ## Book-style rewrite (CLAUDE.md rule 13)
 
-Done for all of math-optimization (31 teaching chapters) and probability-statistics (34 teaching chapters), one topic each,
-with figures and checked references. They are the model for the other courses, which are still in the style of rule 12. Per chapter: split if it covers two topics, write
+Done for all of math-optimization (31 teaching chapters), probability-statistics (34) and data-wrangling-eda (32), one topic
+each, with figures and checked references. They are the model for the other courses, which are still in the style of rule 12.
+Per chapter: split if it covers two topics, write
 connected prose, draw the figures in `tools/figures/<course>.py`, fill the outputs, and open every reference link. When a
 split changes numbers, run `tools/renumber_course.py` and update the capstone, INDEX.md, PLAN.md, README.md,
 `web/app/page.tsx`, and the references from other courses.
 
 ## What is left
 
-1. More figures: only python 12, classical-ml 3-4 and data-wrangling 4-13 have rendered plots so far.
+1. More figures: outside the three book-style courses only python 12 and classical-ml 3-4 have rendered plots so far.
 2. The plain-language layer in bayesian-ml, system-design, mlops and recommender-systems 7-11 was added around the
    existing text (openers, analogies, equations in words, recaps, hints). The paragraphs in between are still dense.
 
