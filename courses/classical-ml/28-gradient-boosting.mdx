@@ -1,0 +1,329 @@
+---
+course: classical-ml
+chapter: 28-gradient-boosting
+title: "Gradient Boosting"
+order: 28
+---
+
+## Predicting what is left
+
+A house is estimated at \$200,000 and is sold for \$260,000. The estimate left \$60,000 unexplained. A second model is trained with these remainders as its target, and for a similar house it predicts that the first model is \$45,000 too low. The sum of both, \$245,000, is closer. A third model can be trained with what still remains, and so on. **Gradient boosting** builds a prediction as a sum of many small trees, each of which corrects the errors of the sum before it.
+
+Let $F_0$ be the mean of the targets. In the round $m$ the remainders $r_i = y_i - F_{m-1}(x_i)$ are computed, a small tree $h_m$ is fitted to them, and the new prediction is
+
+$$
+F_m(x) = F_{m-1}(x) + \eta\, h_m(x) . \tag{1}
+$$
+
+The factor $\eta$ between 0 and 1 is the **learning rate**. It makes every correction smaller than the tree suggests, for reasons that we shall see below.
+
+```python
+import numpy as np
+from sklearn.tree import DecisionTreeRegressor
+
+def boost(X, y, rounds, eta=0.1, depth=3):
+    start = y.mean()
+    F, trees = np.full(len(y), start), []
+    for _ in range(rounds):
+        t = DecisionTreeRegressor(max_depth=depth).fit(X, y - F)     # the target is the remainder
+        F += eta * t.predict(X)
+        trees.append(t)
+    return start, eta, trees
+
+def predict(model, X, rounds=None):
+    start, eta, trees = model
+    return start + eta * sum(t.predict(X) for t in trees[:rounds])
+
+rng = np.random.default_rng(0)
+truth = lambda X: np.sin(6 * X[:, 0]) + 2 * X[:, 1] * X[:, 2]
+def data(n):
+    X = rng.uniform(0, 1, (n, 5))
+    return X, truth(X) + rng.normal(0, 0.3, n)
+X, y = data(600); Z, t = data(4000)
+m = boost(X, y, 1000)
+print("rounds   training error   error on new data   (variance of the noise 0.09)")
+for k in (1, 10, 50, 100, 300, 1000):
+    print(f"{k:>6}   {np.mean((y - predict(m, X, k))**2):14.3f}   {np.mean((t - predict(m, Z, k))**2):17.3f}")
+```
+
+```output
+rounds   training error   error on new data   (variance of the noise 0.09)
+     1            0.691               0.717
+    10            0.236               0.264
+    50            0.068               0.110
+   100            0.052               0.109
+   300            0.021               0.115
+  1000            0.001               0.128
+```
+
+![Prediction of gradient boosting after different numbers of rounds](/figures/classical-ml/boosting-rounds.png)
+*Figure 1. The sum of trees after 1, 10 and 200 rounds for one feature, with $\eta = 0.2$ and trees of depth 2. The dashed curve is the truth. (Simulated data.)*
+
+The training error falls with every round. The error on new data reaches a minimum and rises again, when the trees begin to fit the noise. In contrast to a forest, the number of trees is a parameter that has to be chosen.
+
+## Descent in the space of functions
+
+Why should the remainders be the right target? For the squared loss $\tfrac12(y - F)^2$ the derivative with respect to the prediction $F$ is $-(y - F)$. The remainder is therefore the negative derivative of the loss. It states in which direction, and how strongly, the prediction for this example should be changed in order to reduce the loss.
+
+Gradient descent changes the parameters of a model by a step against the slope. Here the predictions themselves are regarded as the parameters, one for each example. A step against the slope would change each prediction by the remainder. Such a change says nothing about new examples, and for this reason a tree is fitted to it. The tree carries the step over to the whole space.
+
+This view allows any differentiable loss $L(y, F)$. The target of the next tree is the **pseudo-residual**
+
+$$
+r_i = -\frac{\partial L(y_i, F)}{\partial F}\bigg|_{F = F_{m-1}(x_i)} . \tag{2}
+$$
+
+For the absolute error $|y - F|$ it is the sign of $y - F$. Outliers then pull with the same force as all other examples. For the log loss of a classification with the log-odds $F$ and the probability $p = \sigma(F)$ it is $y - p$, the difference between the observed class and the predicted probability.
+
+**Example 1.** Three customers have the outcomes 1, 0, 1 and the current probabilities 0.7, 0.4 and 0.1. The pseudo-residuals are $0.3$, $-0.4$ and $0.9$. The third customer, for whom the model was most wrong, has the largest influence on the next tree.
+
+## The values in the leaves
+
+The tree decides which examples belong together. The best correction for a group is the value that reduces the loss most. For the squared loss this is the mean of the remainders. For other losses it is computed separately after the tree has been grown. For the log loss one step of Newton's method gives for a leaf $R$
+
+$$
+v_R = \frac{\sum_{i \in R} (y_i - p_i)}{\sum_{i \in R} p_i(1 - p_i)} . \tag{3}
+$$
+
+The numerator is the sum of the slopes, and the denominator the sum of the curvatures. With this modification the algorithm for two classes is complete.
+
+```python
+from sklearn.datasets import load_breast_cancer
+from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.model_selection import train_test_split
+
+sigmoid = lambda F: 1 / (1 + np.exp(-F))
+
+def boost_classes(X, y, rounds, eta=0.1, depth=3):
+    start = np.log(y.mean() / (1 - y.mean()))
+    F, trees = np.full(len(y), start), []
+    for _ in range(rounds):
+        p = sigmoid(F)
+        t = DecisionTreeRegressor(max_depth=depth, random_state=0).fit(X, y - p)
+        leaf = t.apply(X)
+        v = np.zeros(t.tree_.node_count)
+        for q in np.unique(leaf):
+            i = leaf == q
+            v[q] = (y[i] - p[i]).sum() / (p[i] * (1 - p[i])).sum()
+        F += eta * v[leaf]
+        trees.append((t, v))
+    return lambda A: sigmoid(start + eta * sum(v[t.apply(A)] for t, v in trees))
+
+D, c = load_breast_cancer(return_X_y=True)
+a, b, u, w = train_test_split(D, c, test_size=0.4, stratify=c, random_state=0)
+loss = lambda p: -np.mean(np.where(w == 1, np.log(p), np.log(1 - p)))
+own = boost_classes(a, u, 100)(b)
+ref = GradientBoostingClassifier(n_estimators=100, random_state=0).fit(a, u).predict_proba(b)[:, 1]
+print(f"own version: accuracy {np.mean((own > 0.5) == w):.3f}, log loss {loss(own):.3f}")
+print(f"scikit-learn: accuracy {np.mean((ref > 0.5) == w):.3f}, log loss {loss(ref):.3f}")
+```
+
+```output
+own version: accuracy 0.956, log loss 0.148
+scikit-learn: accuracy 0.952, log loss 0.155
+```
+
+## The learning rate
+
+With $\eta = 1$ each tree corrects as much as it can, including the noise of its leaves. With a small $\eta$ many trees contribute to every prediction, and chance effects of single trees average out to some degree. A small learning rate requires more rounds, and the error on new data is usually lower [1].
+
+```python
+print("learning rate   best number of rounds   smallest error on new data")
+for eta, rounds in ((1.0, 30), (0.3, 120), (0.1, 400), (0.03, 1200)):
+    m = boost(X, y, rounds, eta)
+    F, best = np.full(len(t), m[0]), (np.inf, 0)
+    for k, tree in enumerate(m[2], 1):
+        F += eta * tree.predict(Z)
+        best = min(best, (np.mean((t - F)**2), k))
+    print(f"{eta:>13}   {best[1]:>21}   {best[0]:>26.4f}")
+```
+
+```output
+learning rate   best number of rounds   smallest error on new data
+          1.0                       4                       0.1759
+          0.3                      17                       0.1150
+          0.1                      83                       0.1087
+         0.03                     262                       0.1084
+```
+
+The product of the learning rate and the best number of rounds stays roughly constant. Halving $\eta$ doubles the time of the calculation. Below about 0.05 the gain is usually negligible.
+
+![Error on new data against the number of rounds for three learning rates](/figures/classical-ml/learning-rate-rounds.png)
+*Figure 2. Error on new data for three learning rates. A large rate reaches its minimum early and then becomes worse quickly. (Simulated data.)*
+
+## The depth of the trees
+
+The depth determines which interactions are possible. A tree of depth 1 uses one feature, and the sum of such trees is an additive model. A tree of depth $d$ can connect up to $d$ features. In the data above the product $x_2x_3$ is an interaction of two features.
+
+```python
+for depth in (1, 2, 3, 6):
+    m = boost(X, y, 600, 0.05, depth)
+    F, e = np.full(len(t), m[0]), []
+    for tree in m[2]:
+        F += 0.05 * tree.predict(Z); e.append(np.mean((t - F)**2))
+    print(f"depth {depth}: smallest error {min(e):.3f} after {int(np.argmin(e)) + 1} rounds")
+```
+
+```output
+depth 1: smallest error 0.133 after 600 rounds
+depth 2: smallest error 0.108 after 272 rounds
+depth 3: smallest error 0.108 after 145 rounds
+depth 6: smallest error 0.119 after 89 rounds
+```
+
+Trees of depth 1 cannot represent the product, however many are added. Depths between 3 and 8 are usual in practice. The single trees are much smaller than in a forest, because the bias is reduced by adding trees and not by growing them.
+
+## Random samples
+
+Each tree can be grown from a random part of the examples, drawn without replacement, for example 50% or 80%. This is **stochastic gradient boosting** [2]. The trees become more different, and the calculation becomes faster. A random selection of the features for each tree has a similar effect, as in a random forest. Values between 0.5 and 0.9 are common for both.
+
+```python
+from sklearn.ensemble import GradientBoostingRegressor
+
+for share, features in ((1.0, None), (0.5, None), (0.5, 0.5)):
+    e = [min(np.mean((t - p)**2) for p in GradientBoostingRegressor(n_estimators=300, learning_rate=0.05, subsample=share, max_features=features,
+         random_state=s).fit(X, y).staged_predict(Z)) for s in range(4)]
+    print(f"{share:.0%} of the examples, {features or 1:.0%} of the features: smallest error {np.mean(e):.4f}")
+```
+
+```output
+100% of the examples, 100% of the features: smallest error 0.1080
+50% of the examples, 100% of the features: smallest error 0.1029
+50% of the examples, 50% of the features: smallest error 0.1057
+```
+
+## Forest or boosting
+
+Both methods add trees, and they do it for opposite reasons. A forest averages large trees with little bias, in order to reduce the variance. Boosting adds small trees with a large bias, and every tree reduces the bias of the sum. The following table summarizes the differences.
+
+| | random forest | gradient boosting |
+|---|---|---|
+| trees | large, independent | small, one after another |
+| more trees | never harmful | overfitting is possible |
+| tuning | little | necessary |
+| wrong labels and noise | robust | more sensitive |
+| typical accuracy on tables | high | usually somewhat higher |
+
+**Example 2.** A hotel chain predicts the number of nights that will be cancelled. A forest with standard settings has a mean absolute error of 6.1 nights per day, and gradient boosting with standard settings 6.0. After tuning on two years of data boosting reaches 5.6. The chain uses the loss for quantiles in addition, with the same program, and obtains for each day the number of cancellations that is exceeded with a probability of only 10%. This free choice of the loss is an important advantage.
+
+Like all methods based on trees, gradient boosting cannot continue a trend beyond the observed range.
+
+## Summary
+
+Gradient boosting builds a prediction as a sum of small trees. Each tree is fitted to the negative derivatives of the loss at the current predictions. For the squared loss these are the remainders, and for the log loss the differences between outcome and probability.
+
+The learning rate reduces every correction and is balanced against the number of rounds, which must be chosen with new data. The depth of the trees limits the interactions. Random samples of examples and features make the trees more different and often improve the result.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.datasets import load_diabetes
+from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+from sklearn.model_selection import KFold, cross_val_score
+
+X, y = load_diabetes(return_X_y=True)
+folds = KFold(5, shuffle=True, random_state=0)
+for name, m in (("forest", RandomForestRegressor(200, max_features=3, random_state=0, n_jobs=-1)),
+                ("boosting, standard", GradientBoostingRegressor(random_state=0)),
+                ("boosting, slower", GradientBoostingRegressor(n_estimators=200, learning_rate=0.03, max_depth=2, subsample=0.5, random_state=0))):
+    print(f"{name:<19} cross-validated R2 {cross_val_score(m, X, y, cv=folds).mean():.3f}")
+```
+
+```output
+forest              cross-validated R2 0.447
+boosting, standard  cross-validated R2 0.421
+boosting, slower    cross-validated R2 0.455
+```
+
+Try `loss="absolute_error"` and `loss="huber"`, and compare the mean absolute error with `scoring="neg_mean_absolute_error"`.
+
+## Exercise
+
+### 1. Two rounds by hand
+
+The targets are 10, 20 and 60 for $x = 1, 2, 3$. Start with the mean and use stumps with $\eta = 0.5$. The first stump separates $x \le 2.5$ from $x > 2.5$. Compute the predictions after one round and the new remainders.
+
+<details>
+<summary>Solution</summary>
+
+The mean is 30, and the remainders are $-20, -10, 30$. The leaves have the means $-15$ and $30$. With $\eta = 0.5$ the predictions are $22.5, 22.5, 45$, and the new remainders $-12.5, -2.5, 15$.
+</details>
+
+### 2. Pseudo-residuals
+
+Compute the pseudo-residual for the quantile loss $L(y, F) = q\,(y - F)$ for $y > F$ and $(1 - q)(F - y)$ otherwise. What does it mean for $q = 0.9$?
+
+<details>
+<summary>Solution</summary>
+
+It is $q$ for $y > F$ and $-(1 - q)$ for $y < F$. For $q = 0.9$ an example above the prediction pulls it upwards with the force 0.9, and one below pulls downwards with 0.1. The forces are balanced when 10% of the examples lie above.
+</details>
+
+### 3. Boosting for quantiles
+
+Complete the function for the quantile loss. The value of each leaf is the $q$-quantile of $y - F$ in the leaf.
+
+```
+def boost_quantile(X, y, q, rounds=150, eta=0.1, depth=2):
+    start = np.quantile(y, q)
+    F, trees = np.full(len(y), start), []
+    for _ in range(rounds):
+        r = np.where(y > F, ..., ...)
+        t = DecisionTreeRegressor(max_depth=depth, min_samples_leaf=20).fit(X, r)
+        leaf = t.apply(X)
+        v = {k: ... for k in np.unique(leaf)}
+        F += eta * np.array([v[k] for k in leaf])
+        trees.append((t, v))
+    return lambda A: start + eta * sum(np.array([v[k] for k in t.apply(A)]) for t, v in trees)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.tree import DecisionTreeRegressor
+
+def boost_quantile(X, y, q, rounds=150, eta=0.1, depth=2):
+    start = np.quantile(y, q)
+    F, trees = np.full(len(y), start), []
+    for _ in range(rounds):
+        r = np.where(y > F, q, q - 1)
+        t = DecisionTreeRegressor(max_depth=depth, min_samples_leaf=20).fit(X, r)
+        leaf = t.apply(X)
+        v = {k: np.quantile((y - F)[leaf == k], q) for k in np.unique(leaf)}
+        F += eta * np.array([v[k] for k in leaf])
+        trees.append((t, v))
+    return lambda A: start + eta * sum(np.array([v[k] for k in t.apply(A)]) for t, v in trees)
+
+rng = np.random.default_rng(0)
+X = rng.uniform(0, 10, (3000, 1)); y = X[:, 0] + rng.normal(0, 0.3 + 0.2 * X[:, 0])
+A = rng.uniform(0, 10, (5000, 1)); b = A[:, 0] + rng.normal(0, 0.3 + 0.2 * A[:, 0])
+for q in (0.1, 0.5, 0.9):
+    print(f"q = {q}: share of the new values below the prediction {np.mean(b < boost_quantile(X, y, q)(A)):.3f}")
+```
+
+```output
+q = 0.1: share of the new values below the prediction 0.108
+q = 0.5: share of the new values below the prediction 0.503
+q = 0.9: share of the new values below the prediction 0.902
+```
+</details>
+
+### 4. The product of rate and rounds
+
+Explain with equation (1) why a halved learning rate needs about twice as many rounds, and why the two results are not exactly the same.
+
+<details>
+<summary>Solution</summary>
+
+If the trees changed little from round to round, two steps of the size $\eta/2$ with nearly the same tree would give one step of the size $\eta$. The second of the two trees, however, is fitted to new remainders and can correct what the first has done wrong. The small steps follow the slope more closely, as in gradient descent.
+</details>
+
+## References
+
+1. J. H. Friedman, "Greedy function approximation: a gradient boosting machine", *Annals of Statistics* 29 (2001), 1189–1232, [doi:10.1214/aos/1013203451](https://doi.org/10.1214/aos/1013203451). The original paper. Free.
+2. J. H. Friedman, "Stochastic gradient boosting", *Computational Statistics & Data Analysis* 38 (2002), 367–378, [doi:10.1016/S0167-9473(01)00065-2](https://doi.org/10.1016/S0167-9473%2801%2900065-2). Random samples of the examples.
+3. T. Parr and J. Howard, [*How to explain gradient boosting*](https://explained.ai/gradient-boosting/). A careful explanation with small numbers. Free online.
+4. scikit-learn, [Ensembles: gradient-boosted trees](https://scikit-learn.org/stable/modules/ensemble.html). Parameters and losses. Free.

@@ -1,0 +1,361 @@
+---
+course: classical-ml
+chapter: 31-tuning-boosting
+title: "Tuning Boosted Trees"
+order: 31
+---
+
+## A plan for the search
+
+A program for boosted trees has more than fifty parameters. Most of them do not matter in a given case, and a search through all combinations is impossible. An experienced user changes about six, in a fixed order, and stops when the gains are smaller than the uncertainty of the comparison. This chapter describes such a procedure.
+
+The data for this chapter are simulated, so that the best possible result is known. Ten features are given, five of which matter.
+
+```python
+import lightgbm as lgb
+import numpy as np
+from sklearn.model_selection import KFold, train_test_split
+
+rng = np.random.default_rng(0)
+def data(n):                                           # a known test function, called Friedman 1
+    X = rng.uniform(0, 1, (n, 10))
+    f = 10 * np.sin(np.pi * X[:, 0] * X[:, 1]) + 20 * (X[:, 2] - 0.5)**2 + 10 * X[:, 3] + 5 * X[:, 4]
+    return X, f + rng.normal(0, 2, n)
+X, y = data(1500); Z, t = data(10_000)
+base = dict(learning_rate=0.1, verbose=-1, n_jobs=2, deterministic=True, force_row_wise=True, random_state=0)
+m = lgb.LGBMRegressor(**base).fit(X, y)
+print("standard settings: error on new data", np.mean((m.predict(Z) - t)**2).round(2), "  variance of the noise 4.0")
+```
+
+```output
+standard settings: error on new data 5.41   variance of the noise 4.0
+```
+
+
+
+## Early stopping
+
+The number of rounds is found without a search. A part of the training data is set aside for validation, and after each round the error on it is computed. If it has not improved for a given number of rounds, for example 50, the training stops, and the model of the best round is used. This is **early stopping**.
+
+```python
+A, V, a, v = train_test_split(X, y, test_size=0.2, random_state=0)
+m = lgb.LGBMRegressor(n_estimators=5000, **base)
+m.fit(A, a, eval_X=V, eval_y=v, callbacks=[lgb.early_stopping(50, verbose=False)])
+print("best round:", m.best_iteration_, "  error on the validation data", m.best_score_["valid_0"]["l2"].__round__(2),
+      "  on new data", np.mean((m.predict(Z) - t)**2).round(2))
+```
+
+```output
+best round: 100   error on the validation data 5.8   on new data 5.7
+```
+
+
+
+![Training and validation error during boosting with the point of early stopping](/figures/classical-ml/early-stopping.png)
+*Figure 1. Error on the training and the validation data by round. The training is ended 50 rounds after the minimum (dashed), and the trees after the minimum are discarded. (Simulated data.)*
+
+Two consequences have to be kept in mind. First, the validation error at the best round is on average slightly too favourable, because the round was chosen with the same data. A statement about the quality needs other data. Second, the examples of the validation set are missing in the training. After the number of rounds has been found, the model can be fitted once more to all data with this number.
+
+With cross-validation the number of rounds is determined more reliably. The errors of all folds are averaged round by round, and the minimum of the average is taken.
+
+```python
+def cv_error(params, rounds=1200, folds=4, seed=0):
+    """Smallest cross-validated error and the round at which it occurs."""
+    curves = []
+    for i, j in KFold(folds, shuffle=True, random_state=seed).split(X):
+        q = lgb.LGBMRegressor(n_estimators=rounds, **{**base, **params}).fit(X[i], y[i], eval_X=X[j], eval_y=y[j], eval_metric="l2",
+                                                                          callbacks=[lgb.early_stopping(100, verbose=False)])
+        e = q.evals_result_["valid_0"]["l2"]
+        curves.append(np.r_[e, np.full(rounds - len(e), np.nan)])
+    mean = np.mean(np.array(curves)[:, :min(np.sum(~np.isnan(c)) for c in curves)], axis=0)
+    return mean.min(), int(mean.argmin()) + 1
+
+def report(name, **params):
+    e, k = cv_error(params)
+    m = lgb.LGBMRegressor(n_estimators=k, **{**base, **params}).fit(X, y)
+    print(f"{name:<27} rounds {k:>3}   cv {e:.2f}   new data {np.mean((m.predict(Z) - t)**2):.2f}")
+report("standard")
+```
+
+```output
+standard                    rounds  93   cv 5.40   new data 5.40
+```
+
+
+
+## The size of the trees
+
+The next step concerns the complexity of the single trees. In LightGBM these are `num_leaves` and `min_child_samples`, in XGBoost `max_depth` and `min_child_weight`. The learning rate stays at 0.1 during the search, since it saves time and hardly influences which tree size is the best.
+
+```python
+for leaves in (3, 4, 8, 16, 31): report(f"{leaves} leaves", num_leaves=leaves)
+for least in (5, 20, 50, 100): report(f"4 leaves, at least {least}", num_leaves=4, min_child_samples=least)
+```
+
+```output
+3 leaves                    rounds 322   cv 5.02   new data 5.17
+4 leaves                    rounds 267   cv 5.07   new data 4.98
+8 leaves                    rounds 122   cv 5.13   new data 5.12
+16 leaves                   rounds  98   cv 5.21   new data 5.32
+31 leaves                   rounds  93   cv 5.40   new data 5.40
+4 leaves, at least 5        rounds 245   cv 5.01   new data 5.12
+4 leaves, at least 20       rounds 267   cv 5.07   new data 4.98
+4 leaves, at least 50       rounds 341   cv 4.92   new data 5.01
+4 leaves, at least 100      rounds 310   cv 4.91   new data 5.07
+```
+
+
+
+For these data small trees are better than the standard. The optimum is flat. A value half or twice as large changes the error only a little, so a coarse grid is sufficient.
+
+## Random samples and penalties
+
+In the third step the shares of the examples and features per tree are chosen, and then the penalties.
+
+```python
+best = dict(num_leaves=4, min_child_samples=20)
+report("70% of the examples", **best, subsample=0.7, subsample_freq=1)
+report("60% of the features", **best, colsample_bytree=0.6)
+report("both", **best, subsample=0.7, subsample_freq=1, colsample_bytree=0.6)
+report("lambda = 10", **best, reg_lambda=10)
+```
+
+```output
+70% of the examples         rounds 247   cv 5.02   new data 5.00
+60% of the features         rounds 190   cv 5.25   new data 5.43
+both                        rounds 272   cv 5.07   new data 5.21
+lambda = 10                 rounds 231   cv 5.09   new data 5.20
+```
+
+
+
+For these data none of the four changes brings a clear improvement once the trees are small, and the settings remain as they were. With larger trees, many features or much noise the result would often be different. In LightGBM the parameter `subsample` has an effect only if `subsample_freq` is at least 1, which is often overlooked.
+
+At the end the learning rate is lowered, for example to 0.03, and the number of rounds is determined anew. The gain is usually small, and it is paid for with the time of computation. Here there is none.
+
+```python
+report("learning rate 0.03", **best, learning_rate=0.03)
+```
+
+```output
+learning rate 0.03          rounds 602   cv 5.07   new data 5.18
+```
+
+
+
+The whole procedure lowered the error on new data from the standard settings to a value closer to the limit. The largest part came from the tree size together with the number of rounds.
+
+## Random search
+
+A search can also run automatically. The parameters are drawn at random from given ranges, and the best combination is taken. This **random search** is better than a complete grid with the same number of trials, if only some of the parameters matter. On a grid of $5 \times 5$ points only five different values of the important parameter are tried, and with 25 random points 25 different ones [1]. Learning rates and penalties are drawn on a logarithmic scale.
+
+```python
+r = np.random.default_rng(1)
+trials = []
+for _ in range(12):
+    p = dict(num_leaves=int(2**r.uniform(2, 5)), min_child_samples=int(10**r.uniform(0.7, 2)), colsample_bytree=round(r.uniform(0.4, 1), 2),
+             reg_lambda=round(10**r.uniform(-1, 1.5), 1))
+    trials.append((*cv_error(p, folds=3), p))
+trials.sort(key=lambda q: q[0])
+for e, k, p in (*trials[:2], trials[-1]): print(f"cv {e:.2f}  rounds {k:>3}  {p}")
+```
+
+```output
+cv 4.94  rounds 362  {'num_leaves': 5, 'min_child_samples': 91, 'colsample_bytree': 0.71, 'reg_lambda': 0.2}
+cv 4.96  rounds 199  {'num_leaves': 7, 'min_child_samples': 53, 'colsample_bytree': 0.58, 'reg_lambda': 1.4}
+cv 5.31  rounds 180  {'num_leaves': 22, 'min_child_samples': 23, 'colsample_bytree': 0.71, 'reg_lambda': 7.6}
+```
+
+
+
+More refined programs, such as Optuna, use the results so far to choose the next trial. They are useful if each trial takes long. The course on evaluation and tuning treats them in detail.
+
+Whoever compares a hundred settings with the same folds selects the luckiest among them. The best cross-validated error is then too small, as Probability & Statistics, Chapter 31, showed. The final statement about the quality requires a test set that was not used for any decision.
+
+## How certain are the differences
+
+The errors of two settings can differ by chance, because of the division into folds and the random numbers of the training. It is worthwhile to repeat the comparison with other folds before a complicated setting is adopted.
+
+```python
+d = []
+for seed in range(5):
+    d.append(cv_error({}, seed=seed, folds=3)[0] - cv_error(best, seed=seed, folds=3)[0])
+print("standard minus small trees, five divisions into folds:", np.round(d, 2))
+e = [cv_error({**best, "colsample_bytree": 0.9}, seed=s, folds=3)[0] - cv_error({**best, "colsample_bytree": 0.8}, seed=s, folds=3)[0] for s in range(5)]
+print("90% minus 80% of the features:                        ", np.round(e, 2))
+```
+
+```output
+standard minus small trees, five divisions into folds: [0.66 0.6  0.68 0.51 0.52]
+90% minus 80% of the features:                         [ 0.    0.   -0.14  0.02  0.03]
+```
+
+
+
+The first difference has the same sign in all repetitions, and is reliable for these data. The second is small, and decisions of this kind are mostly chance.
+
+## When the data are not independent
+
+All that was said assumes that the validation data resemble the future data. For data in the order of time the validation must lie after the training, and for data with groups whole groups are set aside (Probability & Statistics, Chapter 32). Early stopping reacts strongly to errors of this kind. With a random division of related rows the validation error continues to fall, since the trees recognize the groups, and the training stops much too late.
+
+```python
+group = np.repeat(np.arange(150), 10)
+G = rng.normal(size=(150, 6))[group] + rng.normal(0, 0.02, (1500, 6))
+u = G[:, 0] + rng.normal(0, 1, 150)[group] + rng.normal(0, 0.3, 1500)          # every group has its own level
+new = rng.normal(size=(3000, 6)); w = new[:, 0] + rng.normal(0, 1, 3000) + rng.normal(0, 0.3, 3000)
+for name, val in (("random rows", rng.random(1500) < 0.2), ("whole groups", group % 5 == 0)):
+    q = lgb.LGBMRegressor(n_estimators=2000, num_leaves=8, **base)
+    q.fit(G[~val], u[~val], eval_X=G[val], eval_y=u[val], callbacks=[lgb.early_stopping(50, verbose=False)])
+    print(f"{name:<13} best round {q.best_iteration_:>4}   validation error {q.best_score_['valid_0']['l2']:.2f}   error for new groups {np.mean((q.predict(new) - w)**2):.2f}")
+```
+
+```output
+random rows   best round  384   validation error 0.13   error for new groups 1.48
+whole groups  best round   13   validation error 1.52   error for new groups 1.42
+```
+
+
+
+## Before and after tuning
+
+**Example 1.** A team tunes a model for the sales of a shop for a week and lowers the error from 10.0% to 9.6%. A colleague adds the school holidays as a feature, which takes an hour, and the error falls to 8.1%. In most projects the features contribute more than the parameters. A sensible order is a simple model first, then boosted trees with the standard settings and early stopping, then better features, and a careful tuning at the end.
+
+On data of medium size with numbers and categories, boosted trees are the method to beat. Comparisons on many datasets confirm this up to now [2], although neural networks for tables are catching up, particularly for small data. For pictures, sound and language they are not suitable, since a single pixel or a single word carries hardly any information.
+
+## Summary
+
+The number of rounds is determined by early stopping on validation data, or better by the mean curve of a cross-validation. Afterwards the size of the trees is chosen, then the random samples and penalties, and in the end the learning rate is lowered.
+
+Random search explores several parameters better than a grid. Small differences are often chance and should be checked with other folds. The validation data must have the same relation to the training data as the future cases, and new features usually bring more than fine tuning.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.datasets import load_diabetes
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import RidgeCV
+from sklearn.model_selection import KFold, RandomizedSearchCV, cross_val_score
+
+X, y = load_diabetes(return_X_y=True)
+folds = KFold(5, shuffle=True, random_state=0)
+space = {"max_leaf_nodes": [2, 3, 4, 8, 16], "min_samples_leaf": [10, 20, 40, 80], "l2_regularization": [0, 1, 10, 100], "max_iter": [30, 60, 100, 150]}
+s = RandomizedSearchCV(HistGradientBoostingRegressor(learning_rate=0.06, random_state=0), space, n_iter=25, cv=folds, random_state=0, n_jobs=2).fit(X, y)
+print("best settings:", s.best_params_)
+print("standard", cross_val_score(HistGradientBoostingRegressor(random_state=0), X, y, cv=folds).mean().round(3), "  tuned", round(s.best_score_, 3),
+      "  ridge regression", cross_val_score(RidgeCV(np.logspace(-3, 2, 20)), X, y, cv=folds).mean().round(3))
+```
+
+```output
+best settings: {'min_samples_leaf': 20, 'max_leaf_nodes': 3, 'max_iter': 150, 'l2_regularization': 0}
+standard 0.398   tuned 0.462   ridge regression 0.486
+```
+
+
+
+For 442 patients a linear model is at least as good as the tuned trees. Which values of `max_leaf_nodes` were preferred, and what does this say about interactions in the data?
+
+## Exercise
+
+### 1. Reading a curve
+
+The validation error is 5.2 after 100 rounds, 4.8 after 300 and 4.9 after 350 rounds. The training is stopped after 50 rounds without an improvement. When does it end, and which model is used?
+
+<details>
+<summary>Solution</summary>
+
+If the minimum is at round 300, it ends at round 350. The prediction uses the first 300 trees.
+</details>
+
+### 2. Grid and random search
+
+Two parameters are examined, one of which has no influence. The good values of the other fill 10% of its range. What is the probability that at least one of 16 random trials lies in it? What about a $4 \times 4$ grid with four equally spaced values?
+
+<details>
+<summary>Solution</summary>
+
+$1 - 0.9^{16} \approx 81\%$. The grid tries only four different values of the important parameter at a distance of a quarter of the range, and it hits an interval of 10% with a probability of about 40%.
+</details>
+
+### 3. The number of rounds for all data
+
+After early stopping with 80% of the data the best number of rounds is 200. Some users multiply it by $1/0.8$ when they train with all data. Write a small experiment that compares both numbers.
+
+```
+for seed in range(10):
+    X, y = data(500, seed); Z, t = data(5000, 100 + seed)
+    k = ...                                            # best round with 80% of the data
+    for factor in (1, 1.25): ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import lightgbm as lgb
+import numpy as np
+
+def data(n, seed):
+    r = np.random.default_rng(seed); X = r.uniform(0, 1, (n, 10))
+    return X, 10 * np.sin(np.pi * X[:, 0] * X[:, 1]) + 20 * (X[:, 2] - 0.5)**2 + 10 * X[:, 3] + 5 * X[:, 4] + r.normal(0, 2, n)
+
+k = dict(learning_rate=0.1, num_leaves=8, verbose=-1, n_jobs=2, deterministic=True, force_row_wise=True)
+out = []
+for seed in range(10):
+    X, y = data(500, seed); Z, t = data(5000, 100 + seed)
+    m = lgb.LGBMRegressor(n_estimators=1000, **k).fit(X[:400], y[:400], eval_X=X[400:], eval_y=y[400:], callbacks=[lgb.early_stopping(50, verbose=False)])
+    e = [np.mean((m.predict(Z) - t)**2)]
+    for factor in (1, 1.25):
+        e.append(np.mean((lgb.LGBMRegressor(n_estimators=int(factor * m.best_iteration_), **k).fit(X, y).predict(Z) - t)**2))
+    out.append(e)
+print("model with 80% of the data {:.2f}   all data, same rounds {:.2f}   all data, 25% more rounds {:.2f}".format(*np.mean(out, axis=0)))
+```
+
+```output
+model with 80% of the data 6.56   all data, same rounds 6.19   all data, 25% more rounds 6.18
+```
+
+
+
+Training with all data helps clearly. The exact number of rounds matters little, because the curve is flat near its minimum.
+</details>
+
+### 4. Too many trials
+
+Simulate a target that has nothing to do with the features, and compare 50 random settings by cross-validation. How large is the $R^2$ of the best one, and how large is it on new data?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.model_selection import cross_val_score
+from sklearn.tree import DecisionTreeRegressor
+
+rng = np.random.default_rng(0)
+X, y = rng.normal(size=(60, 20)), rng.normal(size=60)
+Z, t = rng.normal(size=(5000, 20)), rng.normal(size=5000)
+trials = []
+for i in range(50):                                    # a setting: three features and the depth of the tree
+    cols = rng.choice(20, 3, replace=False)
+    m = DecisionTreeRegressor(max_depth=int(rng.integers(1, 3)), min_samples_leaf=10)
+    trials.append((cross_val_score(m, X[:, cols], y, cv=5).mean(), i, m, cols))
+best = max(trials, key=lambda q: q[0]); m, cols = best[2:]
+print(f"best cross-validated R2 {best[0]:.2f}   on new data {m.fit(X[:, cols], y).score(Z[:, cols], t):.2f}")
+```
+
+```output
+best cross-validated R2 0.00   on new data -0.11
+```
+
+
+
+The selected setting looks better in the cross-validation than it is. With more trials and fewer data the effect grows.
+</details>
+
+## References
+
+1. J. Bergstra and Y. Bengio, "Random search for hyper-parameter optimization", [*Journal of Machine Learning Research* 13](https://jmlr.org/papers/v13/bergstra12a.html) (2012), 281–305. Free.
+2. L. Grinsztajn, E. Oyallon and G. Varoquaux, "Why do tree-based models still outperform deep learning on typical tabular data?", *NeurIPS 2022*, [arXiv:2207.08815](https://arxiv.org/abs/2207.08815). Free.
+3. LightGBM, [Parameters tuning](https://lightgbm.readthedocs.io/en/stable/Parameters-Tuning.html). Advice of the developers. Free.
+4. XGBoost, [Notes on parameter tuning](https://xgboost.readthedocs.io/en/stable/tutorials/param_tuning.html). Free.

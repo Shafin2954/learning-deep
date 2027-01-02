@@ -1,0 +1,311 @@
+---
+course: classical-ml
+chapter: 29-xgboost
+title: "Regularized Boosting: XGBoost"
+order: 29
+---
+
+## Trees made for the loss
+
+In the last chapter the trees were grown with the squared error on the pseudo-residuals, and the values of the leaves were corrected afterwards for the real loss. The structure of the tree and its values thus followed different criteria. The program **XGBoost** uses a single criterion for both [1]. It includes a penalty for complex trees as well, so the growth stops by itself where it does not pay. It was published in 2014 and for years dominated the competitions with tables.
+
+The starting point is the loss as a function of the value that a new tree $h$ adds to the current prediction $F$. For small changes it is approximated by a parabola (Math & Optimization, Chapter 25). With the first and second derivatives $g_i$ and $h_i$ of the loss for the example $i$, the change of the total loss caused by a tree with the leaves $j = 1, \dots, T$ and the values $w_j$ is
+
+$$
+\sum_{j=1}^{T}\Bigl[\,G_j w_j + \tfrac12 (H_j + \lambda)\,w_j^2\Bigr] + \gamma\,T . \tag{1}
+$$
+
+Here $G_j$ and $H_j$ are the sums of $g_i$ and $h_i$ over the examples in the leaf $j$. The number $\lambda$ penalizes large values as in ridge regression, and $\gamma$ is the price of a leaf, as in the pruning of Chapter 23.
+
+For the squared loss $\tfrac12(y - F)^2$ we have $g_i = F_i - y_i$ and $h_i = 1$. For the log loss $g_i = p_i - y_i$ and $h_i = p_i(1 - p_i)$.
+
+## The value of a leaf and the gain of a question
+
+For each leaf (1) is a parabola in $w_j$, and its minimum is at
+
+$$
+w_j = -\frac{G_j}{H_j + \lambda}, \qquad\text{with the contribution}\quad -\frac12\,\frac{G_j^2}{H_j + \lambda} . \tag{2}
+$$
+
+With $\lambda = 0$ and the squared loss this is the mean of the remainders. A positive $\lambda$ draws the value towards zero, strongly for leaves with few examples and hardly for large ones.
+
+A question divides a leaf with the sums $G$ and $H$ into a left and a right one. By (2) the loss falls by
+
+$$
+\text{gain} = \frac12\left[\frac{G_L^2}{H_L + \lambda} + \frac{G_R^2}{H_R + \lambda} - \frac{G^2}{H + \lambda}\right] - \gamma . \tag{3}
+$$
+
+The best question is the one with the largest gain. A branch whose gain is negative is removed. The criterion depends on the loss only through the sums of the two derivatives, so the same program works for every loss.
+
+**Example 1.** A leaf contains the remainders $4, 6, -1, -3$, and the loss is the squared one. Then $G = -6$ and $H = 4$. For $\lambda = 1$ the value of the leaf is $6/5 = 1.2$, while the mean is 1.5. The question that separates the first two from the others has $G_L = -10$, $H_L = 2$, $G_R = 4$, $H_R = 2$ and the gain $\tfrac12(100/3 + 16/3 - 36/5) \approx 15.7$. With $\gamma = 20$ the question would not be worthwhile.
+
+```python
+import numpy as np
+
+def best_split(x, g, h, lam):
+    o = np.argsort(x, kind="stable"); x = x[o]
+    G, H = np.cumsum(g[o]), np.cumsum(h[o])
+    GL, HL, GR, HR = G[:-1], H[:-1], G[-1] - G[:-1], H[-1] - H[:-1]
+    gain = 0.5 * (GL**2 / (HL + lam) + GR**2 / (HR + lam) - G[-1]**2 / (H[-1] + lam))
+    gain = np.where((x[1:] > x[:-1]) & (HL >= 1) & (HR >= 1), gain, -np.inf)
+    i = gain.argmax()
+    return gain[i], (x[i] + x[i + 1]) / 2
+
+def grow(X, g, h, depth, lam, gamma):
+    value = -g.sum() / (h.sum() + lam)
+    if depth == 0 or len(g) < 2: return value
+    splits = [best_split(X[:, j], g, h, lam) for j in range(X.shape[1])]
+    j = int(np.argmax([s[0] for s in splits])); gain, t = splits[j]
+    if not np.isfinite(gain): return value
+    L = X[:, j] <= t
+    left, right = grow(X[L], g[L], h[L], depth - 1, lam, gamma), grow(X[~L], g[~L], h[~L], depth - 1, lam, gamma)
+    if gain < gamma and not isinstance(left, tuple) and not isinstance(right, tuple): return value   # pruned
+    return j, t, left, right
+
+def predict(node, X):
+    if not isinstance(node, tuple): return np.full(len(X), node)
+    L, out = X[:, node[0]] <= node[1], np.empty(len(X))
+    out[L], out[~L] = predict(node[2], X[L]), predict(node[3], X[~L])
+    return out
+
+x = np.array([1.0, 2, 3, 4])[:, None]; r = np.array([4.0, 6, -1, -3])
+for lam, gamma in ((0, 0), (1, 0), (1, 20)):
+    print(f"lambda {lam}, gamma {gamma:>2}: values {predict(grow(x, -r, np.ones(4), 1, lam, gamma), x).round(2)}")
+```
+
+```output
+lambda 0, gamma  0: values [ 5.  5. -2. -2.]
+lambda 1, gamma  0: values [ 3.33  3.33 -1.33 -1.33]
+lambda 1, gamma 20: values [1.2 1.2 1.2 1.2]
+```
+
+
+## Comparison with the library
+
+The complete method needs only a few more lines. We compare it with the package for the log loss.
+
+```python
+import xgboost as xgb
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import train_test_split
+
+def train(X, y, rounds, eta, depth, lam=1.0, gamma=0.0):
+    start = np.log(y.mean() / (1 - y.mean()))
+    F, trees = np.full(len(y), start), []
+    for _ in range(rounds):
+        p = 1 / (1 + np.exp(-F))
+        trees.append(grow(X, p - y, p * (1 - p), depth, lam, gamma))
+        F += eta * predict(trees[-1], X)
+    return lambda A: 1 / (1 + np.exp(-start - eta * sum(predict(t, A) for t in trees)))
+
+X, y = load_breast_cancer(return_X_y=True)
+a, b, u, v = train_test_split(X, y, test_size=0.4, stratify=y, random_state=0)
+own = train(a, u, 40, 0.3, 3)(b)
+lib = xgb.XGBClassifier(n_estimators=40, learning_rate=0.3, max_depth=3, tree_method="exact", n_jobs=1).fit(a, u).predict_proba(b)[:, 1]
+loss = lambda p: -np.mean(np.where(v == 1, np.log(p), np.log(1 - p)))
+print(f"log loss: own version {loss(own):.4f}   XGBoost {loss(lib):.4f}")
+print(f"largest difference between two probabilities {np.abs(own - lib).max():.3f}   median {np.median(np.abs(own - lib)):.5f}")
+```
+
+```output
+log loss: own version 0.1399   XGBoost 0.1412
+largest difference between two probabilities 0.107   median 0.00034
+```
+
+
+The median of the differences is below one thousandth. For a few cases the difference is larger. The package calculates with single precision, and if two questions have equal gains, it may choose another one than our version.
+
+## The parameters of the penalty
+
+- **`reg_lambda`**, the $\lambda$ of (1), with the default 1. Larger values, up to about 10 or 100, make the predictions more cautious.
+- **`gamma`**, the minimum gain of a question, with the default 0. Its scale depends on the loss.
+- **`min_child_weight`**, the smallest allowed sum $H$ in a leaf, with the default 1. For the squared loss it is the number of examples. For the log loss an example with a probability near 0 or 1 counts little, so a leaf with clear cases must contain many of them.
+- **`max_depth`**, with the default 6, and the shares **`subsample`** and **`colsample_bytree`** of the examples and the features per tree.
+
+```python
+rng = np.random.default_rng(0)
+def data(n):
+    X = rng.uniform(0, 1, (n, 10))
+    return X, np.sin(6 * X[:, 0]) + 2 * X[:, 1] * X[:, 2] + rng.normal(0, 0.7, n)
+A, s = data(800); B, t = data(5000)
+def smallest_error(**k):
+    m = xgb.XGBRegressor(n_estimators=250, learning_rate=0.1, n_jobs=2, eval_metric="rmse", **k).fit(A, s, eval_set=[(B, t)], verbose=False)
+    return min(m.evals_result()["validation_0"]["rmse"])**2
+for k in (dict(), dict(reg_lambda=30), dict(min_child_weight=30), dict(gamma=5), dict(max_depth=3), dict(subsample=0.5, colsample_bytree=0.5), dict(max_depth=3, subsample=0.5, colsample_bytree=0.5)):
+    print(f"{str(k)[1:-1] or 'standard settings':<62} {smallest_error(**k):.3f}")
+```
+
+```output
+standard settings                                              0.573
+'reg_lambda': 30                                               0.555
+'min_child_weight': 30                                         0.548
+'gamma': 5                                                     0.539
+'max_depth': 3                                                 0.528
+'subsample': 0.5, 'colsample_bytree': 0.5                      0.606
+'max_depth': 3, 'subsample': 0.5, 'colsample_bytree': 0.5      0.540
+```
+
+
+With noisy data and few examples every restriction of the trees improves the standard settings. They act in a similar way, and not all of them are needed together. Half of the examples and features per tree are too little for these data. Which restriction is the best has to be found out in each case. The variance of the noise, 0.49, is the lower limit.
+
+## Missing values
+
+Real tables have gaps. In XGBoost every question has a default direction for missing values. During the search both directions are tried, and the one with the larger gain is stored. The model can thus use the fact that a value is missing, which is often informative (Data Wrangling & EDA, Chapter 10). Filling the gaps in advance is not necessary.
+
+```python
+k = dict(n_estimators=120, learning_rate=0.05, max_depth=3, n_jobs=2)
+for name, hole in (("missing by chance", lambda X: rng.random(X.shape) < 0.3), ("large values missing", lambda X: X > 0.7)):
+    M, N = np.where(hole(A), np.nan, A), np.where(hole(B), np.nan, B)
+    fill = np.nanmean(M, axis=0)
+    e1 = np.mean((xgb.XGBRegressor(**k).fit(M, s).predict(N) - t)**2)
+    e2 = np.mean((xgb.XGBRegressor(**k).fit(np.where(np.isnan(M), fill, M), s).predict(np.where(np.isnan(N), fill, N)) - t)**2)
+    print(f"{name:<21} error with the default direction {e1:.3f}, with the means filled in {e2:.3f}")
+```
+
+```output
+missing by chance     error with the default direction 0.771, with the means filled in 0.766
+large values missing  error with the default direction 0.556, with the means filled in 0.576
+```
+
+
+If the values are missing by chance, both ways are equally good. If the gap itself carries information, the learned direction is better.
+
+## Own losses
+
+Because only $g$ and $h$ are needed, a loss of one's own is added by a function that returns both. As an example we take an asymmetric squared loss, where too low predictions cost four times as much as too high ones.
+
+```python
+def asymmetric(y, F):
+    w = np.where(y > F, 4.0, 1.0)
+    return w * (F - y), w                              # first and second derivative
+
+for name, obj in (("squared loss", "reg:squarederror"), ("asymmetric loss", asymmetric)):
+    p = xgb.XGBRegressor(objective=obj, n_estimators=120, learning_rate=0.05, max_depth=3, n_jobs=2).fit(A, s).predict(B)
+    cost = np.mean(np.where(t > p, 4, 1) * (t - p)**2)
+    print(f"{name:<16} share of too low predictions {np.mean(p < t):.2f}   mean cost {cost:.2f}")
+```
+
+```output
+squared loss     share of too low predictions 0.49   mean cost 1.28
+asymmetric loss  share of too low predictions 0.33   mean cost 1.02
+```
+
+
+The second derivative must be positive, since otherwise (2) gives no minimum. For the absolute error it is zero, and the package uses a different procedure for the leaves there.
+
+**Example 2.** A bakery loses \$4 of profit for each missing loaf and \$1 for each loaf that is left over. A forecast of the mean demand would be too low. With a loss that reflects these costs, the model itself learns the appropriate reserve, and it can be different for a rainy Tuesday and a sunny Saturday.
+
+## Speed
+
+A large part of the success came from the implementation. The features are sorted once and kept in compressed blocks. The search for questions runs in parallel over the features, although the trees themselves are built one after another. Data that do not fit into the memory can be read from the disk. Today the default is a search by histograms, which the next chapter explains.
+
+## Summary
+
+XGBoost approximates the loss by a parabola and grows each tree for this approximation. The value of a leaf is $-G/(H + \lambda)$, and the gain of a question follows from the same sums. Two penalties are built in, $\lambda$ for large values and $\gamma$ for the number of leaves.
+
+The criterion needs only the first and second derivatives, so one program serves every smooth loss, including one's own. Missing values receive a learned direction at every question. Depth, minimum weight of the leaves and random samples are further controls.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import xgboost as xgb
+from sklearn.datasets import load_diabetes
+from sklearn.model_selection import KFold, cross_val_score
+
+X, y = load_diabetes(return_X_y=True)
+folds = KFold(5, shuffle=True, random_state=0)
+for lam in (0, 1, 10, 100):
+    row = []
+    for depth in (1, 3, 6):
+        m = xgb.XGBRegressor(n_estimators=100, learning_rate=0.05, max_depth=depth, reg_lambda=lam, n_jobs=2)
+        row.append(cross_val_score(m, X, y, cv=folds).mean())
+    print(f"lambda {lam:>3}: cross-validated R2 for depth 1, 3, 6:", "  ".join(f"{s:.3f}" for s in row))
+```
+
+```output
+lambda   0: cross-validated R2 for depth 1, 3, 6: 0.439  0.431  0.360
+lambda   1: cross-validated R2 for depth 1, 3, 6: 0.440  0.439  0.366
+lambda  10: cross-validated R2 for depth 1, 3, 6: 0.438  0.443  0.393
+lambda 100: cross-validated R2 for depth 1, 3, 6: 0.408  0.423  0.421
+```
+
+
+Which depth profits most from a large penalty? Add `colsample_bytree=0.5` and `subsample=0.7` and compare again.
+
+## Exercise
+
+### 1. Value and gain
+
+A leaf has $G = -12$ and $H = 5$. A question gives $G_L = -15$, $H_L = 3$. Compute the value of the leaf and the gain for $\lambda = 1$ and $\gamma = 0$.
+
+<details>
+<summary>Solution</summary>
+
+The value is $12/6 = 2$. On the right $G_R = 3$ and $H_R = 2$. The gain is $\tfrac12(225/4 + 9/3 - 144/6) = \tfrac12(56.25 + 3 - 24) = 17.6$.
+</details>
+
+### 2. Small leaves
+
+A leaf with the squared loss contains $n$ examples with the mean remainder 10. What is its value for $\lambda = 5$ and $n = 1, 5, 100$?
+
+<details>
+<summary>Solution</summary>
+
+$10n/(n + 5)$, that is 1.67, 5 and 9.52. A single example hardly moves the prediction, and the value of a large leaf is almost unchanged. This is the same weighting as in the smoothed target encoding of Data Wrangling & EDA, Chapter 23.
+</details>
+
+### 3. Derivatives for counts
+
+The Poisson loss with $F = \ln\mu$ is $L = e^F - yF$. Determine $g$ and $h$, and complete the program.
+
+```
+def poisson(y, F):
+    mu = np.exp(F)
+    return ..., ...
+m = xgb.XGBRegressor(objective=poisson, base_score=0.0, n_estimators=100, learning_rate=0.1, max_depth=2).fit(X, y)
+```
+
+<details>
+<summary>Solution</summary>
+
+$g = e^F - y$ and $h = e^F$.
+
+```python
+import numpy as np
+import xgboost as xgb
+
+def poisson(y, F):
+    mu = np.exp(F)
+    return mu - y, mu
+
+rng = np.random.default_rng(0)
+X = rng.uniform(0, 1, (4000, 2)); mu = np.exp(0.5 + X[:, 0] + np.sin(5 * X[:, 1])); y = rng.poisson(mu)
+k = dict(n_estimators=100, learning_rate=0.1, max_depth=2, n_jobs=2)
+own = np.exp(xgb.XGBRegressor(objective=poisson, base_score=0.0, **k).fit(X, y).predict(X))
+lib = xgb.XGBRegressor(objective="count:poisson", **k).fit(X, y).predict(X)
+for name, p in (("own loss", own), ("built in", lib)): print(f"{name}: mean relative error of the expected count {np.mean(np.abs(p / mu - 1)):.3f}")
+```
+
+```output
+own loss: mean relative error of the expected count 0.068
+built in: mean relative error of the expected count 0.059
+```
+
+</details>
+
+### 4. Where the gain comes from
+
+Show that for the squared loss with $\lambda = \gamma = 0$ the gain (3) is half of the reduction of the squared error in Chapter 22.
+
+<details>
+<summary>Solution</summary>
+
+With $g_i = -r_i$ and $h_i = 1$ we have $G^2/H = (\sum r_i)^2/n$. In Chapter 22 the reduction of the squared error was $s_L^2/n_L + s_R^2/n_R - s^2/n$ with the sums $s$ of the targets, here the remainders. The factor $\tfrac12$ comes from the loss $\tfrac12(y - F)^2$.
+</details>
+
+## References
+
+1. T. Chen and C. Guestrin, "XGBoost: a scalable tree boosting system", *KDD 2016*, 785–794, [doi:10.1145/2939672.2939785](https://doi.org/10.1145/2939672.2939785). The original paper.
+2. XGBoost, [Introduction to boosted trees](https://xgboost.readthedocs.io/en/stable/tutorials/model.html). The derivation of this chapter in short form. Free.
+3. XGBoost, [Parameters](https://xgboost.readthedocs.io/en/stable/parameter.html). All controls with their defaults. Free.

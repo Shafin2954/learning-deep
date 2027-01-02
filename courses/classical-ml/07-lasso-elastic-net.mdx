@@ -1,0 +1,321 @@
+---
+course: classical-ml
+chapter: 07-lasso-elastic-net
+title: "The Lasso and the Elastic Net"
+order: 7
+---
+
+## Selecting features
+
+A laboratory measures 200 substances in the blood, and perhaps five of them are related to the disease. A model that uses all 200 predicts badly and cannot be interpreted, and a test that measures five substances is much cheaper than one that measures 200. We look for a method that estimates the weights and decides at the same time which features are needed.
+
+One could try every subset, but with 200 features there are $2^{200}$ of them. The **lasso** solves the problem with a small change to ridge regression [1]. The penalty uses the absolute values of the weights and not their squares,
+
+$$
+\frac{1}{2n}\lVert y - Xw \rVert^2 + \alpha \sum_{j=1}^{p} |w_j| . \tag{1}
+$$
+
+Here $n$ is the number of examples, $p$ the number of features and $\alpha$ the strength of the penalty. The factor $1/(2n)$ is the convention of scikit-learn. With this penalty many weights become exactly zero.
+
+```python
+import numpy as np
+from sklearn.linear_model import Lasso, LinearRegression, Ridge
+
+rng = np.random.default_rng(0)
+n, p = 100, 50
+X = rng.normal(size=(n, p))
+true = np.zeros(p); true[:5] = [3, -2, 2, 1.5, -1]
+y = X @ true + rng.normal(0, 1, n)
+for name, model in (("least squares", LinearRegression()), ("ridge", Ridge(alpha=10)), ("lasso", Lasso(alpha=0.15))):
+    w = model.fit(X, y).coef_
+    print(f"{name:<14} first five {w[:5].round(2)}   weights not zero: {(w != 0).sum():>2}   error of the weights {np.sum((w - true)**2):.2f}")
+```
+
+```output
+least squares  first five [ 2.91 -1.8   2.08  1.38 -0.89]   weights not zero: 50   error of the weights 0.97
+ridge          first five [ 2.38 -1.66  1.68  1.1  -0.8 ]   weights not zero: 50   error of the weights 1.63
+lasso          first five [ 2.65 -1.81  1.83  1.22 -0.73]   weights not zero:  9   error of the weights 0.37
+```
+
+
+## Where the zeros come from
+
+The reason is visible for a single standardized feature. Let $b = \frac1n\sum_i x_i y_i$ be the weight of least squares. Then (1) is, up to a constant, $\tfrac12 (w - b)^2 + \alpha |w|$. For $b > \alpha$ the minimum is at $w = b - \alpha$. For $0 \le b \le \alpha$ every positive $w$ costs more than it gains, and the minimum is at $w = 0$. With the corresponding cases for negative $b$ we obtain the **soft thresholding**
+
+$$
+w = \operatorname{sign}(b)\,\max(|b| - \alpha,\, 0) . \tag{2}
+$$
+
+The weight is moved towards zero by the constant amount $\alpha$ and stays there when it arrives. For the ridge penalty $\tfrac{\alpha}{2} w^2$ the minimum is $w = b/(1 + \alpha)$. It is a multiple of $b$, and it is zero only if $b$ is zero. The derivative of the square vanishes at zero, so a small weight costs almost nothing. The derivative of the absolute value is $\alpha$ for every positive weight, however small it is.
+
+![Soft thresholding compared with the proportional shrinkage of ridge regression](/figures/classical-ml/shrinkage-rules.png)
+*Figure 1. The penalized weight as a function of the weight of least squares, for one standardized feature and $\alpha = 1$. The lasso sets the weights between $-1$ and 1 to zero.*
+
+For two features the same fact has a geometric form. Minimizing (1) is equivalent to minimizing the squared errors under the condition that $|w_1| + |w_2|$ does not exceed some bound $t$. The admissible region is a square standing on a corner. For ridge regression it is the disc $w_1^2 + w_2^2 \le t^2$. The curves of equal squared error are ellipses around the solution of least squares. The smallest ellipse that touches the square often does so at a corner, and at a corner one of the weights is zero. A disc has no corners.
+
+![Ellipses of equal error touching a square and a disc](/figures/classical-ml/corner-and-disc.png)
+*Figure 2. The admissible weights of the lasso (left) and of ridge regression (right). On the left the ellipse touches the region at a corner, where $w_1 = 0$.*
+
+## Computing the solution
+
+The absolute value has no derivative at zero, so there is no formula like the one for ridge regression. But if all weights except one are fixed, the problem has one unknown, and its solution is soft thresholding. **Coordinate descent** goes through the features one after another and applies (2) to each, until nothing changes. The quantity $b$ is computed from the residuals without the contribution of the current feature.
+
+```python
+def soft(b, t):
+    return np.sign(b) * np.maximum(np.abs(b) - t, 0)
+
+def lasso(X, y, alpha, sweeps=200):
+    X, y = X - X.mean(axis=0), y - y.mean()
+    n, w, r = len(y), np.zeros(X.shape[1]), y.copy()
+    size = (X**2).sum(axis=0) / n
+    for _ in range(sweeps):
+        for j in range(X.shape[1]):
+            r += X[:, j] * w[j]                        # the residual without feature j
+            w[j] = soft(X[:, j] @ r / n, alpha) / size[j]
+            r -= X[:, j] * w[j]
+    return w
+
+own = lasso(X, y, 0.15)
+print("agrees with scikit-learn:", np.allclose(own, Lasso(alpha=0.15, tol=1e-10).fit(X, y).coef_, atol=1e-6))
+print("selected features:", np.flatnonzero(own))
+```
+
+```output
+agrees with scikit-learn: True
+selected features: [ 0  1  2  3  4 10 28 32 37]
+```
+
+
+The five true features were found together with some others whose small weights are due to chance. The method is fast because most weights stay at zero [3]. Math & Optimization shows in Chapters 20 and 28 why it arrives at the minimum.
+
+## Choosing the penalty
+
+Above the value $\alpha_{\max} = \max_j |\frac1n x_j^{\mathsf T}(y - \bar y)|$, computed with centred features $x_j$, all weights are zero. The usual grid begins there and goes down to a thousandth of it. `LassoCV` computes the whole path and chooses by cross-validation.
+
+```python
+from sklearn.linear_model import LassoCV
+
+cv = LassoCV(cv=10, alphas=60, random_state=0).fit(X, y)
+mean, se = cv.mse_path_.mean(axis=1), cv.mse_path_.std(axis=1, ddof=1) / np.sqrt(10)
+i = mean.argmin()
+j = np.flatnonzero(mean <= mean[i] + se[i])[0]         # alphas_ is sorted from large to small
+for name, a in (("smallest error", cv.alphas_[i]), ("one standard error", cv.alphas_[j])):
+    w = Lasso(alpha=a).fit(X, y).coef_
+    print(f"{name:<20} alpha {a:.3f}   selected {(w != 0).sum():>2}   of them true {(w[:5] != 0).sum()}")
+```
+
+```output
+smallest error       alpha 0.105   selected 15   of them true 5
+one standard error   alpha 0.188   selected  8   of them true 5
+```
+
+
+The value with the smallest error selects too many features. For prediction this does little harm, as the surplus weights are small. If the selection itself is of interest, the rule of one standard error from Chapter 3 gives a sparser model.
+
+## What the lasso does not promise
+
+All weights are moved towards zero by the same amount, so large weights are too small as well. In the example above the lasso weight of the first feature is below 3. A common remedy is to fit least squares once more with the selected features only.
+
+If two features are strongly correlated, the lasso tends to keep one of them, and chance decides which. The selected features must therefore not be read as *the* causes. The selection should be repeated on random parts of the data, and only features that are chosen nearly every time deserve confidence.
+
+```python
+def duel(seed):
+    r = np.random.default_rng(seed)
+    z = r.normal(size=200)
+    A = np.c_[z + r.normal(0, 0.1, 200), z + r.normal(0, 0.1, 200)]    # two measurements of the same quantity
+    return Lasso(alpha=0.3).fit(A, z + r.normal(0, 1, 200)).coef_
+
+W = np.array([duel(s) for s in range(200)])
+one_only = (W == 0).sum(axis=1) == 1
+print("only one of the two selected:", one_only.mean().round(2), "  the first one wins:", (W[:, 0] > W[:, 1]).mean().round(2))
+print("average of the larger and the smaller weight:", W.max(axis=1).mean().round(2), W.min(axis=1).mean().round(2))
+```
+
+```output
+only one of the two selected: 0.5   the first one wins: 0.56
+average of the larger and the smaller weight: 0.59 0.1
+```
+
+
+In half of the samples only one of the two measurements is kept, and even when both remain, one of them receives most of the weight. Which one it is changes from sample to sample.
+
+The usual standard errors and $p$-values are not valid for features that were selected with the same data. They ignore that only the promising candidates were kept (Probability & Statistics, Chapter 26).
+
+## The elastic net
+
+The **elastic net** uses both penalties [2],
+
+$$
+\frac{1}{2n}\lVert y - Xw \rVert^2 + \alpha \left( \rho \sum_j |w_j| + \frac{1 - \rho}{2}\sum_j w_j^2 \right) , \tag{3}
+$$
+
+where the mixing constant $\rho$ between 0 and 1 is called `l1_ratio`. For $\rho = 1$ it is the lasso and for $\rho = 0$ ridge regression. The absolute values remove features, and the squares make correlated features share the weight, so that groups enter or leave together. Both $\alpha$ and $\rho$ are chosen by cross-validation.
+
+```python
+from sklearn.linear_model import ElasticNetCV, RidgeCV
+from sklearn.model_selection import cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+rng = np.random.default_rng(2)
+groups = rng.normal(size=(120, 20))
+G = np.repeat(groups, 5, axis=1) + rng.normal(0, 0.4, (120, 100))      # 20 groups of 5 related features
+t = groups[:, 0] * 3 - groups[:, 1] * 2 + rng.normal(0, 2, 120)        # two groups matter
+for name, m in (("ridge", RidgeCV(alphas=np.logspace(-1, 4, 30))), ("lasso", LassoCV(alphas=40, max_iter=20_000)),
+                ("elastic net", ElasticNetCV(l1_ratio=[0.2, 0.5, 0.8], alphas=40, max_iter=20_000))):
+    pipe = make_pipeline(StandardScaler(), m)
+    r2 = cross_val_score(pipe, G, t, cv=5).mean()
+    w = pipe.fit(G, t)[-1].coef_
+    print(f"{name:<12} R2 {r2:.2f}   selected {(np.abs(w) > 1e-8).sum():>3}   of the ten useful ones {(np.abs(w[:10]) > 1e-8).sum():>2}")
+```
+
+```output
+ridge        R2 0.57   selected 100   of the ten useful ones 10
+lasso        R2 0.60   selected  17   of the ten useful ones  9
+elastic net  R2 0.60   selected  24   of the ten useful ones 10
+```
+
+
+## Which penalty for which data
+
+**Example 1.** A bank predicts the loss from a loan with 15 well-chosen features and 100,000 loans. All three penalties and least squares give practically the same result. A company for medical tests has 300 patients and 5,000 measured substances, of which the test can contain at most ten. Here the lasso is the natural choice. In a study of genes, groups of genes act together, and the elastic net is preferred.
+
+In general ridge regression predicts better if many features have small effects, and the lasso if few features have large ones. In practice the nature of the problem is not known in advance, and cross-validation decides. In all three cases the features are standardized first, for the same reason as in Chapter 6.
+
+## Summary
+
+The lasso penalizes the sum of the absolute weights. Each weight is moved towards zero by a constant amount and remains at zero if it arrives there. Estimation and selection of features thus happen in one step. The solution is computed by coordinate descent with soft thresholding.
+
+Among strongly correlated features the lasso keeps few, and which ones is largely a matter of chance. The elastic net adds a quadratic penalty and keeps groups together. A selection is not a proof of importance, and the usual $p$-values do not hold after it.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.datasets import load_diabetes
+from sklearn.linear_model import lasso_path
+from sklearn.preprocessing import StandardScaler
+
+d = load_diabetes(as_frame=True, scaled=False)
+Z, y = StandardScaler().fit_transform(d.data), d.target - d.target.mean()
+alphas, W, _ = lasso_path(Z, y, alphas=[40, 30, 20, 10, 5, 2, 1, 0.1])
+for a, w in zip(alphas, W.T):
+    print(f"alpha {a:>4}: {[f'{n} {v:.0f}' for n, v in zip(d.data.columns, w) if abs(v) > 0.5]}")
+```
+
+```output
+alpha 40.0: ['bmi 4', 's5 2']
+alpha 30.0: ['bmi 11', 's5 9']
+alpha 20.0: ['bmi 18', 'bp 1', 's5 15']
+alpha 10.0: ['bmi 23', 'bp 7', 's3 -3', 's5 20']
+alpha  5.0: ['sex -2', 'bmi 24', 'bp 10', 's3 -7', 's5 21']
+alpha  2.0: ['sex -8', 'bmi 25', 'bp 13', 's1 -3', 's3 -10', 's5 23', 's6 2']
+alpha  1.0: ['sex -9', 'bmi 25', 'bp 14', 's1 -5', 's3 -11', 's5 24', 's6 3']
+alpha  0.1: ['sex -11', 'bmi 25', 'bp 15', 's1 -26', 's2 14', 's4 7', 's5 32', 's6 3']
+```
+
+
+The list shows the order in which the features enter when the penalty is relaxed. Compare it with the order of the absolute weights of least squares, and explain the role of `s1` and `s3`.
+
+## Exercise
+
+### 1. Soft thresholding by hand
+
+The weights of least squares for three standardized, uncorrelated features are 2.5, $-0.4$ and $-1.2$. Give the weights of the lasso for $\alpha = 0.5$, and those of ridge regression with $w = b/(1 + 0.5)$.
+
+<details>
+<summary>Solution</summary>
+
+Lasso: 2.0, 0 and $-0.7$. Ridge: 1.67, $-0.27$ and $-0.8$. The lasso removes the second feature, and ridge regression reduces all three by a third.
+</details>
+
+### 2. The largest useful penalty
+
+Show that all weights are zero if $\alpha \ge \max_j |\frac1n x_j^{\mathsf T} y|$, where the features and the target are centred.
+
+<details>
+<summary>Solution</summary>
+
+Start coordinate descent with $w = 0$. The residual is $y$, and for every feature $b_j = \frac1n x_j^{\mathsf T}y$, whose absolute value is at most $\alpha$. Soft thresholding gives zero for each, so nothing changes, and $w = 0$ is the solution. Since the function is convex, a point that cannot be improved in this way is the minimum for this penalty.
+</details>
+
+### 3. Selection and fitting again
+
+Complete the function that selects features with the lasso and then fits least squares to them. Compare the error of the weights with that of the lasso alone.
+
+```
+def relaxed(X, y, alpha):
+    chosen = np.flatnonzero(Lasso(alpha=alpha).fit(X, y).coef_)
+    w = np.zeros(X.shape[1])
+    w[chosen] = LinearRegression().fit(...).coef_
+    return w
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.linear_model import Lasso, LinearRegression
+
+def relaxed(X, y, alpha):
+    chosen = np.flatnonzero(Lasso(alpha=alpha).fit(X, y).coef_)
+    w = np.zeros(X.shape[1])
+    w[chosen] = LinearRegression().fit(X[:, chosen], y).coef_
+    return w
+
+rng = np.random.default_rng(0)
+true = np.zeros(50); true[:5] = [3, -2, 2, 1.5, -1]
+errors = []
+for _ in range(100):
+    X = rng.normal(size=(100, 50)); y = X @ true + rng.normal(size=100)
+    errors.append([np.sum((w - true)**2) for w in (Lasso(alpha=0.3).fit(X, y).coef_, relaxed(X, y, 0.3))])
+print("mean error of the weights: lasso {:.2f}, fitted again {:.2f}".format(*np.mean(errors, axis=0)))
+```
+
+```output
+mean error of the weights: lasso 0.60, fitted again 0.08
+```
+
+
+With a strong penalty the lasso finds the right features and makes their weights too small. The second fit removes this bias.
+</details>
+
+### 4. Stability of a selection
+
+Draw 100 random halves of the diabetes data, apply the lasso with $\alpha = 2$ to the standardized features, and count how often each feature is selected. Which features would you report?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.datasets import load_diabetes
+from sklearn.linear_model import Lasso
+from sklearn.preprocessing import StandardScaler
+
+d = load_diabetes(as_frame=True, scaled=False)
+rng = np.random.default_rng(0)
+count = np.zeros(10)
+for _ in range(100):
+    rows = rng.choice(442, 221, replace=False)
+    Z = StandardScaler().fit_transform(d.data.iloc[rows])
+    count += Lasso(alpha=2).fit(Z, d.target.iloc[rows]).coef_ != 0
+print(pd.Series(count / 100, index=d.data.columns).sort_values(ascending=False).to_dict())
+```
+
+```output
+{'sex': 1.0, 'bmi': 1.0, 's5': 1.0, 'bp': 1.0, 's3': 1.0, 's6': 0.75, 's1': 0.6, 'age': 0.34, 's2': 0.27, 's4': 0.2}
+```
+
+
+The sex, the body mass index, the blood pressure, `s3` and `s5` are selected every time. The choice among the other correlated blood values depends on the sample, and they should not be reported as findings.
+</details>
+
+## References
+
+1. R. Tibshirani, "Regression shrinkage and selection via the lasso", *Journal of the Royal Statistical Society B* 58 (1996), 267–288, [doi:10.1111/j.2517-6161.1996.tb02080.x](https://doi.org/10.1111/j.2517-6161.1996.tb02080.x). The original paper.
+2. H. Zou and T. Hastie, "Regularization and variable selection via the elastic net", *Journal of the Royal Statistical Society B* 67 (2005), 301–320, [doi:10.1111/j.1467-9868.2005.00503.x](https://doi.org/10.1111/j.1467-9868.2005.00503.x). Groups of correlated features.
+3. J. Friedman, T. Hastie and R. Tibshirani, "Regularization paths for generalized linear models via coordinate descent", *Journal of Statistical Software* 33 (2010), [doi:10.18637/jss.v033.i01](https://doi.org/10.18637/jss.v033.i01). The fast algorithm behind most programs. Free.
+4. G. James, D. Witten, T. Hastie and R. Tibshirani, [*An Introduction to Statistical Learning*](https://www.statlearning.com), Section 6.2. Free PDF.

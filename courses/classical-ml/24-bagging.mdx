@@ -1,0 +1,309 @@
+---
+course: classical-ml
+chapter: 24-bagging
+title: "Bagging"
+order: 24
+---
+
+## The average of many opinions
+
+At a fair in 1906 about 800 visitors guessed the weight of an ox. The single guesses were far apart, and their middle was within one percent of the true weight. The errors of the visitors pointed in different directions and largely cancelled. The same idea improves models whose errors vary strongly with the training data. Instead of one tree, many are grown, each from slightly different data, and their predictions are averaged.
+
+There is only one training set, and no new ones can be obtained. The bootstrap helps (Probability & Statistics, Chapter 22). From the $n$ examples we draw $n$ times with replacement. The result resembles a new sample from the population. Some examples occur several times and others not at all. Growing a model on each of $B$ such samples and averaging is called **bagging**, short for bootstrap aggregating [1],
+
+$$
+\hat f(x) = \frac1B \sum_{b=1}^{B} \hat f_b(x) , \tag{1}
+$$
+
+where $\hat f_b$ is the model that was fitted to the sample number $b$.
+
+```python
+import numpy as np
+from sklearn.ensemble import BaggingRegressor
+from sklearn.tree import DecisionTreeRegressor
+
+def truth(x):
+    return np.sin(6 * x) + 0.5 * x
+
+rng = np.random.default_rng(0)
+x = rng.uniform(0, 1, 200)[:, None]
+y = truth(x[:, 0]) + rng.normal(0, 0.4, 200)
+g = np.linspace(0.01, 0.99, 400)[:, None]
+
+trees = []
+for b in range(200):
+    k = rng.integers(0, 200, 200)                      # 200 draws with replacement
+    trees.append(DecisionTreeRegressor().fit(x[k], y[k]))
+P = np.array([t.predict(g) for t in trees])
+error = lambda f: np.mean((f - truth(g[:, 0]))**2)
+print("error of a single tree, on average:", np.mean([error(p) for p in P]).round(3))
+for B in (2, 10, 50, 200):
+    print(f"average of {B:>3} trees: {error(P[:B].mean(axis=0)):.3f}")
+```
+
+```output
+error of a single tree, on average: 0.172
+average of   2 trees: 0.126
+average of  10 trees: 0.082
+average of  50 trees: 0.078
+average of 200 trees: 0.075
+```
+
+![Single trees grown on bootstrap samples and their average](/figures/classical-ml/bagged-trees.png)
+*Figure 1. Left: three full trees grown on different bootstrap samples. Right: the average of 200 such trees. The dashed curve is the truth. (Simulated data.)*
+
+The single trees are grown to full size and follow the noise. Their average is much smoother and closer to the truth, although no tree was pruned.
+
+## How much averaging helps
+
+Let every model have the variance $\sigma^2$ at a certain point, and let any two of them have the correlation $\rho$. The variance of the average of $B$ models is
+
+$$
+\rho\,\sigma^2 + \frac{1 - \rho}{B}\,\sigma^2 . \tag{2}
+$$
+
+The second term vanishes when $B$ grows. The first remains, because the models are grown from the same data and make similar errors. Without a correlation the variance would fall to zero. The expected value of the average equals that of a single model, so the bias is not changed. Bagging therefore needs models with a small bias and a large variance. Large trees fulfil this condition, and pruning them would be a mistake.
+
+**Example 1.** Trees with $\sigma^2 = 1$ and $\rho = 0.4$ are averaged. With 10 trees the variance is $0.4 + 0.06 = 0.46$, with 100 trees $0.406$, and never less than $0.4$. To get further, the correlation has to be reduced. Random forests, the subject of the next chapter, do this.
+
+```python
+def experiment(make, repeat=150, n=100, B=25):
+    """Predictions at one point for independent datasets: a single model, and the bagged one."""
+    one, bag = [], []
+    for _ in range(repeat):
+        a = rng.uniform(0, 1, n)[:, None]; t = truth(a[:, 0]) + rng.normal(0, 0.4, n)
+        one.append(make().fit(a, t).predict([[0.3]])[0])
+        ks = rng.integers(0, n, (B, n))
+        bag.append(np.mean([make().fit(a[k], t[k]).predict([[0.3]])[0] for k in ks]))
+    return one, bag
+
+from sklearn.linear_model import LinearRegression
+for name, make in (("full tree", DecisionTreeRegressor), ("one question", lambda: DecisionTreeRegressor(max_depth=1)), ("straight line", LinearRegression)):
+    one, bag = experiment(make)
+    t = truth(0.3)
+    print(f"{name:<14} squared bias {(np.mean(one) - t)**2:.3f} -> {(np.mean(bag) - t)**2:.3f}   variance {np.var(one):.3f} -> {np.var(bag):.3f}")
+```
+
+```output
+full tree      squared bias 0.001 -> 0.001   variance 0.170 -> 0.075
+one question   squared bias 0.129 -> 0.128   variance 0.007 -> 0.007
+straight line  squared bias 0.308 -> 0.305   variance 0.006 -> 0.006
+```
+
+For the full tree the variance falls to less than half. The straight line is a stable model, and averaging changes nothing. Its error is mostly bias, which bagging cannot reduce.
+
+## The unused examples
+
+Each bootstrap sample leaves some examples out. The probability that a certain example is never drawn in $n$ draws is $(1 - 1/n)^n$, which approaches $1/e \approx 0.368$. For each tree about 37% of the examples are thus new. They are called **out-of-bag**.
+
+This gives a test without additional data. For each example we average only the trees that did not see it, and compare with its target. The **out-of-bag error** is a nearly unbiased estimate of the error on new data, and cross-validation is unnecessary.
+
+```python
+def bag_with_oob(X, y, B, seed=0):
+    r = np.random.default_rng(seed)
+    total, count = np.zeros(len(y)), np.zeros(len(y))
+    for b in range(B):
+        k = r.integers(0, len(y), len(y))
+        out = np.setdiff1d(np.arange(len(y)), k)
+        total[out] += DecisionTreeRegressor(random_state=b).fit(X[k], y[k]).predict(X[out])
+        count[out] += 1
+    return total / count, count
+
+from sklearn.datasets import load_diabetes
+from sklearn.model_selection import KFold, cross_val_score
+
+X, Y = load_diabetes(return_X_y=True, scaled=False)
+p, count = bag_with_oob(X, Y, 300)
+r2 = lambda f: 1 - np.mean((Y - f)**2) / np.var(Y)
+ref = BaggingRegressor(DecisionTreeRegressor(), n_estimators=300, oob_score=True, random_state=0, n_jobs=-1).fit(X, Y)
+print("share of trees that did not see an example:", (count.mean() / 300).round(3))
+print("out-of-bag R2: own", r2(p).round(2), "  scikit-learn", round(ref.oob_score_, 2))
+folds = KFold(10, shuffle=True, random_state=0)
+print("cross-validated R2: bagging", cross_val_score(BaggingRegressor(DecisionTreeRegressor(), 100, random_state=0, n_jobs=-1), X, Y, cv=folds).mean().round(2),
+      "  single tree", cross_val_score(DecisionTreeRegressor(random_state=0), X, Y, cv=folds).mean().round(2))
+```
+
+```output
+share of trees that did not see an example: 0.366
+out-of-bag R2: own 0.41   scikit-learn 0.43
+cross-validated R2: bagging 0.42   single tree -0.21
+```
+
+For the diabetes data the full tree was worse than the mean of all patients. The average of such trees is better than every pruned tree of Chapter 23.
+
+The out-of-bag estimate has the same weakness as a random division. If examples belong together, such as several measurements of the same patient, the left-out examples are not really new. Then whole groups must be drawn, or a cross-validation by groups is needed.
+
+## How many trees
+
+More trees never harm the accuracy on average. They only cost time. The number $B$ is not a parameter that has to be tuned. It should be large enough that the error no longer changes, which is usually the case with a few hundred trees.
+
+```python
+err = []
+total, count = np.zeros(442), np.zeros(442)
+r = np.random.default_rng(1)
+for b in range(1, 401):
+    k = r.integers(0, 442, 442); out = np.setdiff1d(np.arange(442), k)
+    total[out] += DecisionTreeRegressor(random_state=b).fit(X[k], Y[k]).predict(X[out]); count[out] += 1
+    if b in (20, 50, 100, 200, 400):
+        ok = count > 0
+        print(f"{b:>3} trees: out-of-bag error {np.sqrt(np.mean((Y[ok] - total[ok] / count[ok])**2)):.1f}")
+```
+
+```output
+ 20 trees: out-of-bag error 61.8
+ 50 trees: out-of-bag error 58.3
+100 trees: out-of-bag error 58.3
+200 trees: out-of-bag error 58.2
+400 trees: out-of-bag error 57.7
+```
+
+## Classification
+
+For classes each tree votes, and the class with most votes wins. It is usually better to average the estimated probabilities, which gives a certain tree more weight than an undecided one. scikit-learn does this if the basic model provides probabilities.
+
+Averaging can also do harm. If a single model is wrong more often than right for a certain case, the majority is wrong almost with certainty. The calculation for independent votes shows both directions.
+
+```python
+from scipy import stats
+
+print("probability that one vote is right:   0.45    0.55    0.60    0.70")
+for B in (1, 11, 101):
+    print(f"majority of {B:>3} independent votes:    ", "   ".join(f"{stats.binom.sf(B // 2, B, q):.3f}" for q in (0.45, 0.55, 0.6, 0.7)))
+```
+
+```output
+probability that one vote is right:   0.45    0.55    0.60    0.70
+majority of   1 independent votes:     0.450   0.550   0.600   0.700
+majority of  11 independent votes:     0.367   0.633   0.753   0.922
+majority of 101 independent votes:     0.156   0.844   0.979   1.000
+```
+
+The votes of real trees are not independent, and the improvement is smaller than in this table.
+
+## What is lost
+
+An average of 300 trees can no longer be drawn on a page. The prediction can be explained only by indirect means (Chapter 26). It takes 300 times as long to compute and much more memory. In return the trees can be grown at the same time on several processor cores, since they do not depend on each other.
+
+Bagging is not restricted to trees. It is useful for every method that reacts strongly to small changes in the data, such as the nearest neighbour with $k = 1$ or the selection of features by the lasso. A neural network that is trained several times with different starting values gives a similar benefit when the results are averaged. The name **ensemble** is used for all such combinations of models.
+
+**Example 2.** A weather service runs its model fifty times with slightly altered initial data. The average of the forecasts has a smaller error than the single runs, and their spread shows how certain the forecast is. In the same way the spread of the trees can hint at the uncertainty of a prediction, although it contains only the uncertainty of the model and not the scatter of the single cases.
+
+## Summary
+
+Bagging fits the same method to many bootstrap samples and averages the results. The bias remains, and the variance falls as far as the correlation between the models permits. It therefore suits unstable methods with a small bias, above all large trees.
+
+Each tree leaves about 37% of the examples unused, and these give an estimate of the error on new data without further effort. The number of trees only has to be large enough. The improvement is paid for with the loss of a readable model.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.datasets import load_digits
+from sklearn.ensemble import BaggingClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.tree import DecisionTreeClassifier
+
+X, y = load_digits(return_X_y=True)
+a, b, c, d = train_test_split(X, y, test_size=0.5, stratify=y, random_state=0)
+for name, m in (("tree", DecisionTreeClassifier(random_state=0)), ("1 neighbour", KNeighborsClassifier(1)), ("naive Bayes", GaussianNB())):
+    bag = BaggingClassifier(m, n_estimators=50, random_state=0).fit(a, c)
+    print(f"{name:<12} alone {m.fit(a, c).score(b, d):.3f}   bagged {bag.score(b, d):.3f}")
+```
+
+```output
+tree         alone 0.833   bagged 0.935
+1 neighbour  alone 0.988   bagged 0.988
+naive Bayes  alone 0.829   bagged 0.850
+```
+
+Explain why only one of the three methods gains much. Then limit the trees to the depth 3 and compare again.
+
+## Exercise
+
+### 1. The variance of an average
+
+Trees have the variance 4 and the pairwise correlation 0.5. What is the variance of the average of 20 trees, and what is its limit?
+
+<details>
+<summary>Solution</summary>
+
+$0.5 \cdot 4 + 0.5 \cdot 4/20 = 2.1$, and the limit is 2.
+</details>
+
+### 2. Out-of-bag examples
+
+How large is the expected share of different examples in a bootstrap sample of the size $n = 5$? To what does it converge for large $n$?
+
+<details>
+<summary>Solution</summary>
+
+A certain example is missing with the probability $(4/5)^5 \approx 0.328$, so about 67.2% of the examples occur. The limit is $1 - 1/e \approx 63.2\%$.
+</details>
+
+### 3. Deriving formula (2)
+
+Derive (2) for $B$ random variables with the common variance $\sigma^2$ and the pairwise correlation $\rho$. Check it by simulation.
+
+```
+import numpy as np
+B, rho = 10, 0.3
+C = rho * np.ones((B, B)) + ... * np.eye(B)
+Z = np.random.default_rng(0).multivariate_normal(np.zeros(B), C, 200_000)
+print(Z.mean(axis=1).var(), ...)
+```
+
+<details>
+<summary>Solution</summary>
+
+The variance of the sum is the sum of all covariances, $B\sigma^2 + B(B - 1)\rho\sigma^2$. Dividing by $B^2$ gives $\frac{\sigma^2}{B} + \frac{B - 1}{B}\rho\sigma^2 = \rho\sigma^2 + \frac{1 - \rho}{B}\sigma^2$.
+
+```python
+import numpy as np
+
+B, rho = 10, 0.3
+C = rho * np.ones((B, B)) + (1 - rho) * np.eye(B)
+Z = np.random.default_rng(0).multivariate_normal(np.zeros(B), C, 200_000)
+print(Z.mean(axis=1).var().round(3), round(rho + (1 - rho) / B, 3))
+```
+
+```output
+0.37 0.37
+```
+</details>
+
+### 4. An out-of-bag error that is too small
+
+Every patient occurs five times in a table with almost identical features and the same target. Simulate this case with a target that has nothing to do with the features, and compare the out-of-bag $R^2$ with a cross-validation by patients.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.ensemble import BaggingRegressor
+from sklearn.model_selection import GroupKFold, cross_val_score
+from sklearn.tree import DecisionTreeRegressor
+
+rng = np.random.default_rng(0)
+patient = np.repeat(np.arange(100), 5)
+X = rng.normal(size=(100, 4))[patient] + rng.normal(0, 0.05, (500, 4))
+y = rng.normal(size=100)[patient]                      # no relation to the features
+m = BaggingRegressor(DecisionTreeRegressor(), 100, oob_score=True, random_state=0).fit(X, y)
+print("out-of-bag R2:", round(m.oob_score_, 2), "  cross-validation by patients:", cross_val_score(m, X, y, cv=GroupKFold(5), groups=patient).mean().round(2))
+```
+
+```output
+out-of-bag R2: 0.89   cross-validation by patients: -0.19
+```
+
+The out-of-bag examples have almost identical copies in the sample, and the trees recognize the patient. For new patients there is nothing to predict.
+</details>
+
+## References
+
+1. L. Breiman, "Bagging predictors", *Machine Learning* 24 (1996), 123–140, [doi:10.1007/BF00058655](https://doi.org/10.1007/BF00058655). The original paper, with the argument about unstable methods. Free.
+2. G. James, D. Witten, T. Hastie and R. Tibshirani, [*An Introduction to Statistical Learning*](https://www.statlearning.com), Section 8.2. Bagging, forests and boosting. Free PDF.
+3. F. Galton, "Vox populi", *Nature* 75 (1907), 450–451, [doi:10.1038/075450a0](https://doi.org/10.1038/075450a0). The guesses of the weight of the ox. Free.
+4. scikit-learn, [Ensembles](https://scikit-learn.org/stable/modules/ensemble.html). Free.

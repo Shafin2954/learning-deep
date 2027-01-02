@@ -1,0 +1,322 @@
+---
+course: classical-ml
+chapter: 25-random-forests
+title: "Random Forests"
+order: 25
+---
+
+## Trees that differ
+
+Bagging averages trees that were grown from resampled data. If one feature is much stronger than all others, almost every tree asks about it first, and the trees resemble each other. Their errors are then strongly correlated, and by formula (2) of Chapter 24 the average cannot be better than this correlation allows.
+
+Leo Breiman's remedy was to restrict each question at random [1]. At every node only a random selection of $m$ of the $p$ features may be used. Sometimes the strongest feature is not among them, and another one gets its chance. The single trees become a little worse and much more different. The average of such trees is a **random forest**.
+
+```python
+import numpy as np
+from sklearn.datasets import load_diabetes
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.tree import DecisionTreeRegressor
+
+rng = np.random.default_rng(0)
+def data(n):                                           # one strong feature, nine weaker ones
+    X = rng.normal(size=(n, 10))
+    return X, 3 * X[:, 0] + X[:, 1:].sum(axis=1) + rng.normal(0, 1, n)
+
+X, y = data(300); Z, _ = data(3000)
+t = 3 * Z[:, 0] + Z[:, 1:].sum(axis=1)                # the true relation, without noise
+print("features per node   error of a tree   correlation of the trees   error of the forest")
+for m in (1, 3, 5, 10):
+    f = RandomForestRegressor(200, max_features=m, random_state=0, n_jobs=-1).fit(X, y)
+    E = np.array([tree.predict(Z) for tree in f.estimators_[:60]]) - t
+    R = np.corrcoef(E)
+    print(f"{m:>17}   {np.mean(E**2):15.2f}   {R[np.triu_indices(60, 1)].mean():24.2f}   {np.mean((f.predict(Z) - t)**2):19.2f}")
+```
+
+```output
+features per node   error of a tree   correlation of the trees   error of the forest
+                1             22.10                       0.32                  7.20
+                3             16.15                       0.30                  4.57
+                5             13.85                       0.32                  4.30
+               10             12.67                       0.35                  4.39
+```
+
+
+With all ten features per node the method is bagging. With fewer features per node the single trees become worse, and their errors are less correlated, as long as the trees do not become too poor. The best forest lies in between.
+
+![Error of the forest as a function of the number of features per node](/figures/classical-ml/forest-tradeoff.png)
+*Figure 1. Error of single trees and of the forest for different numbers $m$ of features per node. The single tree is best with all features, and the forest with a selection. (Simulated data.)*
+
+## A forest from scratch
+
+Only one line of the tree from Chapter 22 changes. The search for the best question goes through a random selection of the features, which is drawn anew at every node.
+
+```python
+def best_split(x, y, min_leaf):
+    o = np.argsort(x, kind="stable"); x, y = x[o], y[o]
+    n, k, left = len(y), np.arange(1, len(y)), np.cumsum(y)[:-1]
+    gain = left**2 / k + (y.sum() - left)**2 / (n - k) - y.sum()**2 / n
+    gain = np.where((x[1:] > x[:-1]) & (k >= min_leaf) & (n - k >= min_leaf), gain, -np.inf)
+    i = gain.argmax()
+    return gain[i], (x[i] + x[i + 1]) / 2
+
+def grow(X, y, m, min_leaf, r):
+    if len(y) < 2 * min_leaf: return y.mean()
+    some = r.choice(X.shape[1], m, replace=False)      # the random selection
+    splits = [best_split(X[:, j], y, min_leaf) for j in some]
+    i = int(np.argmax([g for g, _ in splits]))
+    if not splits[i][0] > 1e-12: return y.mean()
+    j, c = some[i], splits[i][1]
+    go = X[:, j] <= c
+    return j, c, grow(X[go], y[go], m, min_leaf, r), grow(X[~go], y[~go], m, min_leaf, r)
+
+def predict(node, X):
+    if not isinstance(node, tuple): return np.full(len(X), node)
+    go, out = X[:, node[0]] <= node[1], np.empty(len(X))
+    out[go], out[~go] = predict(node[2], X[go]), predict(node[3], X[~go])
+    return out
+
+def forest(X, y, B, m, min_leaf=1, seed=0):
+    r = np.random.default_rng(seed)
+    ks = [r.integers(0, len(y), len(y)) for _ in range(B)]
+    return [grow(X[k], y[k], m, min_leaf, r) for k in ks]
+
+own = forest(X, y, 60, 5, min_leaf=3)
+f = RandomForestRegressor(60, max_features=5, min_samples_leaf=3, random_state=0).fit(X, y)
+print("error: own forest", np.mean((np.mean([predict(n, Z) for n in own], axis=0) - t)**2).round(2),
+      "  scikit-learn", np.mean((f.predict(Z) - t)**2).round(2))
+```
+
+```output
+error: own forest 4.42   scikit-learn 4.62
+```
+
+
+## The parameters
+
+Random forests give good results with the standard settings, which explains a large part of their popularity. Three parameters deserve attention.
+
+- **`max_features`**, the number $m$ of features per node. Usual values are $\sqrt p$ for classifications and $p/3$ to $p$ for regressions. In scikit-learn the default for regression is all features, and trying smaller values is worthwhile. If there are many irrelevant features, $m$ must not be too small, because otherwise many nodes are offered only useless ones.
+- **`min_samples_leaf`**, the smallest number of examples in a leaf. The default is 1. With noisy targets larger values such as 5 or 10 can help, and they make the forest smaller and faster.
+- **`n_estimators`**, the number of trees. More is better, with a diminishing gain. A few hundred are usually sufficient.
+
+They can be chosen with the out-of-bag error, which costs nothing in addition.
+
+```python
+D, target = load_diabetes(return_X_y=True, as_frame=True, scaled=False)
+print("out-of-bag R2 for the diabetes data")
+print("features per node:      ", "   ".join(f"{m:>4}" for m in (1, 2, 4, 7, 10)))
+for leaf in (1, 5, 20):
+    row = [RandomForestRegressor(200, max_features=m, min_samples_leaf=leaf, oob_score=True, random_state=0, n_jobs=-1).fit(D, target).oob_score_ for m in (1, 2, 4, 7, 10)]
+    print(f"at least {leaf:>2} per leaf:     ", "   ".join(f"{s:.2f}" for s in row))
+```
+
+```output
+out-of-bag R2 for the diabetes data
+features per node:          1      2      4      7     10
+at least  1 per leaf:      0.44   0.45   0.43   0.43   0.42
+at least  5 per leaf:      0.43   0.45   0.46   0.45   0.44
+at least 20 per leaf:      0.38   0.43   0.45   0.46   0.45
+```
+
+
+The differences are small. This insensitivity is an advantage over boosting, which reacts more strongly to its parameters (Chapter 31).
+
+## Even more randomness
+
+**Extremely randomized trees** go one step further. For each of the selected features a threshold is drawn at random, and the best of these random questions is used. The search for thresholds, the most expensive part, disappears. Usually all examples are used for each tree, without a bootstrap. The trees are less correlated and somewhat more biased, and the result is often similar to that of a forest.
+
+```python
+from sklearn.datasets import load_digits
+from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
+from sklearn.model_selection import cross_val_score
+from sklearn.tree import DecisionTreeClassifier
+
+A, a = load_digits(return_X_y=True)
+for name, m in (("single tree", DecisionTreeClassifier(random_state=0)),
+                ("bagging", RandomForestClassifier(150, max_features=None, random_state=0, n_jobs=-1)),
+                ("random forest", RandomForestClassifier(150, random_state=0, n_jobs=-1)),
+                ("extremely randomized", ExtraTreesClassifier(150, random_state=0, n_jobs=-1))):
+    print(f"{name:<21} accuracy {cross_val_score(m, A, a, cv=5).mean():.3f}")
+```
+
+```output
+single tree           accuracy 0.786
+bagging               accuracy 0.910
+random forest         accuracy 0.939
+extremely randomized  accuracy 0.958
+```
+
+
+## A forest as a weighted neighbourhood
+
+The prediction of a tree is the mean of the training targets in one leaf. The prediction of a forest is therefore a weighted mean of *all* training targets. An example receives a large weight if it often falls into the same leaf as the new case. The forest is thus a method of nearest neighbours, in which the similarity was learned. Irrelevant features do not influence it, since they are rarely used for questions. This explains why forests cope with many features much better than the neighbours of Chapter 14.
+
+The weights contain more than the mean. They describe the whole distribution of the target for cases like the new one, and quantiles can be read from it. This is called a **quantile regression forest** [3].
+
+```python
+def weights(f, X, x):
+    """Weight of each training example for the prediction at x (forest without a bootstrap)."""
+    leaves, here = f.apply(X), f.apply(x[None])[0]
+    same = leaves == here
+    return (same / same.sum(axis=0)).mean(axis=1)
+
+u = rng.uniform(0, 10, 2000)
+v = u + rng.normal(0, 0.2 + 0.3 * u)                   # the scatter grows with u
+train = np.c_[u, rng.normal(size=2000)]                # the second feature is useless
+q = RandomForestRegressor(200, min_samples_leaf=20, bootstrap=False, max_features=1, random_state=0, n_jobs=-1).fit(train, v)
+for point in (2.0, 8.0):
+    w = weights(q, train, np.array([point, 0.0]))
+    o = np.argsort(v); cum = np.cumsum(w[o])
+    lo, hi = v[o][np.searchsorted(cum, 0.1)], v[o][np.searchsorted(cum, 0.9)]
+    print(f"x = {point}: mean {w @ v:.2f} (forest {q.predict([[point, 0.0]])[0]:.2f})   80% of the cases between {lo:.1f} and {hi:.1f}"
+          f"   true {point - 1.28 * (0.2 + 0.3 * point):.1f} to {point + 1.28 * (0.2 + 0.3 * point):.1f}")
+```
+
+```output
+x = 2.0: mean 2.06 (forest 2.06)   80% of the cases between 0.8 and 3.2   true 1.0 to 3.0
+x = 8.0: mean 8.29 (forest 8.29)   80% of the cases between 5.2 and 11.2   true 4.7 to 11.3
+```
+
+
+## Limits
+
+Because every prediction is a mean of training targets, a forest can never predict a value outside their range. A rising trend is not continued. In such cases the trend can be removed first, for example by a linear model, and the forest is fitted to the rest.
+
+The probabilities of a classification forest are means over the trees. They are usually reasonable, and they avoid the values 0 and 1, since all trees would have to agree for these. A calibration helps if the probabilities are used for decisions.
+
+A forest of large trees needs much memory. Each tree has about as many leaves as there are examples. With a million examples and 500 trees this amounts to many gigabytes, and a minimum size of the leaves or a limit on the depth becomes necessary.
+
+**Example 1.** A bank compares models for the failure of 30,000 loans with 40 features. The forest with the standard settings reaches an AUC of 0.77 after one minute of work. Gradient boosting reaches 0.78 after a careful search for its parameters. The logistic regression, for which the features were prepared by hand, reaches 0.76. Such small differences are typical. The forest is an excellent second model after a linear one. It shows quickly how much can be gained by non-linear relations and interactions.
+
+## Summary
+
+A random forest averages large trees that were grown on bootstrap samples, where each question may use only a random selection of the features. The selection reduces the correlation between the trees, and this outweighs the loss of quality of the single tree.
+
+Forests need little tuning, no scaling, and give an estimate of their own error. The prediction is a weighted mean of training targets with learned similarities, from which quantiles can also be computed. They do not extrapolate, and large forests need much memory.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.datasets import load_breast_cancer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import log_loss
+
+X, y = load_breast_cancer(return_X_y=True)
+for m in (1, 5, 15, 30):
+    f = RandomForestClassifier(300, max_features=m, oob_score=True, random_state=0, n_jobs=-1).fit(X, y)
+    print(f"{m:>2} of 30 features per node: out-of-bag accuracy {f.oob_score_:.3f}   log loss {log_loss(y, f.oob_decision_function_[:, 1].clip(0.001, 0.999)):.3f}")
+```
+
+```output
+ 1 of 30 features per node: out-of-bag accuracy 0.967   log loss 0.130
+ 5 of 30 features per node: out-of-bag accuracy 0.965   log loss 0.115
+15 of 30 features per node: out-of-bag accuracy 0.967   log loss 0.121
+30 of 30 features per node: out-of-bag accuracy 0.965   log loss 0.126
+```
+
+
+Add 200 columns of random numbers to `X` and repeat the calculation. Which `max_features` is best now, and why?
+
+## Exercise
+
+### 1. The chance of the strong feature
+
+There are 16 features, one of which is very strong. How large is the probability that it is available at a node for $m = 4$? And if 2 of 100 features are useful and $m = 10$, what is the probability that at least one of them is available?
+
+<details>
+<summary>Solution</summary>
+
+$4/16 = 25\%$. In the second case none is available with the probability $\frac{90 \cdot 89}{100 \cdot 99} \approx 0.809$, hence at least one with about 19%.
+</details>
+
+### 2. Extrapolation
+
+A forest is trained with sales from 2018 to 2023, which rise every year, and is asked for 2026. What does it predict, and how can the problem be avoided?
+
+<details>
+<summary>Solution</summary>
+
+All questions about the year send 2026 to the same side as 2023, so the prediction is about the level of 2023. One can predict the change from the previous year as the target, or remove the trend by a linear model and use the forest for the remaining deviations.
+</details>
+
+### 3. Trend plus forest
+
+Complete the class that fits a linear model first and a forest to its residuals.
+
+```
+class TrendForest:
+    def fit(self, X, y):
+        self.line = LinearRegression().fit(X, y)
+        self.forest = RandomForestRegressor(200, min_samples_leaf=5, random_state=0).fit(X, ...)
+        return self
+    def predict(self, X):
+        return ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression
+
+class TrendForest:
+    def fit(self, X, y):
+        self.line = LinearRegression().fit(X, y)
+        self.forest = RandomForestRegressor(200, min_samples_leaf=5, random_state=0).fit(X, y - self.line.predict(X))
+        return self
+    def predict(self, X):
+        return self.line.predict(X) + self.forest.predict(X)
+
+rng = np.random.default_rng(0)
+f = lambda X: 2 * X[:, 0] + 3 * np.sin(2 * X[:, 1])
+A, B = rng.uniform([0, 0], [10, 6], (1000, 2)), rng.uniform([10, 0], [14, 6], (1000, 2))    # B lies beyond the range
+y = f(A) + rng.normal(0, 0.5, 1000)
+for name, m in (("forest", RandomForestRegressor(200, min_samples_leaf=5, random_state=0)), ("trend and forest", TrendForest())):
+    print(f"{name:<17} mean absolute error beyond the range {np.abs(m.fit(A, y).predict(B) - f(B)).mean():.2f}")
+```
+
+```output
+forest            mean absolute error beyond the range 4.49
+trend and forest  mean absolute error beyond the range 0.19
+```
+
+</details>
+
+### 4. Similarity by a forest
+
+Two examples are similar if they fall into the same leaf in many trees. Compute this matrix for the wine data with `apply`, and check how often the most similar other example comes from the same grower. Compare with the nearest neighbour in the raw features.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.datasets import load_wine
+from sklearn.ensemble import RandomForestClassifier
+
+X, y = load_wine(return_X_y=True)
+half = np.arange(len(y)) % 2 == 0                      # the forest learns from one half only
+f = RandomForestClassifier(300, random_state=0).fit(X[half], y[half])
+L = f.apply(X[~half]); t = y[~half]
+S = (L[:, None] == L[None]).mean(axis=2); np.fill_diagonal(S, -1)
+D = ((X[~half][:, None] - X[~half][None])**2).sum(axis=2); np.fill_diagonal(D, np.inf)
+print("same grower: most similar by the forest", (t[S.argmax(axis=1)] == t).mean().round(2), "  nearest in the raw features", (t[D.argmin(axis=1)] == t).mean().round(2))
+```
+
+```output
+same grower: most similar by the forest 0.96   nearest in the raw features 0.73
+```
+
+
+The forest has learned which measurements matter, and no scaling was needed.
+</details>
+
+## References
+
+1. L. Breiman, "Random forests", *Machine Learning* 45 (2001), 5–32, [doi:10.1023/A:1010933404324](https://doi.org/10.1023/A:1010933404324). The original paper. Free.
+2. T. Hastie, R. Tibshirani and J. Friedman, [*The Elements of Statistical Learning*](https://hastie.su.domains/ElemStatLearn/), 2nd ed., Chapter 15. The role of the correlation, and forests as neighbourhoods. Free PDF.
+3. N. Meinshausen, "Quantile regression forests", [*Journal of Machine Learning Research* 7](https://jmlr.org/papers/v7/meinshausen06a.html) (2006), 983–999. Free.
+4. scikit-learn, [Ensembles: random forests](https://scikit-learn.org/stable/modules/ensemble.html). Parameters and practical advice. Free.

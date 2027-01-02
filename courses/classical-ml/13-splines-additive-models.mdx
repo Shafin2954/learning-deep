@@ -1,0 +1,322 @@
+---
+course: classical-ml
+chapter: 13-splines-additive-models
+title: "Splines and Additive Models"
+order: 13
+---
+
+## Curves that can still be read
+
+The risk of an accident is high for very young drivers, low in middle age and rises again in old age. No straight line describes this, and a polynomial of high degree swings at the ends of the data (Chapter 3). We look for a model that lets the data determine the shape of each curve and remains as readable as a linear model. The tools are splines, which are smooth curves made of pieces, and the additive model, which adds one curve per feature.
+
+## Curves from pieces
+
+A **spline** is a curve that consists of polynomials of low degree, mostly cubic ones. They meet at points called **knots**, and there the curve, its slope and its curvature are continuous. Between two knots the curve can bend, and a change of the data at one end has almost no influence on the other end.
+
+For the computation the curve is written as a weighted sum of fixed hump-shaped functions $B_1, \dots, B_K$, the **B-splines**,
+
+$$
+f(x) = \sum_{k=1}^{K} w_k B_k(x) . \tag{1}
+$$
+
+Each $B_k$ is different from zero only over a few neighbouring intervals. The functions $B_k(x)$ are new features computed from $x$, and the weights $w_k$ are found by linear regression. Data Wrangling & EDA uses them in Chapter 20.
+
+![B-spline functions and the curve that they compose](/figures/classical-ml/b-splines.png)
+*Figure 1. Above, the curves $B_k(x)$ for cubic splines. Below, their weighted sum fitted to data. (Simulated data.)*
+
+```python
+import numpy as np
+from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import PolynomialFeatures, SplineTransformer, StandardScaler
+
+def risk(age):
+    return 4 + 8 * np.exp(-(age - 18) / 6) + 0.002 * np.maximum(age - 60, 0)**2
+
+rng = np.random.default_rng(0)
+age = np.sort(rng.uniform(18, 90, 150))[:, None]
+y = risk(age[:, 0]) + rng.normal(0, 0.8, 150)
+grid = np.linspace(18.5, 89, 300)[:, None]
+for name, m in (("straight line", LinearRegression()),
+                ("polynomial, degree 12", make_pipeline(StandardScaler(), PolynomialFeatures(12), LinearRegression())),
+                ("cubic spline, 8 knots", make_pipeline(SplineTransformer(n_knots=8), LinearRegression()))):
+    error = m.fit(age, y).predict(grid) - risk(grid[:, 0])
+    print(f"{name:<24} mean squared distance from the true curve {np.mean(error**2):.3f}   largest {np.abs(error).max():.2f}")
+```
+
+```output
+straight line            mean squared distance from the true curve 1.538   largest 5.21
+polynomial, degree 12    mean squared distance from the true curve 0.056   largest 0.43
+cubic spline, 8 knots    mean squared distance from the true curve 0.046   largest 0.45
+```
+
+
+The straight line misses the shape. Both flexible curves come close to the truth here. The advantage of the spline is its local character, which becomes visible when the curve is complicated in one place and flat in another, or when few points lie at the ends.
+
+## How many knots
+
+With few knots the spline cannot follow the curve, and with many it follows the noise. Trying out different numbers and positions is laborious. A better way is to use plenty of knots, for example 30, and to penalize curves that are not smooth. The size of the second derivative measures how strongly a curve bends. The **smoothing spline** minimizes
+
+$$
+\sum_{i=1}^{n} \bigl(y_i - f(x_i)\bigr)^2 + \lambda \int f''(x)^2\,dx , \tag{2}
+$$
+
+where $\lambda$ controls the smoothness. For $\lambda = 0$ the curve passes through the points if there are enough knots. For very large $\lambda$ every bend is too expensive, and a straight line results. In practice the integral is replaced by the squared second differences $w_{k+1} - 2w_k + w_{k-1}$ of neighbouring weights, which leads to a generalized ridge regression.
+
+```python
+def smooth_fit(x, y, lam, knots=30):
+    basis = SplineTransformer(n_knots=knots).fit(x)
+    B = basis.transform(x)
+    D = np.diff(np.eye(B.shape[1]), n=2, axis=0)       # second differences of the weights
+    G = np.linalg.pinv(B.T @ B + lam * D.T @ D) @ B.T
+    leverage = np.einsum("ij,ji->i", B, G)
+    w = G @ y
+    loo = np.mean(((y - B @ w) / (1 - leverage))**2)   # the formula of Chapter 5
+    return lambda t: basis.transform(t) @ w, leverage.sum(), loo
+
+print("lambda   effective parameters   leave-one-out error   distance from the true curve")
+for lam in (0, 0.1, 1, 10, 100, 1e5):
+    f, df, loo = smooth_fit(age, y, lam)
+    print(f"{lam:>6g}   {df:20.1f}   {loo:19.3f}   {np.mean((f(grid) - risk(grid[:, 0]))**2):28.3f}")
+```
+
+```output
+lambda   effective parameters   leave-one-out error   distance from the true curve
+     0                   32.0                 0.970                          0.156
+   0.1                   21.4                 0.835                          0.094
+     1                   14.4                 0.793                          0.055
+    10                    9.2                 0.800                          0.037
+   100                    5.8                 0.848                          0.090
+100000                    2.1                 2.369                          1.369
+```
+
+
+The penalty is chosen by cross-validation, and the number and position of the knots hardly matter any more. The effective number of parameters, the sum of the leverages, falls from the number of spline functions to 2, the number for a straight line.
+
+## The additive model
+
+With several features a general function $f(x_1, \dots, x_p)$ cannot be drawn and needs enormous amounts of data, as Chapter 15 shows. The **generalized additive model** (GAM) restricts it to a sum of curves [1],
+
+$$
+g(\mu) = w_0 + f_1(x_1) + f_2(x_2) + \dots + f_p(x_p) , \tag{3}
+$$
+
+where $\mu$ is the expected value of the target and $g$ the link function from Chapter 12. Each curve $f_j$ shows the contribution of one feature, and the contributions are added. In a generalized linear model the curves are straight lines. Features with two values enter with an ordinary weight.
+
+A simple version consists of spline features for every numeric column and a ridge penalty.
+
+```python
+import pandas as pd
+import statsmodels.api as sm
+from sklearn.compose import make_column_transformer
+from sklearn.linear_model import RidgeCV
+from sklearn.model_selection import cross_val_score
+
+n = 2000
+d = pd.DataFrame({"hour": rng.uniform(0, 24, n), "temperature": rng.normal(15, 8, n), "holiday": rng.integers(0, 2, n)})
+d["demand"] = (50 + 12 * np.sin((d["hour"] - 8) * np.pi / 12) + 0.06 * (d["temperature"] - 18)**2
+               - 6 * d["holiday"] + rng.normal(0, 4, n))
+features = ["hour", "temperature", "holiday"]
+gam = make_pipeline(make_column_transformer((SplineTransformer(n_knots=10), ["hour", "temperature"]), remainder="passthrough"),
+                    RidgeCV(alphas=np.logspace(-4, 3, 15)))
+for name, m in (("linear", LinearRegression()), ("additive", gam)):
+    print(f"{name:<9} R2 {cross_val_score(m, d[features], d['demand'], cv=5).mean():.3f}")
+```
+
+```output
+linear    R2 0.217
+additive  R2 0.870
+```
+
+
+![The estimated curves of an additive model for the demand for electricity](/figures/classical-ml/additive-curves.png)
+*Figure 2. The two curves of the additive model, centred at zero, with the true curves dashed. Each shows the contribution of one feature when the other is held fixed. (Simulated data.)*
+
+Libraries such as mgcv for R and pygam or statsmodels for Python estimate a separate $\lambda$ for each curve and give confidence bands.
+
+```python
+from statsmodels.gam.api import BSplines, GLMGam
+
+splines = BSplines(d[["hour", "temperature"]], df=[10, 10], degree=[3, 3])
+fit = GLMGam(d["demand"], sm.add_constant(d[["holiday"]].astype(float)), smoother=splines, alpha=[1.0, 1.0]).fit()
+low, high = fit.conf_int().loc["holiday"]
+print(f"holiday: {fit.params['holiday']:.2f}, 95% interval from {low:.2f} to {high:.2f}   true: -6")
+```
+
+```output
+holiday: -6.22, 95% interval from -6.58 to -5.87   true: -6
+```
+
+
+## Interactions
+
+The model (3) cannot express that the effect of the temperature depends on the hour. If such a dependence is present, the product of two spline bases can be added for this pair, which describes a smooth surface. It is best done for a few pairs that are known to belong together, such as longitude and latitude. Boosted trees with a restricted number of features per tree are another way to fit additive models with interactions, which are found automatically (Chapter 30).
+
+**Example 1.** A hospital models the risk of a complication by the age, the duration of the operation and the blood pressure. The curve of the blood pressure has a U shape with the minimum near 120. A linear model would have given the weight zero and the conclusion that the blood pressure does not matter. A boosted ensemble would predict a little better. The physicians prefer the additive model, since they can check each curve, and they discover that the risk seems to fall at very high ages. Only the fittest among the very old are operated on. Such an effect of the selection would remain hidden in an opaque model.
+
+## Local regression
+
+Another way to draw a curve through a cloud of points uses no formula for the whole curve. To estimate the value at $x_0$, a straight line is fitted to the nearby points, in which closer points receive larger weights, and its value at $x_0$ is taken. This is repeated for every $x_0$. The method is called **local regression** or LOESS. The share of the points that count as nearby plays the role of $\lambda$.
+
+```python
+lowess = sm.nonparametric.lowess
+for share in (0.1, 0.3, 0.9):
+    f = lowess(y, age[:, 0], frac=share, xvals=grid[:, 0])
+    print(f"share {share}: distance from the true curve {np.mean((f - risk(grid[:, 0]))**2):.3f}")
+```
+
+```output
+share 0.1: distance from the true curve 0.084
+share 0.3: distance from the true curve 0.141
+share 0.9: distance from the true curve 0.780
+```
+
+
+LOESS is mainly used for curves in scatter plots. It needs all data for each prediction, and it does not extend well to several features.
+
+## At the edges
+
+Outside the observed range a cubic spline continues as a cubic polynomial and can leave the plausible range within a short distance. `SplineTransformer` offers the constant and the linear continuation by the argument `extrapolation`. A **natural spline** is linear beyond the outer knots by definition. For quantities such as the hour of the day or the angle of the wind the option `"periodic"` joins the end to the beginning.
+
+```python
+t = np.array([[100.0], [110.0]])
+for kind in ("continue", "linear", "constant"):
+    m = make_pipeline(SplineTransformer(n_knots=8, extrapolation=kind), LinearRegression()).fit(age, y)
+    print(f"{kind:<9} predictions for 100 and 110 years: {m.predict(t).round(1)}   true: {risk(t[:, 0]).round(1)}")
+```
+
+```output
+continue  predictions for 100 and 110 years: [16.1 45.4]   true: [7.2 9. ]
+linear    predictions for 100 and 110 years: [ 9.7 13.5]   true: [7.2 9. ]
+constant  predictions for 100 and 110 years: [5.9 5.9]   true: [7.2 9. ]
+```
+
+
+## Summary
+
+A spline is a smooth curve of polynomial pieces. Written as a weighted sum of B-splines, it can be fitted by linear regression. Many knots together with a penalty on the curvature give a flexible curve whose smoothness is controlled by one number.
+
+An additive model adds one curve per feature, possibly behind a link function. It finds curved relations and remains readable. Interactions have to be added explicitly. Local regression draws curves without a global formula. Outside the observed range all these curves need an explicit assumption.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.linear_model import LinearRegression, RidgeCV
+from sklearn.model_selection import KFold, cross_val_score
+from sklearn.datasets import load_diabetes
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import SplineTransformer, StandardScaler
+
+X, y = load_diabetes(return_X_y=True, scaled=False)
+folds = KFold(10, shuffle=True, random_state=0)
+for k in (None, 3, 5, 10):
+    steps = [StandardScaler()] if k is None else [SplineTransformer(n_knots=k, extrapolation="linear")]
+    m = make_pipeline(*steps, RidgeCV(alphas=np.logspace(-3, 3, 25)))
+    print(f"{'linear' if k is None else str(k) + ' knots':<9} R2 {cross_val_score(m, X, y, cv=folds).mean():.3f}")
+```
+
+```output
+linear    R2 0.480
+3 knots   R2 0.490
+5 knots   R2 0.479
+10 knots  R2 0.448
+```
+
+
+Curves do not improve the prediction for these 442 patients noticeably. Repeat the comparison with the simulated demand of this chapter and only 100 rows.
+
+## Exercise
+
+### 1. Counting parameters
+
+A feature is represented by cubic B-splines with 8 knots. scikit-learn then creates $8 + 3 - 1 = 10$ columns. How many weights does an additive model with 5 such features and an intercept have, and why is a penalty or the removal of one column per feature needed?
+
+<details>
+<summary>Solution</summary>
+
+51 weights. The ten functions of a feature add up to 1 everywhere, so the sum of the columns of each feature equals the column of ones. The weights are not unique without a penalty. Removing one column per feature (`include_bias=False`) also solves the problem.
+</details>
+
+### 2. The limits of the penalty
+
+What does the minimum of (2) look like for $\lambda \to \infty$ and for $\lambda \to 0$? Which effective numbers of parameters belong to them?
+
+<details>
+<summary>Solution</summary>
+
+For large $\lambda$ the second derivative must vanish, which leaves straight lines, and among them the line of least squares with 2 parameters is chosen. For $\lambda \to 0$ the curve passes through all points with different $x$, and the effective number is the number of these points, provided there are enough knots.
+</details>
+
+### 3. Piecewise linear splines
+
+A linear spline with the knots $c_1, \dots, c_m$ can be written as $w_0 + w_1 x + \sum_j v_j \max(x - c_j, 0)$. Complete the function, and explain the meaning of $v_j$.
+
+```
+import numpy as np
+
+def hinge_features(x, knots):
+    return np.column_stack([np.ones_like(x), x] + [... for c in knots])
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def hinge_features(x, knots):
+    return np.column_stack([np.ones_like(x), x] + [np.maximum(x - c, 0) for c in knots])
+
+rng = np.random.default_rng(0)
+x = rng.uniform(0, 10, 500)
+y = np.where(x < 4, 2 * x, 8 - 1 * (x - 4)) + rng.normal(0, 0.5, 500)
+w, *_ = np.linalg.lstsq(hinge_features(x, [4.0]), y)
+print("intercept, slope, change of the slope at 4:", w.round(2))
+```
+
+```output
+intercept, slope, change of the slope at 4: [-0.02  1.99 -2.98]
+```
+
+
+The weight $v_j$ is the change of the slope at the knot $c_j$. Here the slope is 2 before the knot and $2 - 3 = -1$ after it.
+</details>
+
+### 4. A hidden interaction
+
+Simulate a target that is the product of two features with the mean 0. Show that an additive model explains nothing, and that adding the product as a feature solves the problem.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.linear_model import RidgeCV
+from sklearn.model_selection import cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import SplineTransformer
+
+rng = np.random.default_rng(0)
+X = rng.uniform(-1, 1, (1000, 2))
+y = X[:, 0] * X[:, 1] + rng.normal(0, 0.1, 1000)
+m = make_pipeline(SplineTransformer(n_knots=6), RidgeCV(alphas=np.logspace(-4, 3, 15)))
+print(f"additive:     {cross_val_score(m, X, y, cv=5).mean():.3f}")
+print(f"with product: {cross_val_score(m, np.c_[X, X[:, 0] * X[:, 1]], y, cv=5).mean():.3f}")
+```
+
+```output
+additive:     -0.002
+with product: 0.919
+```
+
+
+For every fixed value of one feature the average over the other is zero, so each single curve is flat. Flat curves do not prove that a feature is unimportant.
+</details>
+
+## References
+
+1. T. Hastie and R. Tibshirani, "Generalized additive models", *Statistical Science* 1 (1986), 297–310, [doi:10.1214/ss/1177013604](https://doi.org/10.1214/ss/1177013604). The original presentation. Free.
+2. G. James, D. Witten, T. Hastie and R. Tibshirani, [*An Introduction to Statistical Learning*](https://www.statlearning.com), Chapter 7. Splines, local regression and additive models. Free PDF.
+3. M. Clark, [*Generalized Additive Models*](https://m-clark.github.io/generalized-additive-models/). A practical introduction with many pictures. Free.
+4. N. Ross, [*GAMs in R*](https://noamross.github.io/gams-in-r-course/). An interactive course on the package mgcv. Free.

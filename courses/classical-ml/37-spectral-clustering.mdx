@@ -1,0 +1,247 @@
+---
+course: classical-ml
+chapter: 37-spectral-clustering
+title: "Spectral Clustering"
+order: 37
+---
+
+## A network instead of distances
+
+In two intertwined spirals the ends of one spiral are far apart, and points of different spirals may be close. Distances between distant points are misleading here. Only the small distances are reliable. Whoever walks from neighbour to neighbour stays on one spiral. This leads to the idea of drawing a network in which every point is connected with its neighbours, and dividing the network where it has the fewest connections.
+
+**Spectral clustering** does this with the help of eigenvectors. The mathematical basis was treated in Math & Optimization, Chapter 10. Here we apply it to data.
+
+![Two spirals, and the same points in the coordinates of two eigenvectors](/figures/classical-ml/spirals-embedding.png)
+*Figure 1. Left: two spirals, coloured by the result of spectral clustering. Right: the same points in the coordinates given by the second and third eigenvectors. (Simulated data.)*
+
+## From points to a graph
+
+The network is described by a symmetric matrix $W$ of weights $w_{ij} \ge 0$, where a large weight means a strong connection. Two constructions are common.
+
+- **Nearest neighbours.** $w_{ij} = 1$ if $j$ is among the $k$ nearest neighbours of $i$ or the reverse, and otherwise 0. Most entries are zero, which saves memory and time.
+- **Gaussian similarity.** $w_{ij} = \exp(-\gamma\lVert x_i - x_j\rVert^2)$ for all pairs. The width $\gamma$ decides what counts as near.
+
+The **degree** of a node is the sum of its weights, $d_i = \sum_j w_{ij}$. With the diagonal matrix $D$ of the degrees the **graph Laplacian** is $L = D - W$. For any vector $f$ with one number for each node
+
+$$
+f^{\mathsf T}L f = \frac12\sum_{i,j} w_{ij}\,(f_i - f_j)^2 . \tag{1}
+$$
+
+The expression is small if strongly connected nodes have similar numbers. For the constant vector it is zero. If the network consists of $k$ separate parts, there are $k$ independent vectors with the value zero, each constant on one part and zero elsewhere. The number of zero eigenvalues of $L$ is the number of parts.
+
+```python
+import numpy as np
+
+def neighbour_graph(X, k):
+    D = ((X[:, None] - X)**2).sum(axis=2); np.fill_diagonal(D, np.inf)
+    W = np.zeros_like(D)
+    W[np.arange(len(X))[:, None], np.argsort(D, axis=1)[:, :k]] = 1
+    return np.maximum(W, W.T)
+
+def spirals(n, noise, seed=0):
+    r = np.random.default_rng(seed); t = np.sqrt(r.uniform(0.06, 1, n)) * 3 * np.pi; y = np.arange(n) % 2
+    return np.c_[t * np.cos(t + np.pi * y), t * np.sin(t + np.pi * y)] + r.normal(0, noise, (n, 2)), y
+
+X, y = spirals(400, 0.25)
+W = neighbour_graph(X, 8); L = np.diag(W.sum(axis=1)) - W
+print("smallest eigenvalues of the Laplacian:", np.abs(np.linalg.eigvalsh(L)[:5]).round(4))
+```
+
+The two smallest are zero, so the network has two parts, one for each spiral.
+
+## The algorithm
+
+Real networks are seldom completely separated. A few wrong connections change the eigenvalues and eigenvectors only a little. The eigenvectors to the smallest eigenvalues are then *almost* constant on the groups. We use them as new coordinates.
+
+In practice the **normalized** Laplacian $D^{-1/2}LD^{-1/2}$ is used. It avoids the separation of single poorly connected points, because it compares the connections that are cut with the total connections of each group [1]. The algorithm has four steps.
+
+1. Build the matrix $W$.
+2. Compute the eigenvectors of the normalized Laplacian for the $k$ smallest eigenvalues.
+3. Use the $i$-th entries of these vectors as the coordinates of the point $i$, and scale each of these rows to the length 1.
+4. Apply k-means with $k$ clusters to the new points.
+
+```python
+from scipy.linalg import eigh
+from sklearn.cluster import KMeans, SpectralClustering
+from sklearn.metrics import adjusted_rand_score
+
+def spectral(W, k):
+    s = 1 / np.sqrt(W.sum(axis=1))
+    L = np.eye(len(W)) - s[:, None] * W * s
+    U = eigh(L, subset_by_index=[0, k - 1])[1]
+    U = U / np.linalg.norm(U, axis=1, keepdims=True)
+    return KMeans(k, n_init=10, random_state=0).fit_predict(U)
+
+X, y = spirals(400, 0.45)                              # more noise: the spirals are connected by some edges
+W = neighbour_graph(X, 8)
+print("edges between the spirals:", int(W[y == 0][:, y == 1].sum()), "of", int(W.sum() / 2))
+lib = SpectralClustering(2, affinity="nearest_neighbors", n_neighbors=9, random_state=0).fit_predict(X)
+for name, c in (("k-means on the points", KMeans(2, n_init=10, random_state=0).fit_predict(X)), ("own spectral clustering", spectral(W, 2)), ("scikit-learn", lib)):
+    print(f"{name:<24} agreement {adjusted_rand_score(y, c):.2f}")
+```
+
+K-means cannot separate the spirals in the original plane. In the new coordinates they are two compact groups, and k-means is sufficient.
+
+## Choosing the graph
+
+The result depends on the construction of the network. With too few neighbours it falls into many pieces, and with too many the groups grow together.
+
+```python
+print("neighbours   parts of the network   agreement")
+for k in (2, 4, 8, 12, 20, 40):
+    W = neighbour_graph(X, k)
+    parts = np.sum(np.linalg.eigvalsh(np.diag(W.sum(axis=1)) - W) < 1e-9)
+    print(f"{k:>10}   {parts:>20}   {adjusted_rand_score(y, spectral(W, 2)):9.2f}")
+```
+
+A usual starting value lies between 5 and 15 neighbours. As the distances enter, the features have to be scaled, as for the other methods.
+
+The number of clusters can often be read from the eigenvalues. If $k$ groups are well separated, the first $k$ eigenvalues are close to zero and the next one is clearly larger. This is the **eigengap**.
+
+```python
+rng = np.random.default_rng(0)
+B = np.vstack([rng.normal(c, 0.55, (80, 2)) for c in ([0, 0], [3, 0], [0, 3], [3, 3], [1.5, 6])])
+W = neighbour_graph(B, 10); s = 1 / np.sqrt(W.sum(axis=1))
+e = np.linalg.eigvalsh(np.eye(len(W)) - s[:, None] * W * s)[:9]
+print("eigenvalues:", e.round(3) + 0.0)
+print("largest gap after eigenvalue number", np.diff(e).argmax() + 1)
+```
+
+## Where a network is given
+
+In many applications the network itself is the data, and no distances have to be computed. Examples are friendships, links between pages, and pairs of proteins that bind to each other. Spectral clustering divides them directly with the option `affinity="precomputed"`.
+
+**Example 1.** A school has 300 pupils, and it is known who spends the breaks with whom. Spectral clustering with the eigengap shows seven groups. Five correspond to years, and two years are divided further, each into two groups that go back to different primary schools. Three pupils have connections to several groups. They are the bridges, and their entries in the eigenvectors lie between the values of the groups.
+
+```python
+def network(sizes, inside, between, seed=0):
+    r = np.random.default_rng(seed); g = np.repeat(np.arange(len(sizes)), sizes)
+    P = np.where(g[:, None] == g, inside, between)
+    A = np.triu(r.random(P.shape) < P, 1).astype(float)
+    return A + A.T, g
+
+for between in (0.01, 0.05, 0.10, 0.15):
+    A, g = network([60, 60, 60], 0.25, between)
+    c = SpectralClustering(3, affinity="precomputed", random_state=0).fit_predict(A)
+    print(f"connections inside 25%, between {between:.0%}: agreement {adjusted_rand_score(g, c):.2f}")
+```
+
+The groups are still recognized when a noticeable share of the connections leads outwards. Beyond a certain share no method can find them.
+
+## Costs and limits
+
+The full matrix has $n^2$ entries, and all eigenvectors together cost a time proportional to $n^3$. With a sparse graph of neighbours and a method that computes only the first eigenvectors, up to some hundred thousand points are possible. For new points no simple rule exists, since they would change the graph.
+
+The method assumes that the groups are separated by places with few connections. Dense and thin regions side by side cause difficulties for the Gaussian similarity with a single width, while the graph of neighbours adapts to the density. Every point is assigned to a group, and there is no noise.
+
+The same eigenvectors can serve as coordinates for a drawing. In this use the method is called **spectral embedding** or Laplacian eigenmaps. UMAP starts with such a drawing (Chapter 40).
+
+## Summary
+
+Spectral clustering connects every point with its neighbours and divides this network where the connections are weak. The eigenvectors of the normalized graph Laplacian for the smallest eigenvalues give new coordinates, in which the groups are compact, and k-means finishes the work.
+
+The method finds clusters of any shape and works directly on networks. The construction of the graph matters most, above all the number of neighbours. The gap between the eigenvalues indicates the number of groups. For large data sparse graphs are necessary.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.cluster import DBSCAN, KMeans, SpectralClustering
+from sklearn.datasets import make_circles, make_moons
+from sklearn.metrics import adjusted_rand_score
+
+sets = {"half moons": make_moons(400, noise=0.08, random_state=0), "circles": make_circles(400, noise=0.06, factor=0.5, random_state=0)}
+for name, (X, y) in sets.items():
+    for method, m in (("k-means", KMeans(2, n_init=10, random_state=0)), ("spectral, 10 neighbours", SpectralClustering(2, affinity="nearest_neighbors", random_state=0)),
+                      ("spectral, Gaussian", SpectralClustering(2, gamma=30, random_state=0)), ("DBSCAN", DBSCAN(eps=0.15, min_samples=6))):
+        print(f"{name:<11} {method:<24} agreement {adjusted_rand_score(y, m.fit_predict(X)):.2f}")
+```
+
+Vary `gamma` between 1 and 300 and the noise between 0.05 and 0.15. Which of the methods tolerates the widest range of settings?
+
+## Exercise
+
+### 1. A small Laplacian
+
+A network has the nodes 1 to 4 and the edges 1–2, 2–3 and 3–4, all with the weight 1. Write down $L$ and compute $f^{\mathsf T}Lf$ for $f = (1, 1, -1, -1)$ and $f = (1, -1, 1, -1)$.
+
+<details>
+<summary>Solution</summary>
+
+$$
+L = \begin{pmatrix} 1 & -1 & 0 & 0\\ -1 & 2 & -1 & 0\\ 0 & -1 & 2 & -1\\ 0 & 0 & -1 & 1\end{pmatrix}
+$$
+
+By (1) the value is the sum of $(f_i - f_j)^2$ over the edges. It is $0 + 4 + 0 = 4$ for the first and $4 + 4 + 4 = 12$ for the second vector. The first one cuts a single edge.
+</details>
+
+### 2. Zero eigenvalues
+
+Show that $f^{\mathsf T}Lf = 0$ only if $f$ is constant on every connected part. Why does the number of zero eigenvalues count the parts?
+
+<details>
+<summary>Solution</summary>
+
+All terms of (1) are non-negative, so each of them must vanish, and $f_i = f_j$ for every edge. Along paths the equality carries over to the whole part. The vectors with the value zero are therefore the combinations of the vectors that are 1 on one part and 0 elsewhere. Their dimension is the number of parts.
+</details>
+
+### 3. Division into two by one eigenvector
+
+For two groups the sign of the second eigenvector is often sufficient, without k-means. Complete the function and test it on the half moons.
+
+```
+def bisect(W):
+    s = 1 / np.sqrt(W.sum(axis=1))
+    v = np.linalg.eigh(np.eye(len(W)) - s[:, None] * W * s)[1][:, ...]
+    return (... > 0).astype(int)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.datasets import make_moons
+from sklearn.metrics import adjusted_rand_score
+from sklearn.neighbors import kneighbors_graph
+
+def bisect(W):
+    s = 1 / np.sqrt(W.sum(axis=1))
+    v = np.linalg.eigh(np.eye(len(W)) - s[:, None] * W * s)[1][:, 1]
+    return (s * v > 0).astype(int)
+
+for noise in (0.08, 0.12, 0.16):
+    X, y = make_moons(400, noise=noise, random_state=0)
+    W = kneighbors_graph(X, 10).toarray(); W = np.maximum(W, W.T)
+    print(f"noise {noise}: agreement {adjusted_rand_score(y, bisect(W)):.2f}")
+```
+</details>
+
+### 4. A bridge
+
+Connect two groups of 50 nodes by a single node that is linked to ten nodes of each. Examine its entry in the second eigenvector.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+r = np.random.default_rng(0)
+g = np.repeat([0, 1], 50)
+A = np.triu(r.random((100, 100)) < np.where(g[:, None] == g, 0.3, 0.005), 1).astype(float)
+W = np.zeros((101, 101)); W[:100, :100] = A + A.T
+W[100, :10] = W[:10, 100] = W[100, 50:60] = W[50:60, 100] = 1
+s = 1 / np.sqrt(W.sum(axis=1))
+v = s * np.linalg.eigh(np.eye(101) - s[:, None] * W * s)[1][:, 1]
+print("mean of group 1:", v[:50].mean().round(4), "  mean of group 2:", v[50:100].mean().round(4), "  bridge:", v[100].round(4))
+```
+
+The bridge lies near the middle between the two groups. The entry is approximately the mean of the entries of its neighbours.
+</details>
+
+## References
+
+1. U. von Luxburg, "A tutorial on spectral clustering", *Statistics and Computing* 17 (2007), 395–416, [doi:10.1007/s11222-007-9033-z](https://doi.org/10.1007/s11222-007-9033-z). The best introduction, with all proofs and practical advice. Free version on [arXiv:0711.0189](https://arxiv.org/abs/0711.0189).
+2. A. Y. Ng, M. I. Jordan and Y. Weiss, "On spectral clustering: analysis and an algorithm", [*NIPS 14*](https://papers.nips.cc/paper/2001/hash/801272ee79cfde7fa5960571fee36b9b-Abstract.html) (2001). The algorithm used here. Free.
+3. scikit-learn, [Clustering: spectral clustering](https://scikit-learn.org/stable/modules/clustering.html). Free.

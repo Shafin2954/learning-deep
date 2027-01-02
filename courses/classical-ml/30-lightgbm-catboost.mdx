@@ -1,0 +1,323 @@
+---
+course: classical-ml
+chapter: 30-lightgbm-catboost
+title: "LightGBM and CatBoost"
+order: 30
+---
+
+## Counting instead of sorting
+
+With a million rows and 100 features the search for the best question at a single node examines up to 100 million thresholds. Most of these thresholds differ by tiny amounts, and it makes no difference whether the limit is an income of \$41,203 or \$41,217. Before the training begins, **LightGBM** divides every feature into at most 255 intervals with about equal numbers of examples and replaces each value by the number of its interval [1]. A question can then only concern the limits of the intervals.
+
+For each node and each feature a **histogram** is built. For every interval it stores the sums $G$ and $H$ of the derivatives of its examples. From these sums the gain (3) of Chapter 29 is computed for all limits. Building the histogram takes one addition per example, without sorting, and the search takes 255 steps regardless of the number of examples.
+
+![A histogram of the derivatives and the gain at each limit](/figures/classical-ml/histogram-split.png)
+*Figure 1. Above, the sum of the negative derivatives in each of 32 intervals. Below, the gain at each limit from the histogram (points) and at every possible threshold (line). (Simulated data.)*
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+x = rng.lognormal(0, 1, 100_000)
+g = -(np.where(x > 1.7, 1.0, -0.5) + rng.normal(0, 2, 100_000)); h = np.ones_like(g)
+
+def gain(GL, HL, G, H, lam=1.0):
+    return 0.5 * (GL**2 / (HL + lam) + (G - GL)**2 / (H - HL + lam) - G**2 / (H + lam))
+
+o = np.argsort(x); exact = gain(np.cumsum(g[o])[:-1], np.arange(1, len(x)), g.sum(), len(x))
+i = exact.argmax(); print(f"exact search:  threshold {(x[o][i] + x[o][i + 1]) / 2:.3f}   gain {exact[i]:.0f}   {len(exact)} candidates")
+for bins in (255, 32, 8):
+    edges = np.quantile(x, np.arange(1, bins) / bins)
+    b = np.searchsorted(edges, x)                      # the number of the interval
+    Gb, Hb = np.bincount(b, g, bins), np.bincount(b, h, bins)
+    q = gain(np.cumsum(Gb)[:-1], np.cumsum(Hb)[:-1], g.sum(), len(x))
+    print(f"{bins:>3} intervals: threshold {edges[q.argmax()]:.3f}   gain {q.max():.0f}   {bins - 1} candidates")
+```
+
+```output
+exact search:  threshold 1.700   gain 23569   99999 candidates
+255 intervals: threshold 1.705   gain 23472   254 candidates
+ 32 intervals: threshold 1.635   gain 22142   31 candidates
+  8 intervals: threshold 1.967   gain 18349   7 candidates
+```
+
+
+With 255 intervals practically nothing is lost. The coarser limits even act as a mild protection against overfitting. Large data profit from two further tricks. The histogram of one child is the histogram of the parent minus that of the other child, so only the smaller child has to be counted. And since an interval number fits into one byte, the memory is reduced to an eighth.
+
+```python
+node = rng.random(100_000) < 0.3                       # the examples of the left child
+b = np.searchsorted(np.quantile(x, np.arange(1, 255) / 255), x)
+parent, left, right = (np.bincount(b[s], g[s], 255) for s in (slice(None), node, ~node))
+print("parent minus left child = right child:", np.allclose(parent - left, right))
+```
+
+```output
+parent minus left child = right child: True
+```
+
+
+Today XGBoost and scikit-learn (`HistGradientBoostingRegressor` and `HistGradientBoostingClassifier`) use the same technique.
+
+## Growing leaf by leaf
+
+Earlier programs grew trees level by level, so that all nodes of one depth were divided before the next. LightGBM always divides the leaf with the largest gain, wherever it is. With the same number of leaves the loss becomes smaller, and the tree can be deep in one place and shallow in another.
+
+The size is controlled by the number of leaves, `num_leaves`, with the default 31. A tree of depth $d$ has at most $2^d$ leaves, so 31 leaves correspond to about depth 5. For small data this way of growing overfits easily, since it may divide off small groups one after another. The minimum number of examples per leaf, `min_child_samples`, is then the most important protection.
+
+```python
+import lightgbm as lgb
+
+def data(n):
+    X = rng.uniform(0, 1, (n, 10))
+    return X, np.sin(6 * X[:, 0]) + 2 * X[:, 1] * X[:, 2] + rng.normal(0, 0.7, n)
+A, s = data(1000); B, t = data(5000)
+fixed = dict(learning_rate=0.05, verbose=-1, n_jobs=2, deterministic=True, force_row_wise=True)
+print("leaves   at least per leaf   best rounds   error on new data")
+for leaves, least in ((31, 5), (31, 20), (31, 80), (7, 20), (7, 80)):
+    m = lgb.LGBMRegressor(n_estimators=300, num_leaves=leaves, min_child_samples=least, **fixed)
+    m.fit(A, s, eval_X=B, eval_y=t, eval_metric="l2")
+    e = m.evals_result_["valid_0"]["l2"]
+    print(f"{leaves:>6}   {least:>17}   {int(np.argmin(e)) + 1:>11}   {min(e):>17.3f}")
+```
+
+```output
+leaves   at least per leaf   best rounds   error on new data
+    31                   5            61               0.555
+    31                  20            54               0.558
+    31                  80           102               0.541
+     7                  20           120               0.537
+     7                  80           128               0.540
+```
+
+
+## Categories
+
+A feature such as the city has no order. Writing it as columns of zeros and ones gives trees only weak questions, each of which separates one city from all others. Hundreds of questions are needed if there are many cities. What we want are questions of the form "is the city one of Dhaka, Delhi or Rome?".
+
+For $k$ categories there are $2^{k-1} - 1$ divisions into two groups. An old theorem avoids the search through all of them. If the categories are sorted by their mean target, or for boosting by $G/H$, the best division is one of the $k - 1$ cuts in this order. LightGBM uses this method for columns of the type `category`.
+
+```python
+import pandas as pd
+
+def cities(n, k=60):
+    c = rng.integers(0, k, n); effect = np.random.default_rng(5).normal(0, 1, k)
+    return pd.DataFrame({"city": c, "x": rng.uniform(0, 1, n)}), effect[c] + rng.normal(0, 1, n)
+C, u = cities(4000); D, v = cities(4000)
+as_number = lambda Q: Q
+as_category = lambda Q: Q.assign(city=pd.Categorical(Q["city"], categories=range(60)))
+as_columns = lambda Q: pd.get_dummies(as_category(Q), columns=["city"])
+for name, f in (("code as a number", as_number), ("columns of 0 and 1", as_columns), ("category", as_category)):
+    m = lgb.LGBMRegressor(n_estimators=60, num_leaves=8, learning_rate=0.1, verbose=-1, n_jobs=2).fit(f(C), u)
+    print(f"{name:<19} error on new data {np.mean((m.predict(f(D)) - v)**2):.3f}   (noise 1.0)")
+```
+
+```output
+code as a number    error on new data 1.145   (noise 1.0)
+columns of 0 and 1  error on new data 1.103   (noise 1.0)
+category            error on new data 1.055   (noise 1.0)
+```
+
+
+With the same number of trees the category gives the smallest error. With very many categories and few examples for each, the sorted order adapts to chance. The parameters `cat_smooth` and `min_data_per_group` moderate this.
+
+## CatBoost and the leak in the encoding
+
+Replacing a category by the mean target of its examples is known from Data Wrangling & EDA, Chapter 23, as target encoding. It leaks. The mean of a category contains the target of the example itself, and the smaller the category, the more. **CatBoost** avoids the leak by a random order of the examples [2]. For each example only those *before* it in the order are used for the mean,
+
+$$
+\hat x_i = \frac{\sum_{j \text{ before } i,\; c_j = c_i} y_j + a\,\mu}{\#\{j \text{ before } i : c_j = c_i\} + a} , \tag{1}
+$$
+
+where $c_i$ is the category of the example $i$, $\mu$ the mean of all targets and $a$ the strength of the smoothing. The target of the example itself never enters its feature. Several orders are used during the training, because the first examples of each have a poor estimate.
+
+```python
+def ordered_mean(c, y, a=1.0, seed=0):
+    order = np.random.default_rng(seed).permutation(len(y))
+    total, count, out = {}, {}, np.empty(len(y))
+    for i in order:
+        out[i] = (total.get(c[i], 0) + a * y.mean()) / (count.get(c[i], 0) + a)
+        total[c[i]] = total.get(c[i], 0) + y[i]; count[c[i]] = count.get(c[i], 0) + 1
+    return out
+
+c = rng.integers(0, 1000, 3000); y = rng.normal(size=3000)          # the category has no influence at all
+plain = pd.Series(y).groupby(c).transform("mean").to_numpy()
+print("correlation with the target: plain means", np.corrcoef(plain, y)[0, 1].round(2), "  ordered means", np.corrcoef(ordered_mean(c, y), y)[0, 1].round(2))
+```
+
+```output
+correlation with the target: plain means 0.56   ordered means 0.01
+```
+
+
+The plain means seem to predict a target that is pure noise. The ordered means do not.
+
+CatBoost differs in a second respect. Its trees are **symmetric**. All nodes of one level ask the same question, so a tree of depth 6 is described by six questions and a table of 64 values. Such trees are weaker, which acts as a regularization, and the prediction is very fast, since the six answers form the address in the table. The standard settings often give good results without tuning.
+
+```python
+from catboost import CatBoostRegressor
+
+Q, R = C.assign(city=C["city"].astype(str)), D.assign(city=D["city"].astype(str))
+m = CatBoostRegressor(iterations=150, learning_rate=0.1, depth=4, cat_features=["city"], verbose=0, thread_count=2, random_seed=0, allow_writing_files=False).fit(Q, u)
+print(f"CatBoost: error on new data {np.mean((m.predict(R) - v)**2):.3f}")
+```
+
+```output
+CatBoost: error on new data 1.067
+```
+
+
+## Restricted boosting
+
+Boosted trees can be made readable by a restriction. If every tree may use only one feature, or only certain pairs, the model is a sum of curves in the sense of Chapter 13. In LightGBM and XGBoost the parameter `interaction_constraints` lists the groups of features that may occur together in a tree. A second useful restriction is **monotonicity**. With `monotone_constraints` the prediction may only rise, or only fall, with a feature, for example the price of a flat with its area.
+
+```python
+single = [[j] for j in range(10)]
+for name, k in (("no restriction", {}), ("one feature per tree", dict(interaction_constraints=single)),
+                ("only the pair 1, 2", dict(interaction_constraints=[[j] for j in range(10) if j not in (1, 2)] + [[1, 2]])),
+                ("rising in the features 1 and 2", dict(monotone_constraints=[0, 1, 1] + [0] * 7))):
+    m = lgb.LGBMRegressor(n_estimators=150, num_leaves=7, min_child_samples=40, **fixed, **k).fit(A, s)
+    print(f"{name:<31} error on new data {np.mean((m.predict(B) - t)**2):.3f}")
+```
+
+```output
+no restriction                  error on new data 0.537
+one feature per tree            error on new data 0.566
+only the pair 1, 2              error on new data 0.537
+rising in the features 1 and 2  error on new data 0.539
+```
+
+
+Restrictions that agree with the real relation cost no accuracy and make the model more plausible. The additive model lacks the product of the two features and is worse here.
+
+## Which program
+
+**Example 1.** An insurer compares the three programs on 400,000 contracts with 60 features, of which 20 are categories. After tuning, the three differ by less than 0.5% in the error. LightGBM was trained fastest. CatBoost was the best with standard settings and accepted the categories as texts. XGBoost offered the loss for survival times that was needed for another task. The department chose the program whose settings it knew best.
+
+This result is typical. In comparisons over many tables the average differences are small [4], and the choice of the features matters more. For small data the classes of scikit-learn suffice.
+
+## Summary
+
+Histograms replace the exact search for thresholds by sums over at most 255 intervals. The training becomes many times faster without a noticeable loss. LightGBM grows trees leaf by leaf and is controlled by the number of leaves and the minimum number of examples in each.
+
+Categories are divided into two groups after sorting by their mean derivative. CatBoost encodes them by means of preceding examples only, which avoids a leak, and uses symmetric trees. Restrictions on interactions and on the direction of effects make boosted trees more readable, and they cost no accuracy if they agree with the real relation.
+
+## Try it Yourself
+
+```python
+import lightgbm as lgb
+import numpy as np
+from sklearn.datasets import load_breast_cancer
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import cross_val_score
+from xgboost import XGBClassifier
+
+X, y = load_breast_cancer(return_X_y=True)
+k = dict(n_estimators=100, learning_rate=0.1, n_jobs=2)
+for name, m in (("LightGBM", lgb.LGBMClassifier(num_leaves=8, verbose=-1, **k)), ("XGBoost", XGBClassifier(max_depth=3, **k)),
+                ("scikit-learn", HistGradientBoostingClassifier(max_iter=100, max_leaf_nodes=8, random_state=0))):
+    s = cross_val_score(m, X, y, cv=5, scoring="neg_log_loss")
+    print(f"{name:<13} log loss {-s.mean():.3f} (standard error {s.std(ddof=1) / 5**0.5:.3f})")
+```
+
+```output
+LightGBM      log loss 0.129 (standard error 0.033)
+XGBoost       log loss 0.087 (standard error 0.020)
+scikit-learn  log loss 0.116 (standard error 0.025)
+```
+
+
+Compare the differences with the standard errors. Then set `max_bin=15` for LightGBM and see whether the coarser limits do harm.
+
+## Exercise
+
+### 1. Counting candidates
+
+A table has 2 million rows and 50 features with different values throughout. How many thresholds does the exact search examine at the root, and how many the search with 255 intervals? What remains proportional to the number of rows?
+
+<details>
+<summary>Solution</summary>
+
+Nearly 100 million against $50 \cdot 254 = 12{,}700$. Filling the histograms still requires 100 million additions. These are fast, because they need no sorting, run through the memory in order and can be shared among the processor cores.
+</details>
+
+### 2. An ordered mean by hand
+
+The examples of a category arrive in the order $y = 1, 0, 1, 1$. Compute the ordered means (1) for $a = 1$ and $\mu = 0.5$.
+
+<details>
+<summary>Solution</summary>
+
+$0.5$; $(1 + 0.5)/2 = 0.75$; $(1 + 0.5)/3 = 0.5$; $(2 + 0.5)/4 = 0.625$. The fourth target does not enter any of them.
+</details>
+
+### 3. The best division of categories
+
+Check by trying all divisions that for 8 categories the best one is a cut in the order of the means. Complete the program.
+
+```
+from itertools import combinations
+def reduction(left):                                   # left: set of categories
+    m = np.isin(c, list(left))
+    return y[m].sum()**2 / m.sum() + y[~m].sum()**2 / (~m).sum()
+best_of_all = max(reduction(s) for r in range(1, 8) for s in combinations(range(8), r))
+order = np.argsort([...])
+best_cut = max(reduction(order[:i]) for i in range(1, 8))
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from itertools import combinations
+
+rng = np.random.default_rng(0)
+c = rng.integers(0, 8, 400); y = rng.normal(size=8)[c] + rng.normal(size=400)
+
+def reduction(left):
+    m = np.isin(c, list(left))
+    return y[m].sum()**2 / m.sum() + y[~m].sum()**2 / (~m).sum()
+
+best_of_all = max(reduction(s) for r in range(1, 8) for s in combinations(range(8), r))
+order = np.argsort([y[c == k].mean() for k in range(8)])
+best_cut = max(reduction(order[:i]) for i in range(1, 8))
+print(f"best of 254 divisions {best_of_all:.3f}   best of 7 cuts {best_cut:.3f}")
+```
+
+```output
+best of 254 divisions 227.186   best of 7 cuts 227.186
+```
+
+</details>
+
+### 4. A tree as a table
+
+Evaluate a symmetric tree of depth 3 with the questions $x_0 > 0.5$, $x_1 > 0.3$ and $x_0 > 0.8$ without loops over the examples. The table of values has 8 entries.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+features, limits = np.array([0, 1, 0]), np.array([0.5, 0.3, 0.8])
+table = np.arange(8) * 10.0
+X = np.array([[0.2, 0.1], [0.6, 0.1], [0.6, 0.9], [0.9, 0.9]])
+address = (X[:, features] > limits) @ np.array([4, 2, 1])
+print("addresses:", address, "  predictions:", table[address])
+```
+
+```output
+addresses: [0 4 6 7]   predictions: [ 0. 40. 60. 70.]
+```
+
+
+The answers are read as the digits of a binary number. Some addresses, such as 1, can never occur, because $x_0 > 0.8$ implies $x_0 > 0.5$.
+</details>
+
+## References
+
+1. G. Ke et al., "LightGBM: a highly efficient gradient boosting decision tree", [*NIPS 30*](https://papers.nips.cc/paper/2017/hash/6449f44a102fde848669bdd9eb6b76fa-Abstract.html) (2017). Free.
+2. L. Prokhorenkova et al., "CatBoost: unbiased boosting with categorical features", *NeurIPS 2018*, [arXiv:1706.09516](https://arxiv.org/abs/1706.09516). Ordered statistics and the leak that they avoid. Free.
+3. LightGBM, [Features](https://lightgbm.readthedocs.io/en/stable/Features.html). Histograms, growth by leaves and categories in the words of the developers. Free.
+4. L. Grinsztajn, E. Oyallon and G. Varoquaux, "Why do tree-based models still outperform deep learning on typical tabular data?", *NeurIPS 2022*, [arXiv:2207.08815](https://arxiv.org/abs/2207.08815). A comparison on 45 datasets. Free.
