@@ -194,6 +194,65 @@ def entity_keys():
     ax.set_xlim(0, 105); ax.set_ylim(0, .75); ax.set_xlabel("rows with partners in %"); ax.set_ylabel("agreement of the targets"); return fig
 
 
+@figure
+def block_ablation():
+    n = ["ratios", "group", "group copy", "random"]; a = [87, 363, 271, -261]; b = [250, 106, -13, -33]; fig, A = plt.subplots(1, 2, figsize=(8.4, 3.1), sharey=True)
+    for ax, v, t in zip(A, (a, b), ("gain when added to the original columns", "loss when left out of the full set")):
+        ax.barh(range(4), np.array(v) / 1e4, color=[BLUE if q > 0 else ORANGE for q in v], height=.55); ax.axvline(0, color=INK, lw=1); ax.set_title(t, fontsize=10.5); ax.grid(axis="y", visible=False); ax.set_xlim(-.05, .05); ax.set_xlabel("difference of the AUC")
+        for i, q in enumerate(v): ax.text(q / 1e4 + (.0012 if q > 0 else -.0012), i, f"{q / 1e4:+.3f}".replace("-", "−"), va="center", ha="left" if q > 0 else "right")
+    A[0].set_yticks(range(4), n); A[0].invert_yaxis(); return fig
+
+
+@figure
+def average_error():
+    fig, ax = plt.subplots(figsize=(7.2, 3.7)); M = np.arange(1, 21)
+    for r in (0, .5, .9, .99): v = np.sqrt(r + (1 - r) / M); ax.plot(M, v, "-o", color=BLUE, ms=4, lw=2); ax.text(20.4, v[-1] + (.012 if r == .99 else -.012 if r == .9 else 0), f"correlation {r:g}", va="center")
+    ax.set_xlim(.5, 25); ax.set_ylim(0, 1.05); ax.set_xticks([1, 5, 10, 15, 20]); ax.set_xlabel("number of models M"); ax.set_ylabel("error relative to one model"); return fig
+
+
+@figure
+def blend_curve():
+    from sklearn.ensemble import HistGradientBoostingRegressor as H; from sklearn.neural_network import MLPRegressor as N; from sklearn.model_selection import KFold
+    r = np.random.default_rng(0); X = r.normal(size=(9000, 8)); y = 1.5 * X[:, 0] + np.sin(2 * X[:, 1]) + X[:, 2] * X[:, 3] + .7 * (X[:, 4] > .5) + .8 * r.normal(size=9000); n = 2000; P = np.zeros((n, 2)); T = np.zeros((7000, 2))
+    for j, m in enumerate((H(max_iter=220, learning_rate=.05, max_leaf_nodes=6, random_state=0), N(hidden_layer_sizes=(40,), alpha=3., max_iter=250, random_state=0))):
+        for a, b in KFold(5, shuffle=True, random_state=0).split(X[:n]): m.fit(X[a], y[a]); P[b, j] = m.predict(X[b]); T[:, j] += m.predict(X[n:]) / 5
+    g = np.linspace(0, 1, 51); fig, ax = plt.subplots(figsize=(7, 3.7))
+    for Q, t, c, s, d in ((P, y[:n], BLUE, "validation rows", 0), (T, y[n:], ORANGE, "test rows", 0)):
+        e = np.array([np.sqrt(np.mean((Q @ [1 - q, q] - t) ** 2)) for q in g]); ax.plot(g, e, color=c, lw=2.3); k = e.argmin(); ax.plot(g[k], e[k], "o", color=c, ms=9); ax.text(1.02, e[-1] + d, s, va="center")
+    ax.set_xlabel("weight of the network"); ax.set_ylabel("RMSE"); ax.set_ylim(.92, 1.08); ax.set_xlim(-.03, 1.24); ax.set_xticks([0, .2, .4, .6, .8, 1], ["0\nboosting alone", "0.2", "0.4", "0.6", "0.8", "1\nnetwork alone"]); return fig
+
+
+@figure
+def rank_scale():
+    r = np.random.default_rng(0); n = 20000; y = r.integers(0, 2, n); sg = lambda z: 1 / (1 + np.exp(-z)); a = sg(.3 * (1.3 * (y - .5) + r.normal(size=n))); b = sg(4 * (1.0 * (y - .5) + r.normal(size=n))); q = lambda p: (np.argsort(np.argsort(p)) + 1) / n; fig, A = plt.subplots(1, 2, figsize=(8.4, 3.2), sharey=True); e = np.linspace(0, 1, 26)
+    for ax, u, t in zip(A, ((a, b), (q(a), q(b))), ("probabilities", "ranks")):
+        for v, c in zip(u, (BLUE, ORANGE)): h = np.histogram(v, e)[0] / n * 100; ax.stairs(h, e, color=c, lw=2.2); ax.stairs(h, e, color=c, alpha=.15, fill=True)
+        ax.set_title(t); ax.set_xlabel("prediction")
+    A[0].set_ylabel("share of the rows in %"); A[0].text(.5, 18.5, "timid model", ha="center"); A[0].text(.07, 21, "extreme model"); A[1].text(.5, 6, "both models", ha="center"); return fig
+
+
+@figure
+def stacking_scheme():
+    fig, ax = plt.subplots(figsize=(8.6, 3.9)); ax.axis("off"); ax.set_xlim(0, 12.4); ax.set_ylim(-2.1, 6.1); R = plt.Rectangle
+    for c in range(5):
+        for i in range(5): h = i == c; ax.add_patch(R((.1 + 1.05 * c, 4 - i), .85, .88, color=ORANGE if h else BLUE, alpha=.9 if h else .25, lw=0))
+        ax.add_patch(R((.1 + 1.05 * c, -1.5), .85, .88, color=MUTED, alpha=.3, lw=0)); ax.text(.52 + 1.05 * c, 5.1, f"model {c + 1}", ha="center", fontsize=10)
+    for i in range(5): ax.add_patch(R((7.5, 4 - i), .95, .88, color=ORANGE, alpha=.9, lw=0)); ax.text(7.97, 4.44 - i, f"fold {i + 1}", ha="center", va="center", fontsize=9.5)
+    ax.add_patch(R((7.5, -1.5), .95, .88, color=MUTED, alpha=.3, lw=0)); ax.text(7.97, -1.06, "mean", ha="center", va="center", fontsize=9.5); ax.text(7.97, 5.1, "new column", ha="center", fontsize=10)
+    for y in (2.4, -1.06): ax.annotate("", (7.3, y), (5.5, y), arrowprops=dict(arrowstyle="-|>", color=INK, lw=1.3))
+    ax.text(6.4, 2.65, "predict", ha="center", fontsize=10); ax.text(6.4, -.8, "predict", ha="center", fontsize=10); ax.text(8.75, 2.44, "training table of\nthe second level", va="center"); ax.text(8.75, -1.06, "test table of\nthe second level", va="center"); ax.text(2.67, -1.88, "test rows", ha="center", va="center", fontsize=10); ax.text(2.7, 5.75, "light: trained on, dark: predicted", ha="center", fontsize=10, color=MUTED); return fig
+
+
+@figure
+def climbing_steps():
+    from sklearn.metrics import roc_auc_score as auc
+    rng = np.random.default_rng(0); r = np.random.default_rng(7); M = 80; fam = r.integers(0, 8, M); fe = r.uniform(.5, 1.3, 8); oe = r.uniform(.2, .9, M); oe[:30] *= 4
+    def col(y): s = y + .6 * rng.normal(size=len(y)); h = fe * rng.normal(size=(len(y), 8)); return s[:, None] + h[:, fam] + oe * rng.normal(size=(len(y), M))
+    y = rng.integers(0, 2, 1500); t = rng.integers(0, 2, 40000); P, T = col(y), col(t); c, p, q, v, w = [], np.zeros(1500), np.zeros(40000), [], []
+    for k in range(30): a = [auc(y, p + P[:, j]) for j in range(M)]; j = int(np.argmax(a)); p += P[:, j]; q += T[:, j]; v.append(a[j]); w.append(auc(t, q))
+    fig, ax = plt.subplots(figsize=(7.2, 3.6)); x = np.arange(1, 31); ax.plot(x, v, "-o", color=BLUE, ms=4); ax.plot(x, w, "-o", color=ORANGE, ms=4); ax.text(30.6, v[-1], "validation", va="center"); ax.text(30.6, w[-1], "test", va="center"); ax.set_xlim(0, 35.5); ax.set_xticks([1, 5, 10, 15, 20, 25, 30]); ax.set_xlabel("step"); ax.set_ylabel("AUC of the blend"); return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:

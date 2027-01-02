@@ -1,0 +1,366 @@
+---
+course: competition-ml
+chapter: 17-selecting-features
+title: "Selecting Features"
+order: 17
+---
+
+## Two hundred new columns
+
+After two weeks a table has 40 original columns and 200 constructed ones. Training takes four times as long, and the score has hardly changed for days. Some of the new columns help, many do nothing, and a few do harm because the model fits noise with them.
+
+The selection has three aims: a better score, a shorter training, and a table that is still understood. This chapter compares three procedures, from coarse to fine: the test of whole blocks, a comparison with a shuffled target, and a stepwise elimination. Each of them uses the validation, and each can therefore fool us by chance.
+
+## Blocks before single columns
+
+New features arise in groups: the statistics by shop, the counts, the lags. The first question is whether a group as a whole is useful. In an **ablation** each block is left out once from the full set, and the loss is measured. In the opposite test each block is added once to the original columns.
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import (
+    StratifiedKFold,
+    cross_val_predict,
+)
+
+rng = np.random.default_rng(0)
+n = 5000
+z = rng.normal(size=(n, 6))
+logit = 0.6 * z[:, 0] + 0.5 * z[:, 1] * z[:, 2] + 0.5 * z[:, 3]
+y = (rng.random(n) < 1 / (1 + np.exp(-logit))).astype(int)
+noise = lambda s: s * rng.normal(size=n)
+blocks = {
+    "original": {"a": z[:, 0], "b": z[:, 1], "c": z[:, 2]},
+    "ratios": {"bc": z[:, 1] * z[:, 2] + noise(0.3)},
+    "group": {
+        "g1": z[:, 3] + noise(0.5),
+        "g2": z[:, 3] + noise(0.5),
+    },
+    "group copy": {"h1": z[:, 3] + noise(0.5)},
+    "random": {f"r{i}": rng.normal(size=n) for i in range(40)},
+}
+X = pd.DataFrame(
+    {k: v for b in blocks.values() for k, v in b.items()}
+)
+
+def score(columns, seeds=2):
+    oof = np.zeros(n)
+    for s in range(seeds):
+        cv = StratifiedKFold(5, shuffle=True, random_state=s)
+        m = HistGradientBoostingClassifier(
+            max_iter=60, learning_rate=0.08, max_leaf_nodes=8,
+            random_state=s)
+        oof += cross_val_predict(m, X[columns], y, cv=cv,
+                                 method="predict_proba")[:, 1]
+    return roc_auc_score(y, oof)
+
+names = {b: list(v) for b, v in blocks.items()}
+everything = list(X.columns)
+full, start = score(everything), score(names["original"])
+print(f"original columns {start:.4f}, all columns {full:.4f}")
+print("block         added to the original   left out of all")
+for b in list(blocks)[1:]:
+    added = score(names["original"] + names[b]) - start
+    without = (
+        score([c for c in everything if c not in names[b]])
+        - full
+    )
+    print(f"{b:<12} {added:>+22.4f} {without:>+17.4f}")
+```
+
+```output
+original columns 0.6583, all columns 0.7029
+block         added to the original   left out of all
+ratios                      +0.0087           -0.0250
+group                       +0.0363           -0.0106
+group copy                  +0.0271           +0.0013
+random                      -0.0261           +0.0033
+```
+
+
+![Gain when a block is added and loss when it is left out](/figures/competition-ml/block-ablation.png)
+*Figure 1. Four blocks in both tests. The block "group copy" is useful alone and superfluous beside the block "group". The random block does harm in the full set. (Simulated data.)*
+
+The two columns answer different questions. Adding shows whether a block contains information. Leaving out shows whether this information is missing elsewhere. The copy of the group features is valuable alone, and its removal costs nothing. For the random block the sign is the opposite of the others: the score rises without it.
+
+If several blocks contain the same information, each of them looks superfluous in the leave-out test. They must not all be removed together. After each decision the test is repeated.
+
+## Comparison with a shuffled target
+
+Inside of a block the importance of single columns is needed. The importance that a boosting model reports is unreliable, because columns with many different values are favoured (Classical Machine Learning, Chapter 26). A comparison helps. The target is shuffled, the model is trained again, and the importance is noted. Repeated many times, this gives
+for each column the distribution of its importance without any relation to the target. Altmann and others proposed the method in 2010 [1], and under the name **null importance** it is widely used in competitions.
+
+```python
+import lightgbm as lgb
+
+def gain_importance(y_, seed):
+    m = lgb.LGBMClassifier(
+        n_estimators=60, num_leaves=8, learning_rate=0.08,
+        colsample_bytree=0.7, subsample=0.8, subsample_freq=1,
+        importance_type="gain", random_state=seed, verbose=-1)
+    return m.fit(X, y_).feature_importances_
+
+actual = np.mean(
+    [gain_importance(y, s) for s in range(5)], axis=0
+)
+null = np.array([gain_importance(rng.permutation(y), s)
+                 for s in range(30)])
+limit = np.quantile(null, 0.95, axis=0)
+table = pd.DataFrame(
+    {
+        "actual": actual,
+        "null 95%": limit,
+        "ratio": actual / limit,
+    },
+    index=X.columns,
+).sort_values("ratio", ascending=False)
+print(table.head(10).round(1).to_string())
+keep = list(table.index[table.ratio > 1])
+print("kept:", len(keep), "of", X.shape[1])
+print(f"AUC with the kept columns {score(keep):.4f}")
+```
+
+```output
+     actual  null 95%  ratio
+a    1928.7     140.3   13.7
+g1    932.0     126.4    7.4
+bc   1281.6     189.5    6.8
+g2    501.5     114.4    4.4
+h1    255.7     130.4    2.0
+r26   120.0     132.7    0.9
+r38   105.9     135.5    0.8
+r37    96.4     126.0    0.8
+r17    93.5     129.3    0.7
+r2     83.3     131.9    0.6
+kept: 5 of 47
+AUC with the kept columns 0.7076
+```
+
+
+All useful columns stand at the top with large ratios. None of the 40 random columns exceeds its limit here, although one comes close. With a limit at the 95% quantile about 5% of the worthless columns may pass by chance. With 200 columns these would be ten, and a stricter limit, for instance twice the quantile, is then safer.
+
+The method examines each column beside all others. Two copies of a good column share the importance, and with five copies each of them could fall below the limit.
+
+## Step by step
+
+The most exact procedure is also the slowest. **Backward elimination** removes the column whose absence improves the validation most, and repeats this until no removal helps. For $d$ columns each step needs $d$ cross-validations, and the whole procedure up to $d^2/2$. For 240 columns this is impossible. It is used at the end, for the last
+thirty columns or for blocks.
+
+A cheaper variant removes several columns at once: the 20% with the smallest importance, as long as the score does not fall. This is called recursive elimination.
+
+```python
+columns = list(X.columns)
+print("columns    AUC")
+while len(columns) > 3:
+    print(f"{len(columns):>7} {score(columns):.4f}")
+    m = lgb.LGBMClassifier(
+        n_estimators=60,
+        num_leaves=8,
+        learning_rate=0.08,
+        importance_type="gain",
+        verbose=-1,
+    )
+    gain = m.fit(X[columns], y).feature_importances_
+    order = np.argsort(-gain)
+    columns = [
+        columns[i] for i in order[: int(0.7 * len(columns))]
+    ]
+print(
+    f"{len(columns):>7} {score(columns):.4f}", sorted(columns)
+)
+```
+
+```output
+columns    AUC
+     47 0.7029
+     32 0.7051
+     22 0.7073
+     15 0.7085
+     10 0.7075
+      7 0.7072
+      4 0.7080
+      2 0.6676 ['a', 'bc']
+```
+
+
+The curve rises as long as noise is removed, has a flat maximum, and falls when useful columns are lost. Within the flat region the smaller set is preferred.
+
+## Chance in the selection
+
+Every selection looks at the validation score many times. If one chooses among 100 variants whose true difference is zero, the best one looks better by about 2.5 standard errors (Evaluation, Tuning & Interpretability, Chapter 15). The validation score of the chosen set is too good.
+
+Three precautions limit the damage. Decisions are made for blocks, which are few. Only gains above the scatter of Chapter 7 count. And some folds or a part of the data are never used for the selection and serve for a final comparison of the old and the new set.
+
+The next program shows the effect for columns that are all worthless.
+
+```python
+m, d = 600, 400
+R = rng.normal(size=(m, d))
+t = rng.integers(0, 2, m)
+half = np.arange(m) < m // 2
+
+def top(rows, k=20):
+    """The k columns with the largest difference between the classes."""
+    a, b = R[rows & (t == 1)], R[rows & (t == 0)]
+    return np.argsort(-np.abs(a.mean(0) - b.mean(0)))[:k]
+
+def line_auc(cols, fit, test):
+    w = R[fit & (t == 1)][:, cols].mean(0) - R[
+        fit & (t == 0)][:, cols].mean(0)
+    return roc_auc_score(t[test], R[test][:, cols] @ w)
+
+everyone = np.ones(m, bool)
+print(
+    "selected on all rows:        "
+    f"{line_auc(top(everyone), half, ~half):.3f}"
+)
+print(
+    "selected on the first half:  "
+    f"{line_auc(top(half), half, ~half):.3f}"
+)
+```
+
+```output
+selected on all rows:        0.705
+selected on the first half:  0.558
+```
+
+
+If the columns are selected with all rows, the second half shows a good score for pure noise, although the model itself never saw it. The selection belongs inside the cross-validation, like every other step that uses the target.
+
+## Correlated columns
+
+Columns with a correlation above 0.99 contain almost the same. Of each pair one can be deleted without a test. This saves time and makes the importance easier to read. For linear models and neural networks it also stabilizes the fit. For boosting the gain in score is usually small.
+
+Columns that differ in distribution between the training and the test file are candidates for removal too. Chapter 8 showed that this decision depends on the relation to the target.
+
+**Example 1.** A team has 240 columns and a validation AUC of 0.8120. The ablation shows that two of twelve blocks can go. Null importance with a strict limit reduces the remaining columns from 190 to 95. The score is now 0.8134, and the training takes eleven minutes instead of forty. The gain of 0.0014 is only a little above the scatter. The
+time saved allows three times as many experiments in the last week, and this is the larger benefit.
+
+## Summary
+
+The selection begins with blocks. Adding a block to the original columns shows whether it contains information, and leaving it out of the full set shows whether it is replaceable. Within the blocks the importance is compared with that under a shuffled target. Stepwise elimination is reserved for the end.
+
+Every selection uses the validation and makes its score too optimistic. Few decisions, a minimum gain and an untouched part of the data keep the error small.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import lightgbm as lgb
+from sklearn.metrics import roc_auc_score
+
+rng = np.random.default_rng(0)
+n = 6000
+good = rng.normal(size=(n, 3))
+p = 1 / (1 + np.exp(-good.sum(axis=1)))
+y = (rng.random(n) < p).astype(int)
+print("noise columns   AUC on new rows")
+for d in (0, 20, 100, 400):
+    X = np.column_stack([good, rng.normal(size=(n, d))])
+    m = lgb.LGBMClassifier(n_estimators=150, learning_rate=0.05,
+                           num_leaves=15, verbose=-1)
+    m.fit(X[:400], y[:400])
+    a = roc_auc_score(y[400:], m.predict_proba(X[400:])[:, 1])
+    print(f"{d:>13} {a:>17.3f}")
+```
+
+```output
+noise columns   AUC on new rows
+            0             0.808
+           20             0.797
+          100             0.792
+          400             0.788
+```
+
+
+How much does the noise cost with 4,000 training rows instead of 400? Does `colsample_bytree=0.3` help or harm?
+
+## Exercise
+
+### 1. Reading an ablation
+
+Block A: added +0.006, left out −0.0001. Block B: added +0.005, left out −0.0002. Block C: added +0.0001, left out −0.003. Interpret the three cases.
+
+<details>
+<summary>Solution</summary>
+
+A and B contain nearly the same information. One of them can go, but not both. C is useless alone and valuable together with other blocks, for instance because of an interaction.
+</details>
+
+### 2. The cost of elimination
+
+A cross-validation takes two minutes. How long does a complete backward elimination of 30 columns take, and how long one of 200?
+
+<details>
+<summary>Solution</summary>
+
+$30 \cdot 31/2 = 465$ runs are 15.5 hours. $200 \cdot 201/2 = 20100$ runs are 28 days.
+</details>
+
+### 3. Shadow columns
+
+Instead of the target the columns can be shuffled. Add a shuffled copy of each column, train once, and keep the columns whose importance exceeds that of the best shuffled copy.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+
+def shadow_select(X, y, repeats=10, seed=0):
+    rng = np.random.default_rng(seed)
+    hits = pd.Series(0, index=X.columns)
+    for r in range(repeats):
+        S = X.apply(lambda s: rng.permutation(s.to_numpy()))
+        m = lgb.LGBMClassifier(
+            n_estimators=60, num_leaves=8, verbose=-1,
+            importance_type="gain", random_state=r)
+        m.fit(np.column_stack([X, S]), y)
+        g = m.feature_importances_
+        hits += g[:X.shape[1]] > g[X.shape[1]:].max()
+    return hits
+
+rng = np.random.default_rng(1)
+X = pd.DataFrame(rng.normal(size=(3000, 8)),
+                 columns=[f"x{i}" for i in range(8)])
+y = (
+    X.x0 + 0.5 * X.x1 + 0.3 * X.x2 + rng.normal(size=3000) > 0
+) * 1
+print(shadow_select(X, y).to_string())
+```
+
+```output
+x0    10
+x1    10
+x2    10
+x3     1
+x4     1
+x5     0
+x6     5
+x7     0
+```
+
+
+A useful column should win nearly every time. The column x6 wins in half of the runs by chance, so that a border at nine of ten is reasonable. The idea is known from the Boruta procedure.
+</details>
+
+### 4. A selection inside of the folds
+
+In each of five folds 30 of 200 columns are selected from the training part. The five lists differ. Which columns does the final model use, and what does the cross-validation score describe?
+
+<details>
+<summary>Solution</summary>
+
+The score describes the whole procedure "select, then train", and not one list. For the final model the same procedure is applied to all training rows. Columns that were selected in all five folds are the most trustworthy.
+</details>
+
+## References
+
+1. A. Altmann, L. Toloşi, O. Sander and T. Lengauer, "Permutation importance: a corrected feature importance measure", *Bioinformatics* 26 (2010), 1340–1347, [doi:10.1093/bioinformatics/btq134](https://doi.org/10.1093/bioinformatics/btq134). The comparison with a shuffled target. Free.
+2. M. Kuhn and K. Johnson, [*Feature Engineering and Selection*](https://feat.engineering/). Chapters 10 to 12 on selection and its dangers. Free online.
+3. L. Grinsztajn, E. Oyallon and G. Varoquaux, "Why do tree-based models still outperform deep learning on typical tabular data?" (2022), [arXiv:2207.08815](https://arxiv.org/abs/2207.08815). How trees and networks react to useless columns. Free.

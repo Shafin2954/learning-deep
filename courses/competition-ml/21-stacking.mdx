@@ -1,0 +1,332 @@
+---
+course: competition-ml
+chapter: 21-stacking
+title: "Stacking"
+order: 21
+---
+
+## A model that reads models
+
+A blend gives each model one weight for all rows. But perhaps the network is better for young customers and the trees for old ones. Perhaps the neighbours are reliable only where the other models agree. A fixed weight cannot express this.
+
+In **stacking** the predictions of several models become the features of another model. The models of the first level see the data, and the model of the second level sees their predictions. Wolpert introduced the idea in 1992 [1]. It is the standard form of the large ensembles in competitions and of automatic systems such as AutoGluon.
+
+## The table of the second level
+
+The second level needs a training table whose rows resemble those of the later use. Each row must contain predictions of models that did not see this row. This is the out-of-fold prediction.
+
+For the test rows there are two possibilities. Either each first-level model is trained once more on all training rows, or the predictions of the five fold models are averaged. In the first case the test predictions come from models with more data and are a little better than those in the training table. In the second case an average of five models is used. This helps unstable models such as boosting, and for a linear model it makes no difference. Both procedures are in use.
+
+![Construction of the table for the second level](/figures/competition-ml/stacking-scheme.png)
+*Figure 1. Each fold is predicted by a model that was trained on the other folds. The predictions fill one column of the table for the second level. The test rows receive the mean of the five models.*
+
+```python
+import numpy as np
+from sklearn.ensemble import (ExtraTreesClassifier,
+                              HistGradientBoostingClassifier)
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss
+from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.neighbors import KNeighborsClassifier
+
+rng = np.random.default_rng(0)
+N, n = 16000, 4000
+X = rng.normal(size=(N, 6))
+old = X[:, 5] > 0
+smooth = 1.5 * X[:, 0] + 1.0 * X[:, 1]
+steps = 1.6 * np.sign(X[:, 2]) * np.sign(X[:, 3]) + (
+    X[:, 0] > 1
+)
+z = np.where(old, steps, smooth)  # two kinds of customers
+y = (rng.random(N) < 1 / (1 + np.exp(-z))).astype(int)
+Xa, ya, Xb, yb = X[:n], y[:n], X[n:], y[n:]
+
+models = {
+    "boosting": HistGradientBoostingClassifier(
+        max_iter=80, learning_rate=0.08, max_leaf_nodes=12,
+        random_state=0),
+    "extra trees": ExtraTreesClassifier(
+        200, min_samples_leaf=5, n_jobs=4, random_state=0),
+    "linear": LogisticRegression(),
+    "neighbours": KNeighborsClassifier(40),
+}
+folds = list(StratifiedKFold(5, shuffle=True,
+                             random_state=0).split(Xa, ya))
+
+def first_level(m):
+    oof, test = np.zeros(n), np.zeros(N - n)
+    for a, b in folds:
+        m.fit(Xa[a], ya[a])
+        oof[b] = m.predict_proba(Xa[b])[:, 1]
+        test += m.predict_proba(Xb)[:, 1] / 5
+    return oof, test
+
+pairs = [first_level(m) for m in models.values()]
+P = np.column_stack([p[0] for p in pairs]).clip(0.01, 0.99)
+T = np.column_stack([p[1] for p in pairs]).clip(0.01, 0.99)
+for k, p, t in zip(models, P.T, T.T):
+    print(f"{k:<12} out of fold {log_loss(ya, p):.4f}"
+          f"  test {log_loss(yb, t):.4f}")
+```
+
+```output
+boosting     out of fold 0.5462  test 0.5318
+extra trees  out of fold 0.6110  test 0.6062
+linear       out of fold 0.6442  test 0.6396
+neighbours   out of fold 0.5794  test 0.5705
+```
+
+## The model of the second level
+
+The usual choice is small: a logistic regression on the logits of the predictions. It is a blend with free weights and a constant, and it corrects the calibration at the same time. A boosting model as the second level can learn interactions between the models, and it overfits more easily, because all its features are strong and nearly equal.
+
+Original columns can be added to the second level. Then it can learn in which region which model is good.
+
+```python
+logit = lambda p: np.log(p / (1 - p))
+A, B = logit(P), logit(T)
+
+def inter(L, X):
+    """Logits, and the logits of the older customers once more."""
+    o = (X[:, 5] > 0)[:, None]
+    return np.hstack([L, L * o, o])
+
+second = {
+    "regression": (LogisticRegression(alpha=0.01), A, B),
+    "regression by group": (
+        LogisticRegression(alpha=0.01), inter(A, Xa),
+        inter(B, Xb)
+    ),
+    "boosting": (
+        HistGradientBoostingClassifier(
+            max_iter=40,
+            learning_rate=0.08,
+            max_leaf_nodes=6,
+            random_state=0,
+        ),
+        A,
+        B,
+    ),
+    "boosting + columns": (
+        HistGradientBoostingClassifier(
+            max_iter=40,
+            learning_rate=0.08,
+            max_leaf_nodes=6,
+            random_state=0,
+        ),
+        np.hstack([A, Xa]),
+        np.hstack([B, Xb]),
+    ),
+}
+mean = log_loss(yb, 1 / (1 + np.exp(-B.mean(axis=1))))
+print(f"{'mean of the logits':<20} test {mean:.4f}")
+for k, (m, U, V) in second.items():
+    oof = np.zeros(n)
+    for a, b in folds:
+        oof[b] = m.fit(U[a], ya[a]).predict_proba(U[b])[:, 1]
+    m.fit(U, ya)
+    t = log_loss(yb, m.predict_proba(V)[:, 1])
+    print(
+        f"{k:<20} test {t:.4f}  out of fold "
+        f"{log_loss(ya, oof):.4f}"
+    )
+```
+
+```output
+mean of the logits   test 0.5738
+regression           test 0.5154  out of fold 0.5382
+regression by group  test 0.4981  out of fold 0.5194
+boosting             test 0.5117  out of fold 0.5320
+boosting + columns   test 0.5071  out of fold 0.5293
+```
+
+The plain mean of the logits is worse than the best single model, since the weak models have the same weight. Every second level is better than each single model. In these data two kinds of customers follow different rules, and the best result uses this. The second level with knowledge of the group uses the linear model for one kind and the trees for the other. In most competitions the regions are less clear, and the gain over a regression or a blend is small.
+
+## The same folds on both levels
+
+The second level is validated as well. We have used the same folds. Is this correct? The out-of-fold prediction of a row in fold 1 comes from a model that saw the folds 2 to 5. When the second level is trained on the folds 2 to 5, its features for these rows were produced by models that have seen the targets of fold 1. A small piece of information
+about the validation fold is thus contained in the training features.
+
+An exact procedure would be a complete nesting, with the whole first level computed anew in each outer fold. It costs five times the time. In practice the leak with equal folds is negligible as long as the second level is small. With different folds on the two levels the situation is not better. It is more confusing, since then nobody knows which
+row has been seen by which model.
+
+The output above supports this. If the leak were important, the out-of-fold values of the second level would be better than the test values. They are worse for all four variants, as they are for the first-level models, because the test predictions are averages of five models.
+
+## When the second level overfits
+
+The danger grows with the number of first-level models and falls with the number of rows. We add worthless models, which predict the target with much noise, and compare three second levels.
+
+```python
+def with_noise(extra, rows):
+    r = np.random.default_rng(1)
+    U = np.hstack([A[:rows], r.normal(size=(rows, extra))])
+    V = np.hstack([B, r.normal(size=(len(B), extra))])
+    out = []
+    for m in (
+        LogisticRegression(alpha=1e-6),
+        LogisticRegression(alpha=rows / 20),
+        HistGradientBoostingClassifier(
+            max_iter=60, max_leaf_nodes=6, random_state=0
+        ),
+    ):
+        m.fit(U, ya[:rows])
+        out.append(log_loss(yb, m.predict_proba(V)[:, 1]))
+    return out
+
+print("rows   extra   regression   with penalty   boosting")
+for rows in (300, 4000):
+    for extra in (0, 50):
+        v = with_noise(extra, rows)
+        print(
+            f"{rows:>4} {extra:>7} {v[0]:>12.4f} "
+            f"{v[1]:>14.4f} {v[2]:>10.4f}"
+        )
+```
+
+```output
+rows   extra   regression   with penalty   boosting
+ 300       0       0.5144         0.5277     0.5602
+ 300      50       0.6739         0.5806     0.5888
+4000       0       0.5154         0.5302     0.5104
+4000      50       0.5216         0.5338     0.5163
+```
+
+With few rows and many columns the free regression fails, and a penalty protects it in part. Without the additional columns the penalty costs a little, so that its strength is chosen by validation. Non-negative weights (Chapter 19) have a similar effect.
+
+## Several levels
+
+The predictions of the second level can be the features of a third. Winning solutions with three levels and a hundred models exist. The gains from level to level become smaller, and each level needs clean out-of-fold predictions of the previous one. AutoGluon uses repeated bagging and several levels automatically and is a strong baseline for tables [2].
+
+For one's own work the following order is sensible: first better features, then three to five different good models, then a blend, and only then stacking.
+
+**Example 1.** A team stacks 24 models with boosting on the second level. The validation rises from 0.8420 to 0.8461, and the public score falls. The cause is one model whose target encoding was computed without folds. Its predictions on the training rows are too good, and the second level trusts it most. Without this model the stack
+reaches 0.8433 in the validation, and the public score follows.
+
+## Summary
+
+In stacking a second model learns from the out-of-fold predictions of the first ones. A regression with a penalty is the usual second level. Original columns help if the quality of the models depends on the region.
+
+All models must use the same folds, and every first-level prediction must come from a model that has not seen the row. One dirty column is enough to spoil the stack, because the second level prefers exactly this column.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+
+rng = np.random.default_rng(0)
+n = 4000
+y = rng.integers(0, 2, n)
+honest = y + rng.normal(0, 1.0, n)               # a clean model
+new = rng.integers(0, 2, n)
+print("leak   weight of the leaky model   training   new rows")
+for leak in (0.0, 0.5, 2.0):
+    bad = leak * y + 0.3 * y + rng.normal(0, 1.0, n)
+    L = np.column_stack([honest, bad])
+    m = LogisticRegression().fit(L, y)
+    Z = np.column_stack(
+        [
+            new + rng.normal(0, 1.0, n),
+            0.3 * new + rng.normal(0, 1.0, n),
+        ]
+    )
+    share = m.coef_[0][1] / m.coef_[0].sum()
+    print(
+        f"{leak:>4} {share:>27.2f} "
+        f"{roc_auc_score(y, m.decision_function(L)):>10.3f} "
+        f"{roc_auc_score(new, m.decision_function(Z)):>10.3f}"
+    )
+```
+
+```output
+leak   weight of the leaky model   training   new rows
+ 0.0                        0.19      0.779      0.773
+ 0.5                        0.45      0.831      0.754
+ 2.0                        0.68      0.959      0.680
+```
+
+What would a plain mean of both models have given on the new rows? Compare the robustness.
+
+## Exercise
+
+### 1. Counting models
+
+A stack has six first-level models, five folds and a second level that is validated with the same folds and then trained on all rows. How many trainings are necessary on each level, if the test predictions are means over the folds?
+
+<details>
+<summary>Solution</summary>
+
+$6 \cdot 5 = 30$ on the first level, $5 + 1 = 6$ on the second.
+</details>
+
+### 2. Predictions on training rows
+
+What happens if the second level is trained with predictions of first-level models for their own training rows?
+
+<details>
+<summary>Solution</summary>
+
+A strong tree model predicts its own training rows almost perfectly. The second level gives it all the weight. On test rows the model is ordinary, and the stack is no better than this model, and too sure of itself.
+</details>
+
+### 3. Complete the function
+
+Complete a function that returns the out-of-fold predictions and the test predictions for a list of models, with a refit on all rows for the test part.
+
+```
+def level_one(models, X, y, X_new, folds):
+    oof = np.zeros((len(X), len(models)))
+    new = np.zeros((len(X_new), len(models)))
+    for j, m in enumerate(models):
+        for a, b in folds:
+            ...
+        ...
+    return oof, new
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+def level_one(models, X, y, X_new, folds):
+    oof = np.zeros((len(X), len(models)))
+    new = np.zeros((len(X_new), len(models)))
+    for j, m in enumerate(models):
+        for a, b in folds:
+            m.fit(X[a], y[a])
+            oof[b, j] = m.predict_proba(X[b])[:, 1]
+        m.fit(X, y)
+        new[:, j] = m.predict_proba(X_new)[:, 1]
+    return oof, new
+
+two = [models["boosting"], models["linear"]]
+O, Q = level_one(two, Xa, ya, Xb, folds)
+for j, k in enumerate(("boosting", "linear")):
+    print(f"{k:<9} out of fold {log_loss(ya, O[:, j]):.4f},"
+          f" refit {log_loss(yb, Q[:, j]):.4f},"
+          f" mean of folds {log_loss(yb, pairs[2 * j][1]):.4f}")
+```
+
+```output
+boosting  out of fold 0.5462, refit 0.5429, mean of folds 0.5318
+linear    out of fold 0.6442, refit 0.6396, mean of folds 0.6396
+```
+</details>
+
+### 4. Groups
+
+The data contain several rows per patient. Which folds are needed on the first level, which on the second, and why?
+
+<details>
+<summary>Solution</summary>
+
+Folds by patient on both levels, and the same ones. If the first level used random folds, its out-of-fold predictions would contain knowledge about the patient. The second level would learn to trust the models that recognize patients.
+</details>
+
+## References
+
+1. D. H. Wolpert, "Stacked generalization", *Neural Networks* 5 (1992), 241–259, [doi:10.1016/S0893-6080(05)80023-1](https://doi.org/10.1016/S0893-6080(05)80023-1). The origin of stacking.
+2. N. Erickson and others, "AutoGluon-Tabular: robust and accurate AutoML for structured data" (2020), [arXiv:2003.06505](https://arxiv.org/abs/2003.06505). Automatic stacking with several levels. Free.
+3. M. J. van der Laan, E. C. Polley and A. E. Hubbard, "Super learner", *Statistical Applications in Genetics and Molecular Biology* 6 (2007), [doi:10.2202/1544-6115.1309](https://doi.org/10.2202/1544-6115.1309). Theory of the second level.
+4. scikit-learn, [Ensembles](https://scikit-learn.org/stable/modules/ensemble.html). `StackingClassifier` and `StackingRegressor`. Free.

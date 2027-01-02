@@ -1,0 +1,298 @@
+---
+course: competition-ml
+chapter: 20-ranks-and-logits
+title: "Averaging Ranks and Logits"
+order: 20
+---
+
+## Two scales for the same order
+
+A linear model gives probabilities between 0.35 and 0.65 for a set of customers. A random forest gives values between 0.02 and 0.98 for the same customers. Their mean is almost completely determined by the forest, because its values vary more. The weight of a model in a blend depends on the scale of its predictions, whether this is intended or not.
+
+For metrics that evaluate only the order of the rows, such as the AUC, the scale has no meaning. The predictions can then be brought to a common scale before the average is taken. This chapter compares three scales: probabilities, ranks and logits.
+
+## Ranks
+
+The **rank** of a prediction is its position in the sorted list. Divided by the number of rows it lies between 0 and 1. Every strictly increasing change of a prediction leaves the ranks as they are, and so the AUC of a single model does not change when its predictions are replaced by ranks.
+
+For the blend the change matters. After the ranking all models have the same uniform distribution, and equal weights mean equal influence.
+
+```python
+import numpy as np
+from scipy.stats import rankdata
+from sklearn.metrics import roc_auc_score
+
+rng = np.random.default_rng(0)
+n = 20000
+y = rng.integers(0, 2, n)
+def scores(strength):
+    return strength * (y - 0.5) + rng.normal(size=n)
+
+sig = lambda z: 1 / (1 + np.exp(-z))
+a = sig(0.3 * scores(1.3))                       # timid model
+b = sig(4.0 * scores(1.0))                       # extreme model
+ranks = lambda p: rankdata(p) / len(p)
+print(f"spread: timid {a.std():.3f}, extreme {b.std():.3f}")
+blends = {
+    "timid model": a,
+    "extreme model": b,
+    "mean of probabilities": (a + b) / 2,
+    "mean of ranks": (ranks(a) + ranks(b)) / 2,
+}
+for name, p in blends.items():
+    print(f"{name:<22} AUC {roc_auc_score(y, p):.4f}")
+```
+
+```output
+spread: timid 0.086, extreme 0.411
+timid model            AUC 0.8196
+extreme model          AUC 0.7607
+mean of probabilities  AUC 0.8122
+mean of ranks          AUC 0.8701
+```
+
+![Distribution of two models before and after ranking](/figures/competition-ml/rank-scale.png)
+*Figure 1. Predictions of a timid and an extreme model. In the mean of the probabilities the extreme model dominates. After the change to ranks both have the same distribution. (Simulated data.)*
+
+The mean of the probabilities is even worse than the timid model alone, because the weaker model dominates it. The mean of the ranks uses both and is much better than either.
+
+A weighted average of the probabilities could repair this with a weight of more than 0.9 for the timid model. Ranks make this correction without a search.
+
+## Logits
+
+The **logit** $\log\frac{p}{1 - p}$ spreads the probabilities near 0 and 1. The step from 0.98 to 0.998 is small as a probability and large as a logit. In logits this difference is as large as that from 0.50 to 0.91.
+
+The mean of the logits corresponds to the geometric mean of the odds. If two models bring independent evidence, their logits add up, which is Bayes' rule (Probability & Statistics, Chapter 3). With independent evidence the sum of the logits is right, with identical evidence the mean. Real models lie between the two. The next program has the independent case.
+
+```python
+from sklearn.metrics import log_loss
+
+s1 = scores(1.5)  # independent evidence
+s2 = scores(1.5)
+p1, p2 = sig(1.5 * s1), sig(1.5 * s2)  # both calibrated
+logit = lambda p: np.log(p / (1 - p))
+candidates = {
+    "one model": p1,
+    "mean of probabilities": (p1 + p2) / 2,
+    "mean of logits": sig((logit(p1) + logit(p2)) / 2),
+    "1.5 × mean of logits": sig(0.75 * (logit(p1) + logit(p2))),
+    "sum of logits": sig(logit(p1) + logit(p2)),
+}
+for name, p in candidates.items():
+    print(f"{name:<22} log loss {log_loss(y, p):.4f}"
+          f"  AUC {roc_auc_score(y, p):.4f}")
+```
+
+```output
+one model              log loss 0.4692  AUC 0.8578
+mean of probabilities  log loss 0.4066  AUC 0.9324
+mean of logits         log loss 0.3795  AUC 0.9344
+1.5 × mean of logits   log loss 0.3375  AUC 0.9344
+sum of logits          log loss 0.3266  AUC 0.9344
+```
+
+Both averages are too timid, because each of them treats the two models as if they said the same. A factor above 1 makes the predictions more extreme and improves the log loss. The factor is found on the out-of-fold predictions by a logistic regression with the logits as features.
+
+For the AUC the factor is unimportant, because it does not change the order.
+
+## Which scale for which metric?
+
+The metric decides.
+
+- For the AUC and the average precision only the order counts. Ranks are safe if the scales of the models differ. If all models are calibrated, logits are usually a little better, since ranks destroy the distances.
+- For the log loss and the Brier score probabilities are needed. Averages of probabilities or logits are used, followed by a check of the calibration. Ranks are useless here.
+- For the squared error the predictions themselves are averaged, and for errors measured in logarithms their logarithms.
+
+What ranks destroy can be seen in data with rare positives. The top of the list decides, and there the distances are informative.
+
+```python
+def compare(rate, seeds=20):
+    out = []
+    for s in range(seeds):
+        r = np.random.default_rng(s)
+        t = (r.random(20000) < rate).astype(int)
+        q = []
+        for strength in (2.0, 1.2):
+            z = strength * t + r.normal(size=len(t))
+            # calibrated logit for two normal distributions
+            base = np.log(rate / (1 - rate)) - strength**2 / 2
+            q.append(sig(strength * z + base))
+        out.append([roc_auc_score(t, v) for v in (
+            q[0] + q[1], ranks(q[0]) + ranks(q[1]),
+            logit(q[0]) + logit(q[1]))])
+    return np.mean(out, axis=0)
+
+print("positives   probabilities    ranks   logits")
+for rate in (0.5, 0.05, 0.01):
+    v = compare(rate)
+    print(f"{rate:>9} {v[0]:>15.4f} {v[1]:>8.4f} {v[2]:>8.4f}")
+```
+
+```output
+positives   probabilities    ranks   logits
+      0.5          0.9458   0.9385   0.9503
+     0.05          0.9357   0.9316   0.9503
+     0.01          0.9369   0.9328   0.9523
+```
+
+Both models are calibrated here, and the logits win at every rate. The stronger model has the larger logits and thereby a larger weight, which it deserves. Ranks give both models the same influence. Two statements follow. For calibrated models logits are the natural scale. For models with unknown or wrong scales ranks are the safe choice.
+
+## Ranks and new rows
+
+A rank depends on the other rows. The rank of a test row is computed among the test rows, and the out-of-fold ranks among the training rows. If both files have the same distribution, this is equivalent. If the test file contains more positives, the ranks are shifted. For the AUC within the test file this is harmless, but a threshold on ranks
+does not transfer.
+
+Within the cross-validation another problem arises. The models of the five folds have slightly different scales. In the joint out-of-fold vector the rows of one fold may all lie a little higher. If the ranks are computed for each fold separately, this disappears.
+
+```python
+m = 5000
+t = rng.integers(0, 2, m)
+fold = rng.integers(0, 5, m)
+# scale of the folds
+shift = np.array([-0.6, -0.3, 0.0, 0.3, 0.6])
+z = 1.5 * t + rng.normal(size=m) + shift[fold]
+per_fold = np.zeros(m)
+for k in range(5):
+    per_fold[fold == k] = ranks(z[fold == k])
+single = [
+    roc_auc_score(t[fold == k], z[fold == k]) for k in range(5)
+]
+print(f"all rows together         {roc_auc_score(t, z):.4f}")
+print(
+    "ranks within each fold    "
+    f"{roc_auc_score(t, per_fold):.4f}"
+)
+print(f"mean of the five folds    {np.mean(single):.4f}")
+```
+
+```output
+all rows together         0.8310
+ranks within each fold    0.8503
+mean of the five folds    0.8506
+```
+
+The joint AUC is pessimistic if the folds have different scales. Ranks within the folds give the same value as the mean over the folds.
+
+In an application with single requests ranks cannot be computed at all. There the predictions are calibrated instead. Alternatively each new prediction is compared with a stored sample of earlier ones.
+
+## Ties
+
+Trees with few leaves give the same value to many rows. `rankdata` assigns to equal values their average rank, which is correct for the AUC. Other methods, such as the order of appearance, bring an accidental order into the ties. If the file is sorted by the target, this order even contains a leak.
+
+**Example 1.** A team has a boosting model with an AUC of 0.861, a network with 0.853, and a model with nearest neighbours with 0.820, whose predictions take only 21 values. The mean of the probabilities gives 0.862, that of the ranks 0.865. With logits the neighbours cause infinite values at 0 and 1. After clipping to the interval from 0.01 to 0.99
+the logits give 0.866. All three numbers are out-of-fold values, and the team chooses the ranks because they need no clipping.
+
+## Summary
+
+The influence of a model on a blend depends on the scale of its predictions. Ranks bring all models to the same distribution and leave the AUC of each one unchanged. They are suitable for metrics that see only the order, and useless for the log loss.
+
+Logits are the natural scale for calibrated models, because independent evidence adds up in them. Averages of probabilities and of logits are too timid, and a factor above one corrects this.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from scipy.stats import rankdata
+from sklearn.metrics import roc_auc_score
+
+rng = np.random.default_rng(0)
+n = 20000
+y = rng.integers(0, 2, n)
+z1 = 1.2 * y + rng.normal(size=n)
+z2 = 1.2 * y + rng.normal(size=n)
+print("scale of model 2   plain mean   mean of ranks")
+for scale in (0.1, 1, 10):
+    plain = z1 + scale * z2
+    rank = rankdata(z1) + rankdata(scale * z2)
+    print(f"{scale:>16} {roc_auc_score(y, plain):>12.4f}"
+          f" {roc_auc_score(y, rank):>15.4f}")
+```
+
+```output
+scale of model 2   plain mean   mean of ranks
+             0.1       0.8219          0.8809
+               1       0.8822          0.8809
+              10       0.8224          0.8809
+```
+
+Why does the last column not change? Replace the scale by another increasing function, for example `np.exp(z2)`.
+
+## Exercise
+
+### 1. By hand
+
+Model A gives 0.2, 0.3, 0.9 and model B gives 0.51, 0.53, 0.52 for three rows. Compute the order of the rows by the mean of the probabilities and by the mean of the ranks.
+
+<details>
+<summary>Solution</summary>
+
+Probabilities: 0.355, 0.415, 0.71, so that row 3 is the highest, then 2, then 1. Ranks: A has 1, 2, 3, and B has 1, 3, 2. The sums are 2, 5, 5. Rows 2 and 3 are equal.
+</details>
+
+### 2. Two doctors
+
+Two doctors examine a patient independently, with a prior of 10%. Each of them, calibrated, says 50%. What is the combined probability according to Bayes' rule?
+
+*Hint.* Evidence is the difference between the logit and the prior logit.
+
+<details>
+<summary>Solution</summary>
+
+The prior logit is $\log(1/9) = -2.20$. Each opinion has the logit 0, so each brings the evidence $+2.20$. The combined logit is $-2.20 + 2 \cdot 2.20 = 2.20$, a probability of 90%. The mean of the probabilities, 50%, is far too low.
+</details>
+
+### 3. The factor by regression
+
+Fit a logistic regression on the logits of two models and compare the sum of the coefficients with one.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(0)
+n = 50000
+y = rng.integers(0, 2, n)
+print("shared noise   coefficients   sum")
+for shared in (0.0, 0.5, 0.9):
+    common = np.sqrt(shared) * rng.normal(size=n)
+    L = []
+    for _ in range(2):
+        own = np.sqrt(1 - shared) * rng.normal(size=n)
+        z = 1.5 * (y - 0.5) + common + own
+        L.append(1.5 * z)  # calibrated logit
+    m = LogisticRegression(alpha=1e-6).fit(np.array(L).T, y)
+    c = m.coef_[0]
+    print(
+        f"{shared:>12} {c[0]:>8.2f} {c[1]:>5.2f} "
+        f"{c.sum():>6.2f}"
+    )
+```
+
+```output
+shared noise   coefficients   sum
+         0.0     1.00  0.99   1.99
+         0.5     0.67  0.66   1.33
+         0.9     0.53  0.53   1.06
+```
+
+With independent models the coefficients are near 1 each, which is the sum of the logits. The more the models share, the closer the sum of the coefficients comes to 1, which is the mean.
+</details>
+
+### 4. Ranks and the log loss
+
+A participant submits averaged ranks in a competition with the log loss. The positives make up 2% of the rows. What happens, and how can the ranks still be used?
+
+<details>
+<summary>Solution</summary>
+
+The mean of the ranks is 0.5 instead of 0.02, and the loss is enormous. The ranks can be used as the input of a calibration, for instance isotonic regression on the out-of-fold ranks, which turns them into probabilities.
+</details>
+
+## References
+
+1. scikit-learn, [Metrics and scoring](https://scikit-learn.org/stable/modules/model_evaluation.html). Which metrics depend only on the order. Free.
+2. C. Guo, G. Pleiss, Y. Sun and K. Q. Weinberger, "On calibration of modern neural networks" (2017), [arXiv:1706.04599](https://arxiv.org/abs/1706.04599). Scales of predictions and a single factor for the logits. Free.
+3. J. A. Hanley and B. J. McNeil, "The meaning and use of the area under a receiver operating characteristic (ROC) curve", *Radiology* 143 (1982), 29–36, [doi:10.1148/radiology.143.1.7063747](https://doi.org/10.1148/radiology.143.1.7063747). The AUC as a statement about ranks.
