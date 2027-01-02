@@ -1,0 +1,263 @@
+---
+course: eval-tuning
+chapter: 12-leaks-in-validation
+title: "Leaks in the Validation"
+order: 12
+---
+
+## A score that is too good
+
+In 2002 Ambroise and McLachlan examined studies that predicted a type of cancer from the activity of thousands of genes. Several reported an error rate near zero. In these studies the most promising genes had been selected first with the help of all patients, and only then the cross-validation began. When the selection was moved into the cross-validation, the errors rose to 15 or 20% [1].
+
+Information about the test cases had entered the model through the back door. Such a **leak** makes a score better than the later reality. This chapter shows the most frequent leaks as experiments in which the true answer is known, so that the size of the illusion becomes visible.
+
+## The question of the evaluation
+
+A cross-validation estimates how well a procedure will work on new cases. It can do this only if the held-out cases play the role of new ones in every respect. Two conditions follow.
+
+1. Nothing that is computed with the help of the held-out cases may enter the training.
+2. The held-out cases must differ from the training cases in the same way as future cases will.
+
+The first condition is violated by steps before the division, and the second by related rows. Data Wrangling & EDA, Chapters 27 and 28, treats leaks in the features themselves. Here the division is the subject.
+
+## Selection before the division
+
+We create pure noise, 100 patients with 5,000 random features and random labels. No model can be better than 50%. Then we select the 20 features with the strongest relation to the label and evaluate a logistic regression.
+
+```python
+import numpy as np
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold, TimeSeriesSplit, cross_val_score
+from sklearn.pipeline import make_pipeline
+
+rng = np.random.default_rng(0); wrong, right = [], []
+for _ in range(10):
+    X, y = rng.normal(size=(100, 5000)), np.repeat([0, 1], 50); cv = StratifiedKFold(5, shuffle=True, random_state=0)
+    wrong.append(cross_val_score(LogisticRegression(), SelectKBest(f_classif, k=20).fit_transform(X, y), y, cv=cv).mean())
+    right.append(cross_val_score(make_pipeline(SelectKBest(f_classif, k=20), LogisticRegression()), X, y, cv=cv).mean())
+print(f"selection with all data: accuracy {np.mean(wrong):.0%};  selection inside each fold: {np.mean(right):.0%};  truth: 50%")
+```
+
+```output
+selection with all data: accuracy 88%;  selection inside each fold: 53%;  truth: 50%
+```
+
+
+![Accuracy on pure noise with the selection of features outside and inside the folds](/figures/eval-tuning/selection-leak.png)
+*Figure 1. Cross-validated accuracy on random data for different numbers of available features. Blue: selection inside the folds. Orange: selection with all data. The true value is 50%. (Simulated data.)*
+
+With 5,000 features some are related to the labels by chance, in the whole data set and therefore in every held-out part as well. The selection has seen the labels of the test cases. The pipeline repeats the selection in each fold with the training part only, and the illusion disappears.
+
+The rule is general. Every step that learns something from the data belongs into the pipeline: selection of features, encoding of categories by the target, oversampling, and the choice of outliers by the help of the label. Steps that do not use the label, such as scaling, leak much less. They belong into the pipeline nevertheless, because this costs nothing.
+
+## Copies among the rows
+
+If a case occurs several times, one copy may be in the training part and another in the test part. A flexible model recognizes it. Oversampling before the division has exactly this effect, since the copies of the rare class are spread over all folds.
+
+```python
+from sklearn.ensemble import RandomForestClassifier
+
+X = rng.normal(size=(600, 8)); y = (rng.random(600) < 0.1).astype(int)                                     # again pure noise
+pos, neg = np.flatnonzero(y), np.flatnonzero(y == 0); i = np.concatenate([neg, rng.choice(pos, len(neg))])
+forest = RandomForestClassifier(100, random_state=0, n_jobs=2); cv = StratifiedKFold(5, shuffle=True, random_state=0)
+print(f"AUC on pure noise: copies made before the division {cross_val_score(forest, X[i], y[i], cv=cv, scoring='roc_auc').mean():.2f}, original rows {cross_val_score(forest, X, y, cv=cv, scoring='roc_auc').mean():.2f}")
+```
+
+```output
+AUC on pure noise: copies made before the division 1.00, original rows 0.56
+```
+
+
+Near copies are harder to find: the same picture in two resolutions, a text with a changed headline, two visits of one patient on the same day. A search for very small distances between training and test cases belongs to every careful evaluation.
+
+## Groups
+
+Several rows often belong to one person, one machine or one shop. If the model will be used for new persons, whole persons must be held out. With a random division of the rows it can recognize the persons by their features and remember their labels.
+
+```python
+persons, per = 80, 10; label = rng.integers(0, 2, persons); profile = rng.normal(size=(persons, 6)); g = np.repeat(np.arange(persons), per)
+X = profile[g] + 0.3 * rng.normal(size=(persons * per, 6)); y = label[g]                                 # the profile has nothing to do with the label
+for name, cv in (("rows divided at random", KFold(5, shuffle=True, random_state=0)), ("whole persons held out", GroupKFold(5))):
+    print(f"{name:<24} accuracy {cross_val_score(forest, X, y, cv=cv, groups=g if isinstance(cv, GroupKFold) else None).mean():.0%}")
+```
+
+```output
+rows divided at random   accuracy 88%
+whole persons held out   accuracy 48%
+```
+
+
+The first number is not wrong in every case. If the model will later see only the same 80 persons again, the random division asks the right question. The use determines the division, and not the other way round.
+
+## Time
+
+If the model is used for the future, it must be tested on a later period than that of its training. With a random division the neighbours in time of each test case are in the training part. Trends and temporary conditions are then known from both sides.
+
+```python
+n = 2000; t = np.arange(n); level = rng.normal(0, 0.3, n).cumsum(); x = rng.normal(size=n); y = level + x + 0.5 * rng.normal(size=n)
+from sklearn.ensemble import RandomForestRegressor
+reg = RandomForestRegressor(100, min_samples_leaf=3, random_state=0, n_jobs=2); X = np.column_stack([t, x])
+rmse = lambda cv: -cross_val_score(reg, X, y, cv=cv, scoring="neg_root_mean_squared_error").mean()
+print(f"random division: RMSE {rmse(KFold(5, shuffle=True, random_state=0)):.2f};  training always before the test: RMSE {rmse(TimeSeriesSplit(5)):.2f}")
+```
+
+```output
+random division: RMSE 0.79;  training always before the test: RMSE 2.18
+```
+
+
+The feature "time" lets the forest look up the level of the neighbouring days. Such a feature may also be hidden, for example in an ascending number of the customer or in a price index.
+
+A similar leak is caused by targets that cover a period. If the label is "left within 90 days", the labels of neighbouring days overlap. Between training and test a gap of 90 days must be left (Probability & Statistics, Chapter 32).
+
+## Decisions after looking
+
+The last leak happens in the head of the analyst. After each look at the test score something is changed: another feature, another seed, another way of cleaning. Each change that raises the score is kept. After fifty rounds the score is a maximum over fifty trials, and a part of it is luck. Nobody has used the test data in the code, and nevertheless they have been learned from.
+
+The remedy is a part of the data that is opened once at the end, and a record of the number of trials. Chapter 15 computes how large the effect is.
+
+## How to find a leak
+
+Some tests are useful for every project.
+
+- **Shuffled labels.** The labels are permuted at random, and the whole procedure is repeated. The score must fall to the level of chance. This test finds leaks by selection and by copies. It does not find features that contain the answer.
+- **A single feature.** A model with only one feature that is almost as good as the full one demands an explanation.
+- **A more difficult division.** The score is computed with random rows, with groups and with time. Large differences show what the model relies on.
+- **Comparison with experience.** Experts usually know which quality is plausible. A score far above it is a reason for an examination before it is a reason for joy.
+
+```python
+X, y = rng.normal(size=(100, 2000)), np.repeat([0, 1], 50); X[:, 0] += 1.0 * y; cv = StratifiedKFold(5, shuffle=True, random_state=0)
+def leaky(X, y): return cross_val_score(LogisticRegression(), SelectKBest(f_classif, k=10).fit_transform(X, y), y, cv=cv).mean()
+def honest(X, y): return cross_val_score(make_pipeline(SelectKBest(f_classif, k=10), LogisticRegression()), X, y, cv=cv).mean()
+for name, f in (("leaky", leaky), ("honest", honest)): print(f"{name:<7} score {f(X, y):.0%}, with shuffled labels {np.mean([f(X, rng.permutation(y)) for _ in range(10)]):.0%}")
+```
+
+```output
+leaky   score 77%, with shuffled labels 80%
+honest  score 55%, with shuffled labels 52%
+```
+
+
+The leaky procedure is as good with shuffled labels as with the real ones. This alone proves that its score says nothing.
+
+**Example 1.** A model predicts from X-ray pictures whether a patient has pneumonia, with an AUC of 0.93. In a second hospital the AUC is 0.70. The pictures of the first hospital came from two devices, and one of them stood in the ward for severe cases. The model had learned to recognize the device. A division by device instead of by picture would have shown the weakness before the publication. Since then the group holds out whole hospitals in every evaluation.
+
+## Summary
+
+A leak is information about the test cases that reaches the model. Steps that use the label must be repeated inside each fold, and copies must be kept together. The division follows the later use: whole groups for new groups and later periods for the future.
+
+Repeated decisions with the same test data are a leak as well. Shuffled labels, single features and more difficult divisions uncover many errors. A surprisingly good score should first be treated as a suspicion.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.linear_model import RidgeClassifier
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+
+rng = np.random.default_rng(0); n = 200; y = np.repeat([0, 1], n // 2); cv = StratifiedKFold(5, shuffle=True, random_state=0)
+city = rng.integers(0, 60, n)                                          # a category without any meaning
+for name in ("target encoding with all rows", "with the other rows only", "inside the folds"):
+    if name == "inside the folds":
+        s = []
+        for a, b in cv.split(city, y): m = np.array([(y[a][city[a] == c].sum() + 1) / (np.sum(city[a] == c) + 2) for c in range(60)]); s.append(RidgeClassifier().fit(m[city[a], None], y[a]).score(m[city[b], None], y[b]))
+        print(f"{name:<31} accuracy {np.mean(s):.0%}"); continue
+    own = np.ones(n) if "other" in name else np.zeros(n); sums, cnt = np.bincount(city, y, 60), np.bincount(city, minlength=60)
+    x = (sums[city] - own * y + 1) / (cnt[city] - own + 2); print(f"{name:<31} accuracy {cross_val_score(RidgeClassifier(), x[:, None], y, cv=cv).mean():.0%}")
+```
+
+```output
+target encoding with all rows   accuracy 70%
+with the other rows only        accuracy 48%
+inside the folds                accuracy 48%
+```
+
+
+The second variant leaves out the own label of each row. Plot its encoded value against the label for one city. Which new, backward relation between the two do you see, and what could a flexible model do with it?
+
+## Exercise
+
+### 1. Which division?
+
+Name a suitable division for each case: recognition of bird songs by recordings from 40 places, for new places; prediction of the sales of the next month; letters recognized on forms, for the same 500 writers; defects of machines with several measurements per machine, for new machines in the next year.
+
+<details>
+<summary>Solution</summary>
+
+Whole places; later months; random rows within writers, as the same writers occur again; whole machines and a later period together, that is, other machines in a later time.
+</details>
+
+### 2. The size of the illusion
+
+Of $m$ independent noise features the best of $n$ cases is selected with all data. The largest absolute correlation is about $\sqrt{2\ln(2m)/n}$. Compute it for $n = 100$ and $m = 10$, $1{,}000$ and $100{,}000$.
+
+<details>
+<summary>Solution</summary>
+
+$\sqrt{2\ln 20/100} = 0.24$, $\sqrt{2\ln 2000/100} = 0.39$ and $\sqrt{2\ln 200000/100} = 0.49$. With many features a strong correlation appears without any reason.
+</details>
+
+### 3. A search for near copies
+
+Write a function that returns for each test row the distance to the nearest training row, divided by the typical nearest distance within the training data. Insert 20 slightly changed copies into test data and find them.
+
+```
+d_test = cKDTree(train).query(test)[0]
+d_train = cKDTree(train).query(train, k=2)[0][:, 1]
+ratio = ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from scipy.spatial import cKDTree
+
+rng = np.random.default_rng(0); train, test = rng.normal(size=(2000, 10)), rng.normal(size=(500, 10)); test[:20] = train[rng.choice(2000, 20, replace=False)] + 0.02 * rng.normal(size=(20, 10))
+tree = cKDTree(train); ratio = tree.query(test)[0] / np.median(tree.query(train, k=2)[0][:, 1])
+print("rows with a ratio below 0.3:", np.flatnonzero(ratio < 0.3).tolist()); print("smallest ratio of the others:", round(float(ratio[20:].min()), 2))
+```
+
+```output
+rows with a ratio below 0.3: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+smallest ratio of the others: 0.54
+```
+
+</details>
+
+### 4. Scaling outside the folds
+
+Estimate by simulation how much the accuracy changes if the standardization of the features is computed with all data instead of the training part, for 50 cases and 10 features. Why is the effect so small?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+rng = np.random.default_rng(0); d = []
+for _ in range(100):
+    y = np.repeat([0, 1], 25); X = rng.normal(size=(50, 10)) * np.arange(1, 11); X[:, 0] += y; cv = StratifiedKFold(5)
+    d.append(cross_val_score(LogisticRegression(), StandardScaler().fit_transform(X), y, cv=cv).mean() - cross_val_score(make_pipeline(StandardScaler(), LogisticRegression()), X, y, cv=cv).mean())
+print(f"mean difference {np.mean(d):+.4f} ± {np.std(d) / 10:.4f}")
+```
+
+```output
+mean difference -0.0004 ± 0.0009
+```
+
+
+The scaling uses no labels, and the mean and the standard deviation of a feature depend hardly on ten additional cases.
+</details>
+
+## References
+
+1. C. Ambroise and G. J. McLachlan, "Selection bias in gene extraction on the basis of microarray gene-expression data", *Proceedings of the National Academy of Sciences* 99 (2002), 6562–6566, [doi:10.1073/pnas.102102699](https://doi.org/10.1073/pnas.102102699). The classical demonstration. Free.
+2. S. Kaufman, S. Rosset, C. Perlich and O. Stitelman, "Leakage in data mining: formulation, detection, and avoidance", *ACM Transactions on Knowledge Discovery from Data* 6 (2012), [doi:10.1145/2382577.2382579](https://doi.org/10.1145/2382577.2382579). A definition and many cases from practice.
+3. scikit-learn, [Common pitfalls and recommended practices](https://scikit-learn.org/stable/common_pitfalls.html). Leaks and how pipelines avoid them. Free.

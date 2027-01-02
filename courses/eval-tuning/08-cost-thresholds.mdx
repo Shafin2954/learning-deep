@@ -1,0 +1,238 @@
+---
+course: eval-tuning
+chapter: 08-cost-thresholds
+title: "Thresholds From Costs"
+order: 8
+---
+
+## From a probability to a decision
+
+A model says that a machine will fail within the next month with a probability of 12%. Should it be serviced? The probability alone does not answer the question. If a service costs 200 euros and a failure 5,000, the expected damage without service is $0.12 \cdot 5000 = 600$ euros, and the service is worthwhile. For a cheap fan whose failure costs 300 euros it is not.
+
+The threshold 0.5, which libraries use by default, is correct only if both errors cost the same. This chapter derives the right threshold from the costs.
+
+## The expected cost
+
+A decision is either "act" or "do nothing", and the case is either positive or negative. This gives four costs, one for each field of the confusion matrix, $C_{TP}, C_{FP}, C_{FN}, C_{TN}$. For a case with the probability $p$ of being positive the expected costs of the two decisions are
+
+$$
+\begin{aligned}
+\text{act:} \quad & p\,C_{TP} + (1 - p)\,C_{FP},\\
+\text{do nothing:} \quad & p\,C_{FN} + (1 - p)\,C_{TN} .
+\end{aligned} \tag{1}
+$$
+
+We should act if the first is smaller. Solving the inequality for $p$ gives the threshold
+
+$$
+p^* = \frac{C_{FP} - C_{TN}}{(C_{FP} - C_{TN}) + (C_{FN} - C_{TP})} . \tag{2}
+$$
+
+The numerator is the harm of an unnecessary action, compared with doing nothing in a negative case. The second part of the denominator is the harm of an omitted action in a positive case. Only the ratio of both matters [1]. If an omission is $r$ times as harmful as a false alarm, the threshold is $1/(1 + r)$. For $r = 1$ it is 0.5, for $r = 9$ it is 0.1, and for $r = 99$ it is 0.01.
+
+For the machine the service costs 200 euros in both cases, and we assume that it prevents the failure. Then $C_{TP} = C_{FP} = 200$, $C_{FN} = 5000$, $C_{TN} = 0$ and $p^* = 200/(200 + 4800) = 4\%$.
+
+![Expected costs of both decisions as functions of the probability](/figures/eval-tuning/expected-cost-lines.png)
+*Figure 1. Expected costs of the two decisions for the machine. The lines cross at the threshold of 4%. For higher probabilities the service is cheaper.*
+
+```python
+import numpy as np
+
+def threshold(c_tp, c_fp, c_fn, c_tn): return (c_fp - c_tn) / ((c_fp - c_tn) + (c_fn - c_tp))
+
+print(f"machine: {threshold(200, 200, 5000, 0):.3f};  fan: {threshold(200, 200, 300, 0):.3f};  equal errors: {threshold(0, 1, 1, 0):.2f}")
+```
+
+```output
+machine: 0.040;  fan: 0.667;  equal errors: 0.50
+```
+
+
+## Checking with data
+
+The formula assumes that the probabilities are correct. On test data one can compute the costs for each threshold directly and look for the minimum. Both ways should lead to about the same point.
+
+```python
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(0)
+def data(n): X = rng.normal(size=(n, 4)); q = 1 / (1 + np.exp(-(X @ [1.2, -0.8, 0.5, 0.0] - 2.8))); return X, (rng.random(n) < q).astype(int)
+(Xa, ya), (Xb, yb) = data(4000), data(20000); p = LogisticRegression().fit(Xa, ya).predict_proba(Xb)[:, 1]
+
+def cost(y, act, c_tp=200, c_fp=200, c_fn=5000, c_tn=0):
+    return np.mean(np.where(y == 1, np.where(act, c_tp, c_fn), np.where(act, c_fp, c_tn)))
+
+grid = np.linspace(0.005, 0.6, 120); curve = [cost(yb, p >= t) for t in grid]
+print(f"base rate {yb.mean():.1%}; cost per machine: never act {cost(yb, p > 2):.0f}, always act {cost(yb, p >= 0):.0f}, threshold 0.5 {cost(yb, p >= 0.5):.0f}, threshold 0.04 {cost(yb, p >= 0.04):.0f}")
+print(f"lowest cost on the test data {min(curve):.0f} at the threshold {grid[np.argmin(curve)]:.3f}")
+```
+
+```output
+base rate 11.8%; cost per machine: never act 589, always act 200, threshold 0.5 480, threshold 0.04 158
+lowest cost on the test data 158 at the threshold 0.040
+```
+
+
+The usual threshold 0.5 is much worse than servicing every machine. With the right threshold the model saves money compared with both simple strategies. Such a comparison belongs in every report, since a model that does not beat "always" and "never" is useless, whatever its AUC.
+
+The curve of the costs is flat near its minimum. Small errors in the estimates of the costs do little harm. If the ratio of the costs is known only up to a factor of two, the decision is often already good enough.
+
+## When the probabilities are wrong
+
+If the model is not calibrated, formula (2) leads to a wrong decision. There are two ways out. Either the probabilities are corrected first (Chapter 10), or the threshold is determined by the curve of the costs on validation data. In the second case the threshold is a fitted parameter, and its costs on the same data are too optimistic. It must be tested on further data.
+
+```python
+bad = p**2 / (p**2 + (1 - p)**2)                                        # the same order, exaggerated probabilities
+half = np.arange(len(yb)) % 2 == 0; fine = np.geomspace(0.0002, 0.6, 200)
+c = [cost(yb[half], bad[half] >= t) for t in fine]; t = fine[np.argmin(c)]
+print(f"exaggerated probabilities: threshold from the formula {cost(yb[~half], bad[~half] >= 0.04):.0f}, threshold found on validation data ({t:.4f}) {cost(yb[~half], bad[~half] >= t):.0f}")
+```
+
+```output
+exaggerated probabilities: threshold from the formula 254, threshold found on validation data (0.0025) 165
+```
+
+
+The first way is more flexible. With calibrated probabilities the threshold can be changed immediately when the prices change. A threshold found by a search belongs to one table of costs and must be searched again.
+
+## Costs that differ from case to case
+
+The damage is rarely the same for all cases. A fraud of 30 euros is not worth the same effort as one of 30,000. Formula (2) then gives each case its own threshold. If the examination of a payment costs 15 euros and a fraud costs the amount $a$, examining is worthwhile for $p\,a > 15$. The decision is made by the expected loss $p \cdot a$ and not by the probability.
+
+```python
+n = 50000; amount = rng.lognormal(4, 1.2, n); q = 1 / (1 + np.exp(-(rng.normal(size=n) * 1.5 - 5))); fraud = rng.random(n) < q
+def total(examine): return 15 * examine.sum() + amount[fraud & ~examine].sum()
+best = min((total(q > t), t) for t in np.linspace(0.005, 0.9, 180))
+print(f"examine nothing {total(np.zeros(n, bool)):.0f};  best single threshold ({best[1]:.3f}) {best[0]:.0f};  rule p * amount > 15: {total(q * amount > 15):.0f}")
+print(f"examined payments: {np.sum(q > best[1])} with the single threshold, {np.sum(q * amount > 15)} with the rule")
+```
+
+```output
+examine nothing 92432;  best single threshold (0.220) 87322;  rule p * amount > 15: 72065
+examined payments: 326 with the single threshold, 1147 with the rule
+```
+
+
+The individual rule examines fewer payments with a low amount and more with a high one. It uses a second column of the data, the amount, that a single threshold ignores.
+
+## The benefit of a model
+
+In medicine the **decision curve** has become common [2]. The threshold $t$ is interpreted as the exchange rate between the two errors. Whoever acts at a probability of 10% accepts nine unnecessary treatments for one necessary one. The **net benefit** is
+
+$$
+\frac{TP}n - \frac{FP}n\cdot\frac{t}{1 - t} . \tag{3}
+$$
+
+It is drawn for a range of thresholds, together with the strategies "treat all" and "treat none". The curve shows for which opinions about the exchange rate the model is useful. This is helpful if different users weigh the errors differently, as patients do.
+
+## Where the costs come from
+
+The numbers in (1) are estimates and should be obtained from those who bear the costs. Three questions help.
+
+- *What happens after an alarm?* If nobody has time to examine it, the action has no effect, and $C_{TP}$ equals $C_{FN}$.
+- *How often does the action succeed?* If the service prevents only 70% of the failures, $C_{TP} = 200 + 0.3 \cdot 5000$.
+- *Which consequences are missing?* Annoyed customers, lost trust and additional work are costs, even if they do not appear in an invoice.
+
+Consequences for people cannot always be expressed in money. In this case a requirement is stated, such as a minimum recall, which is the topic of the next chapter.
+
+**Example 1.** An online shop blocks orders that are probably fraudulent. The first table of costs contains only the loss by fraud and the wage for the examination, and the threshold is 8%. After three months the number of regular customers has fallen. An interview shows that blocked honest customers often never return. With 60 euros for a lost customer the cost of a false alarm rises from 4 to 64 euros, and the threshold from 8% to 58%. The model was not changed at all.
+
+## Summary
+
+The best decision compares the expected costs of acting and of doing nothing. From this follows a threshold that depends only on the ratio of the harms of both errors. The default of 0.5 is rarely right.
+
+The formula needs calibrated probabilities. Without them the threshold is searched on validation data. If the costs differ between cases, each case has its own threshold. The strategies "always" and "never" are the benchmark for every model.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); n = 100000; z = rng.normal(size=n); p = 1 / (1 + np.exp(-(1.5 * z - 2.2))); y = rng.random(n) < p
+print("ratio   threshold   costs: never  always  with the formula  with half and double the threshold")
+for r in (1, 3, 10, 30, 100):
+    c = lambda t: np.mean(np.where(y, np.where(p >= t, 0, r), np.where(p >= t, 1, 0))); t = 1 / (1 + r)
+    print(f"{r:>5} {t:>11.3f} {c(2):>13.3f} {c(0):>7.3f} {c(t):>17.3f} {c(t / 2):>14.3f} {c(min(2 * t, 1)):>7.3f}")
+```
+
+```output
+ratio   threshold   costs: never  always  with the formula  with half and double the threshold
+    1       0.500         0.167   0.833             0.146          0.193   0.167
+    3       0.250         0.501   0.833             0.322          0.378   0.388
+   10       0.091         1.671   0.833             0.561          0.618   0.657
+   30       0.032         5.012   0.833             0.730          0.761   0.804
+  100       0.010        16.706   0.833             0.805          0.822   0.852
+```
+
+
+For which ratios is the model worth the most compared with the better of the two simple strategies? How sensitive are the costs to a wrong threshold?
+
+## Exercise
+
+### 1. By hand
+
+A vaccination costs 20 euros and prevents the illness reliably. The illness costs 400 euros. From which risk on is the vaccination worthwhile?
+
+<details>
+<summary>Solution</summary>
+
+$p^* = 20/400 = 5\%$. In the form (2): $20/(20 + 380)$.
+</details>
+
+### 2. An action that helps only partly
+
+A phone call costs 5 euros and keeps 30% of the customers who would otherwise leave. A lost customer costs 200 euros. Compute the threshold.
+
+<details>
+<summary>Solution</summary>
+
+$C_{TP} = 5 + 0.7 \cdot 200 = 145$, $C_{FP} = 5$, $C_{FN} = 200$, $C_{TN} = 0$. $p^* = 5/(5 + 55) \approx 8.3\%$. The direct consideration gives the same: $0.3 \cdot 200 \cdot p > 5$.
+</details>
+
+### 3. The curve of the net benefit
+
+Write a function for (3) and compare a model with the strategies "all" and "none" for the thresholds 5, 10, 20 and 40%.
+
+```
+def net_benefit(y, act, t):
+    return np.mean(act & y) - np.mean(act & ~y) * ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def net_benefit(y, act, t): return np.mean(act & y) - np.mean(act & ~y) * t / (1 - t)
+
+rng = np.random.default_rng(0); n = 50000; p = 1 / (1 + np.exp(-(1.3 * rng.normal(size=n) - 1.8))); y = rng.random(n) < p
+for t in (0.05, 0.1, 0.2, 0.4): print(f"threshold {t:.0%}: model {net_benefit(y, p >= t, t):.3f}, all {net_benefit(y, np.ones(n, bool), t):.3f}, none 0")
+```
+
+```output
+threshold 5%: model 0.164, all 0.160, none 0
+threshold 10%: model 0.133, all 0.113, none 0
+threshold 20%: model 0.089, all 0.002, none 0
+threshold 40%: model 0.036, all -0.330, none 0
+```
+
+
+At 5% the model is hardly better than treating everybody, and for high thresholds it is better than nobody.
+</details>
+
+### 4. More than two actions
+
+A machine can be left alone, inspected for 50 euros, or overhauled for 400. An inspection prevents 60% of the failures, an overhaul 95%, and a failure costs 5,000. For which probabilities is each action the best?
+
+<details>
+<summary>Solution</summary>
+
+The expected costs are $5000p$, $50 + 2000p$ and $400 + 250p$. The first two are equal at $p = 50/3000 = 1.7\%$, and the last two at $p = 350/1750 = 20\%$. Below 1.7% the machine is left alone, between 1.7 and 20% it is inspected, and above that it is overhauled. With several actions one computes the expected cost of each and takes the smallest.
+</details>
+
+## References
+
+1. C. Elkan, "The foundations of cost-sensitive learning", *International Joint Conference on Artificial Intelligence* (2001), [free PDF](https://cseweb.ucsd.edu/~elkan/rescale.pdf). The derivation of (2) and the consequences for training.
+2. A. J. Vickers and E. B. Elkin, "Decision curve analysis: a novel method for evaluating prediction models", *Medical Decision Making* 26 (2006), 565–574, [doi:10.1177/0272989X06295361](https://doi.org/10.1177/0272989X06295361). The net benefit.
+3. scikit-learn, [Tuning the decision threshold for class prediction](https://scikit-learn.org/stable/modules/classification_threshold.html). The tools of the library for a threshold by cross-validation. Free.
