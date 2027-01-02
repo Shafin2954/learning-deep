@@ -1,0 +1,340 @@
+---
+course: competition-ml
+chapter: 02-understanding-the-metric
+title: "Understanding the Measure"
+order: 2
+---
+
+## The measure is part of the task
+
+Two competitions use the same house prices. One is scored by the mean absolute error and the other by the squared error of the
+logarithms. The best submissions differ. In the first a few villas cost a lot of points, and in the second a mistake of 20% costs
+the same for a hut and for a villa.
+
+The measure decides what a good prediction is. Therefore it is studied before the data. Four questions are enough for the
+beginning. Which value is best if nothing is known? Does it depend on the order only, or also on the size of the predictions?
+Which cases carry the weight? And can a model optimize it directly?
+
+## The best constant
+
+For each measure there is a constant that is best when nothing else is known. It reveals what the measure wants. The mean minimizes
+the squared error, and the median the absolute error. For the error of the logarithms it is the mean of $\log(1 + y)$, transformed
+back (Evaluation & Tuning, Chapter 5).
+
+The constant can be found by trying, without any theory. This works for every measure, also for an unusual one that the organizers
+have invented.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+price = rng.lognormal(mean=5, sigma=0.8, size=20000)
+
+def mae(y, p):
+    return np.mean(np.abs(y - p))
+
+def rmse(y, p):
+    return np.sqrt(np.mean((y - p) ** 2))
+
+def rmsle(y, p):
+    return np.sqrt(np.mean((np.log1p(y) - np.log1p(p)) ** 2))
+
+def mape(y, p):
+    return np.mean(np.abs(y - p) / y)
+
+grid = np.arange(20, 400, 1.0)
+print(f"mean {price.mean():.0f}, median {np.median(price):.0f}")
+for metric in (rmse, mae, rmsle, mape):
+    values = [metric(price, c) for c in grid]
+    print(
+        f"{metric.__name__:<6} best constant "
+        f"{grid[np.argmin(values)]:.0f}"
+    )
+```
+
+```output
+mean 204, median 148
+rmse   best constant 204
+mae    best constant 148
+rmsle  best constant 149
+mape   best constant 79
+```
+
+
+The best constants lie far apart. Under the mean absolute percentage error it is about half of the median, since an
+overestimate of a cheap object is punished severely. A model that was trained for the squared error predicts the mean and is
+systematically too high for three of these four measures.
+
+## Order or size
+
+Some measures look only at the order of the predictions. For the ROC-AUC the values 0.1, 0.2, 0.3 are as good as 0.01, 0.5, 0.99.
+Calibration has no influence, and predictions of different models may be combined by their ranks (Chapter 20). Other measures such as
+the log loss look at the size. A single wrong prediction with high certainty can spoil the whole score.
+
+A simple experiment answers the question for any measure. The predictions are transformed by an increasing function, and the
+score is computed again.
+
+```python
+from sklearn.metrics import (
+    average_precision_score,
+    brier_score_loss,
+)
+from sklearn.metrics import f1_score, log_loss, roc_auc_score
+
+n = 20000
+z = rng.normal(-1.5, 1.5, n)
+p = 1 / (1 + np.exp(-z))
+y = (rng.random(n) < p).astype(int)
+
+metrics = {
+    "ROC-AUC": roc_auc_score,
+    "average precision": average_precision_score,
+    "log loss": log_loss,
+    "Brier score": brier_score_loss,
+    "F1 at 0.5": lambda y, p: f1_score(y, p > 0.5),
+}
+print(f"{'':<18} original    squared")
+for name, metric in metrics.items():
+    print(
+        f"{name:<18} {metric(y, p):>8.4f} "
+        f"{metric(y, p**2):>10.4f}"
+    )
+```
+
+```output
+                   original    squared
+ROC-AUC              0.8219     0.8219
+average precision    0.6326     0.6326
+log loss             0.4284     0.5584
+Brier score          0.1380     0.1635
+F1 at 0.5            0.5213     0.2985
+```
+
+
+The first two do not change, and the others do. For a measure of the second kind the predictions must be calibrated at the end, and
+for a measure with hard decisions the threshold must be chosen (Chapter 24).
+
+## Where the weight lies
+
+In most measures some cases count more than others. For the squared error these are the cases with the largest errors. For an average
+over groups they are the members of small groups. For the average precision only the top of the list matters.
+
+The weight of each case is computed from the contributions to the score. We sort the cases by their contribution and ask which share
+of the total the largest 1% have.
+
+```python
+pred = np.median(price) * np.exp(
+    0.5 * rng.normal(size=price.size)
+)
+shares = {
+    "squared error": (price - pred) ** 2,
+    "absolute error": np.abs(price - pred),
+    "squared log error": (np.log1p(price) - np.log1p(pred))
+    ** 2,
+}
+for name, loss in shares.items():
+    top = np.sort(loss)[::-1][: len(loss) // 100]
+    print(
+        f"{name:<18} the worst 1% cause "
+        f"{top.sum() / loss.sum():.0%}"
+    )
+```
+
+```output
+squared error      the worst 1% cause 29%
+absolute error     the worst 1% cause 8%
+squared log error  the worst 1% cause 9%
+```
+
+
+![Share of the total error against the share of cases](/figures/competition-ml/loss-concentration.png)
+*Figure 1. Cases sorted by their error, and the share of the total error that they cause. Under the squared error a few per cent
+of the cases decide the score. (Simulated data.)*
+
+With the squared error one per cent of the objects causes almost a third of the score. Progress must come from these expensive
+objects, and the score on a small public part depends on how many of them it contains.
+
+## Training for the measure
+
+The best case is a loss function in the training that agrees with the measure. Boosting libraries offer losses for the squared
+error, the absolute error, quantiles, Poisson counts and the log loss. Where no suitable loss exists, a transformation of the target
+often helps. If $\log(1 + y)$ is predicted with the squared error, the RMSLE is optimized exactly.
+
+```python
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+X = rng.normal(size=(12000, 4))
+size = np.exp(4 + 0.5 * X[:, 0] + 0.3 * X[:, 1] * X[:, 2])
+target = size * rng.lognormal(0, 0.6, 12000)
+tr, te = slice(0, 8000), slice(8000, None)
+
+def fit(loss="squared_error", log=False):
+    t = np.log1p(target[tr]) if log else target[tr]
+    model = HistGradientBoostingRegressor(
+        loss=loss,
+        max_iter=100,
+        learning_rate=0.08,
+        random_state=0,
+    )
+    pred = model.fit(X[tr], t).predict(X[te])
+    return np.expm1(pred) if log else np.maximum(pred, 0)
+
+predictions = {
+    "squared error": fit(),
+    "absolute error": fit("absolute_error"),
+    "squared error of logs": fit(log=True),
+}
+print(f"{'trained with':<22} RMSE    MAE  RMSLE")
+for name, q in predictions.items():
+    t = target[te]
+    print(f"{name:<22} {rmse(t, q):.1f} {mae(t, q):>6.2f}"
+          f" {rmsle(t, q):>6.3f}")
+```
+
+```output
+trained with           RMSE    MAE  RMSLE
+squared error          63.6  37.77  0.629
+absolute error         65.0  35.68  0.603
+squared error of logs  64.2  35.47  0.595
+```
+
+
+Each measure is won by the model that was trained for it, or by a close relative. The choice of the loss often brings more than weeks
+of tuning with the wrong one.
+
+Measures with hard decisions, such as the accuracy or F1, are treated in two steps. The model is trained with the log loss, and the
+decision rule is optimized afterwards.
+
+## Unusual measures
+
+Sponsors sometimes define their own measure, for example a profit with fees or an average over shops with weights. One then writes the
+function exactly as described and compares it with the values in the documentation. After that the experiments of this chapter are made:
+the best constant, the transformation of the predictions, and the concentration of the error.
+
+Special cases must be tested as well. How are missing groups treated? What happens if all predictions are equal? Is a higher value
+better? An error in the own implementation of the measure misleads every later decision.
+
+**Example 1.** A competition for sales forecasts uses the relative error with the actual sales in the denominator and leaves out days
+with zero sales. A participant notices that a constant factor of 0.97 applied to all predictions improves the score. The reason is the
+asymmetry that the program above has shown: overestimates are punished more. Winners of such competitions trained with the logarithm of
+the sales and then multiplied by a factor that they had determined on their validation data.
+
+## Summary
+
+The measure is studied before the data. The best constant shows what it wants, a transformation of the predictions shows whether only
+the order counts, and the contributions of the single cases show where the score is decided.
+
+If possible, a model is trained with the loss that corresponds to the measure, or the target is transformed. Measures with hard
+decisions are optimized in a second step.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+sales = rng.gamma(2, 10, 20000)  # right-skewed sales
+
+# unsold goods are lost
+def profit(y, order, price=5.0, cost=3.0):
+    return np.mean(price * np.minimum(y, order) - cost * order)
+
+orders = np.arange(1, 60)
+values = [profit(sales, q) for q in orders]
+best = orders[int(np.argmax(values))]
+print(f"mean {sales.mean():.1f}, median {np.median(sales):.1f}")
+print(f"best order {best}, profit {max(values):.2f}")
+print(
+    "share of days with fewer sales: "
+    f"{np.mean(sales < best):.2f}"
+)
+```
+
+```output
+mean 20.1, median 16.9
+best order 14, profit 16.15
+share of days with fewer sales: 0.41
+```
+
+
+Change the cost to 1 and to 4.5. Which quantile of the sales is the best order, expressed by the price and the cost?
+
+## Exercise
+
+### 1. Best constants
+
+The target values are 1, 2, 2, 3 and 12. Give the best constant for the squared error, the absolute error and the maximum of the
+absolute errors.
+
+<details>
+<summary>Solution</summary>
+
+The mean 4, the median 2, and the middle between the extremes, 6.5.
+</details>
+
+### 2. Order or size?
+
+Decide for each measure whether an increasing transformation of the predictions changes it: the accuracy at the threshold 0.5, the
+NDCG, the log loss, the Spearman correlation, the quadratic weighted kappa of rounded predictions.
+
+<details>
+<summary>Solution</summary>
+
+Accuracy: yes. NDCG: no. Log loss: yes. Spearman correlation: no. Kappa of rounded predictions: yes.
+</details>
+
+### 3. A factor for the percentage error
+
+Use the predictions of the model that was trained on logarithms and find the factor that minimizes the mean absolute percentage error
+on one half of the test part. Check it on the other half.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+# median predicted well
+center = np.exp(rng.normal(4, 0.5, 8000))
+y = center * rng.lognormal(0, 0.6, 8000)
+a, b = slice(0, 4000), slice(4000, None)
+
+def mape(y, p):
+    return np.mean(np.abs(y - p) / y)
+
+factors = np.arange(0.4, 1.3, 0.02)
+best = min(factors, key=lambda f: mape(y[a], f * center[a]))
+print(f"factor {best:.2f}")
+print(f"other half: {mape(y[b], center[b]):.3f} without,"
+      f" {mape(y[b], best * center[b]):.3f} with the factor")
+```
+
+```output
+factor 0.70
+other half: 0.538 without, 0.449 with the factor
+```
+
+
+The factor is clearly smaller than one, because the measure rewards low predictions.
+</details>
+
+### 4. The weight of a group
+
+A score is the mean of the errors of 50 shops, each computed separately. Three shops have only 20 rows, the others 2,000. Which weight
+does a single row of a small shop have compared with a row of a large one, and what follows for the training?
+
+<details>
+<summary>Solution</summary>
+
+Each shop counts 1/50, so a row of a small shop has $2000/20 = 100$ times the weight. In the training the rows can be weighted by one
+over the size of their shop, usually in a weakened form, since full weights make the model noisy.
+</details>
+
+## References
+
+1. scikit-learn, [Metrics and scoring](https://scikit-learn.org/stable/modules/model_evaluation.html). Definitions of the usual
+   measures and the connection between a measure and its target. Free.
+2. Z. C. Lipton, C. Elkan and B. Narayanaswamy, "Thresholding classifiers to maximize F1 score" (2014),
+   [arXiv:1402.1892](https://arxiv.org/abs/1402.1892). How a measure with hard decisions is optimized. Free.
+3. Kaggle, [Competitions documentation](https://www.kaggle.com/docs/competitions). Free.

@@ -1,0 +1,369 @@
+---
+course: competition-ml
+chapter: 09-importance-weights
+title: "Weights for a Different Test Population"
+order: 9
+---
+
+## A survey with the wrong people
+
+In a survey 70% of the answers come from people above 50, although they are only 40% of the population. Nobody throws the answers away. The younger people receive a larger weight, and the older ones a smaller one,
+until the weighted survey resembles the population.
+
+The same can be done with training data whose features are distributed differently than in the test file. Each training row receives a weight that tells how much more frequent such rows are in the test. This
+chapter derives the weights, computes them from the adversarial model, and shows when they help. Often they do not.
+
+## The weights
+
+Let $p_{\text{tr}}(x)$ and $p_{\text{te}}(x)$ be the densities of the features in the two files, and let the relation between $x$ and $y$ be the same in both. The expected loss in the test population can then be written as an
+expectation over the training population,
+
+$$
+\mathbb{E}_{\text{te}}[L(y, f(x))] = \mathbb{E}_{\text{tr}}\bigl[w(x)\,L(y, f(x))\bigr], \qquad w(x) = \frac{p_{\text{te}}(x)}{p_{\text{tr}}(x)} . \tag{1}
+$$
+
+The formula follows by multiplying and dividing by $p_{\text{tr}}(x)$ under the integral. Shimodaira examined the estimation with such weights [1].
+
+The densities themselves are not needed. Let $g(x)$ be the probability of the adversarial model that a row belongs to the test file. By Bayes' rule
+
+$$
+w(x) = \frac{n_{\text{tr}}}{n_{\text{te}}}\cdot\frac{g(x)}{1 - g(x)} . \tag{2}
+$$
+
+The constant factor is unimportant for the training. A row that looks typical for the test file has $g$ near 1 and a large weight.
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(0)
+n = 4000
+x_train = rng.normal(0.0, 1.0, n)
+x_test = rng.normal(1.2, 0.8, n)
+origin = np.repeat([0, 1], n)
+x = np.r_[x_train, x_test]
+Z = np.column_stack([x, x**2])
+g = (
+    LogisticRegression()
+    .fit(Z, origin)
+    .predict_proba(Z[:n])[:, 1]
+)
+w = g / (1 - g)
+
+print(
+    f"mean: training {x_train.mean():.2f}, test "
+    f"{x_test.mean():.2f}, weighted "
+    f"{np.average(x_train, weights=w):.2f}"
+)
+spread = np.sqrt(np.cov(x_train, aweights=w))
+print(f"standard deviation: training {x_train.std():.2f},"
+      f" test {x_test.std():.2f}, weighted {spread:.2f}")
+```
+
+```output
+mean: training -0.02, test 1.21, weighted 1.21
+standard deviation: training 1.00, test 0.81, weighted 0.79
+```
+
+
+The weighted training data have practically the mean and the scatter of the test data.
+
+## When weights help
+
+Weights change the result of the training only if the model cannot describe the truth everywhere. A straight line fitted to a curved relation must choose where it fits well. Without weights it fits where the
+training data lie, and with weights where the test data lie. A flexible model describes both regions and gains nothing.
+
+```python
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import LinearRegression
+
+def truth(x):
+    return np.sin(1.5 * x) + 0.3 * x
+
+def experiment(n, seed):
+    r = np.random.default_rng(seed)
+    a, b = r.normal(0, 1, n), r.normal(1.2, 0.8, 5000)
+    y = truth(a) + 0.3 * r.normal(size=n)
+    log_ratio = -0.5 * ((a - 1.2) / 0.8) ** 2 + 0.5 * a**2
+    weight = np.exp(log_ratio)
+    out = []
+    for m in (
+        LinearRegression(),
+        HistGradientBoostingRegressor(
+            max_iter=60, max_leaf_nodes=6, random_state=0
+        ),
+    ):
+        for ww in (None, weight):
+            m.fit(a[:, None], y, sample_weight=ww)
+            out.append(
+                np.mean((m.predict(b[:, None]) - truth(b)) ** 2)
+            )
+    return out
+
+print("rows   line: plain weighted   boosting: plain weighted")
+for n in (100, 400, 3000):
+    e = np.mean([experiment(n, s) for s in range(20)], axis=0)
+    print(
+        f"{n:>4} {e[0]:>12.3f} {e[1]:>8.3f} {e[2]:>17.3f} "
+        f"{e[3]:>8.3f}"
+    )
+```
+
+```output
+rows   line: plain weighted   boosting: plain weighted
+ 100        0.638    0.362             0.136    0.130
+ 400        0.586    0.297             0.058    0.055
+3000        0.575    0.283             0.005    0.005
+```
+
+
+![Linear fit with and without weights](/figures/competition-ml/weighted-fit.png)
+*Figure 1. A line fitted to a curved relation. Without weights it follows the region of the training data. With weights it follows the region of the test data, and it is wrong in the rest.
+(Simulated data.)*
+
+For the line the weights almost halve the error at every size. For boosting they bring next to nothing, although the same information was used.
+
+## The price of the weights
+
+Weights reduce the effective number of rows. If a few rows receive most of the weight, the estimate rests on them alone. The loss is measured by the **effective sample size**
+
+$$
+n_{\text{eff}} = \frac{\bigl(\sum_i w_i\bigr)^2}{\sum_i w_i^2} . \tag{3}
+$$
+
+With equal weights it equals $n$. If one row has all the weight, it is 1.
+
+```python
+def effective(w):
+    return w.sum() ** 2 / np.sum(w**2)
+
+print(
+    "shift   effective share of the rows   largest "
+    "weight / mean"
+)
+for shift in (0.2, 0.5, 1.0, 2.0):
+    a = rng.normal(0, 1, 10000)
+    w = np.exp(shift * a - shift**2 / 2)  # exact density ratio
+    print(
+        f"{shift:>5} {effective(w) / 10000:>18.0%} "
+        f"{w.max() / w.mean():>25.0f}"
+    )
+```
+
+```output
+shift   effective share of the rows   largest weight / mean
+  0.2                96%                         2
+  0.5                78%                         6
+  1.0                32%                        68
+  2.0                 2%                       453
+```
+
+
+For a shift by one standard deviation about a third of the rows remains in effect, and for two standard deviations only 2%. With many features the weights become even more unequal, because small
+differences in every column multiply.
+
+Two remedies limit the damage. The weights are cut off at a maximum, for instance at five times the mean. Or they are weakened by a power, $w^\alpha$ with $\alpha$ between 0 and 1. Both are compromises between the bias of the plain training
+and the variance of the full weights.
+
+```python
+def weighted_line(alpha, cap, n, seeds=200):
+    err = []
+    for s in range(seeds):
+        r = np.random.default_rng(s)
+        a, b = r.normal(0, 1, n), r.normal(1.8, 0.6, 3000)
+        y = truth(a) + 0.5 * r.normal(size=n)
+        w = (
+            np.exp(-0.5 * ((a - 1.8) / 0.6) ** 2 + 0.5 * a**2)
+            ** alpha
+        )
+        w = np.minimum(w, cap * w.mean())
+        m = LinearRegression().fit(
+            a[:, None], y, sample_weight=w
+        )
+        err.append(
+            np.mean((m.predict(b[:, None]) - truth(b)) ** 2)
+        )
+    return np.mean(err)
+
+print("power   cut at   error: 12 rows   200 rows")
+for alpha, cap in (
+    (0, 99),
+    (0.3, 99),
+    (0.6, 99),
+    (1, 99),
+    (1, 5),
+):
+    errors = [weighted_line(alpha, cap, n) for n in (12, 200)]
+    print(
+        f"{alpha:>5} {cap:>8} {errors[0]:>13.2f} "
+        f"{errors[1]:>10.2f}"
+    )
+```
+
+```output
+power   cut at   error: 12 rows   200 rows
+    0       99          1.94       1.16
+  0.3       99          2.02       0.57
+  0.6       99          1.78       0.19
+    1       99          1.83       0.10
+    1        5          1.80       0.12
+```
+
+With 200 rows the full weights are best, because the error of the line outside of its region is the main problem. With 12 rows no variant stands out. What the weights gain in bias is lost again, since the fit then rests on two or three rows.
+
+
+## Weights for the evaluation
+
+Weights can also be used for the score of the validation instead of the training. The error of each validation row is multiplied by its weight, and the weighted mean estimates the error in the test population. This use is
+often more valuable than the first, because it corrects the decisions between models.
+
+```python
+r = np.random.default_rng(5)
+a, b = r.normal(0, 1, 3000), r.normal(1.2, 0.8, 20000)
+y = truth(a) + 0.3 * r.normal(size=3000)
+w = np.exp(-0.5 * ((a - 1.2) / 0.8) ** 2 + 0.5 * a**2)
+fit, val = slice(0, 1500), slice(1500, None)
+print("degree   plain validation   weighted validation   test")
+for degree in (1, 2, 3, 5):
+    c = np.polyfit(a[fit], y[fit], degree)
+    loss = (np.polyval(c, a[val]) - y[val]) ** 2
+    test = np.mean((np.polyval(c, b) - truth(b)) ** 2) + 0.09
+    print(
+        f"{degree:>6} {loss.mean():>14.3f} "
+        f"{np.average(loss, weights=w[val]):>20.3f} "
+        f"{test:>13.3f}"
+    )
+```
+
+```output
+degree   plain validation   weighted validation   test
+     1          0.361                0.738         0.720
+     2          0.362                0.803         0.781
+     3          0.141                0.235         0.299
+     5          0.097                0.096         0.134
+```
+
+
+The plain validation underestimates the error of the simple models by half. The weighted one is much closer to the error on the test rows, although it is noisier.
+
+## A different share of classes
+
+Formula (1) concerns a change of the features. Sometimes the share of the positive cases changes, and the features of each class stay the same. Then the weights depend on the class only, and the predictions can be corrected
+after the training, as described in Evaluation & Tuning, Chapter 11. In competitions the share of positive cases in the public part can often be estimated: a constant submission under the log loss reveals it.
+
+**Example 1.** In a competition about product reviews the test file contains 60% short texts, and the training file 30%. The participants try weights from an adversarial model. The effective sample size is 41%, and the
+score of the boosting model becomes worse by 0.002. They use the weights for the validation instead. The weighted score prefers a model with other text features, which was third before, and this model is the best one on the
+private part.
+
+## Summary
+
+If the features are distributed differently in the test file and the relation to the target has not changed, weights make the training data resemble the test data. They follow from the
+probabilities of the adversarial model.
+
+Weights help models that are too simple for the truth. Flexible models gain little and lose through the smaller effective sample size. Cut or weakened weights are a compromise. For the evaluation weights are often more useful than for the
+training.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+print(
+    "features   effective share of 10,000 rows (shift "
+    "0.3 in each)"
+)
+for d in (1, 5, 20, 50):
+    X = rng.normal(size=(10000, d))
+    log_w = 0.3 * X.sum(axis=1)
+    w = np.exp(log_w - log_w.max())
+    share = w.sum() ** 2 / np.sum(w**2) / 10000
+    print(f"{d:>8} {share:>16.1%}")
+```
+
+```output
+features   effective share of 10,000 rows (shift 0.3 in each)
+       1            91.5%
+       5            63.6%
+      20            12.1%
+      50             1.0%
+```
+
+
+A shift of 0.3 standard deviations in a single column is harmless. What does the table say about tables with fifty shifted columns?
+
+## Exercise
+
+### 1. Weight by hand
+
+A training file has 8,000 rows and a test file 2,000. The adversarial model gives a training row $g = 0.5$. Compute its weight by formula (2) and explain the result.
+
+<details>
+<summary>Solution</summary>
+
+$w = (8000/2000) \cdot 0.5/0.5 = 4$. With four times as many training rows an average row would have $g = 0.2$. The value 0.5 shows that such rows are four times as frequent in the test file.
+</details>
+
+### 2. Effective size
+
+Compute the effective sample size of the weights 1, 1, 1, 1 and 6.
+
+<details>
+<summary>Solution</summary>
+
+$10^2/(4 + 36) = 2.5$.
+</details>
+
+### 3. Weights from any model
+
+Complete a function that returns capped weights for the training rows from out-of-fold probabilities of an adversarial model.
+
+```
+def weights_from(g, n_train, n_test, cap=5.0):
+    w = ...
+    w = np.minimum(w, ...)
+    return w / w.mean()
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def weights_from(g, n_train, n_test, cap=5.0):
+    w = n_train / n_test * g / (1 - g)
+    w = np.minimum(w, cap * w.mean())
+    return w / w.mean()
+
+g = np.array([0.1, 0.2, 0.3, 0.5, 0.95])
+print(weights_from(g, 8000, 2000).round(2))
+print(weights_from(g, 8000, 2000, cap=2.0).round(2))
+```
+
+```output
+[0.03 0.06 0.1  0.24 4.57]
+[0.05 0.12 0.21 0.49 4.11]
+```
+
+
+The probabilities must come from folds that did not contain the row. A flexible model that has seen the rows gives probabilities near 0 for all training rows.
+</details>
+
+### 4. Why the relation must be the same
+
+Show with a small example that weights can do harm if the relation between $x$ and $y$ has changed in the region of the test data.
+
+<details>
+<summary>Solution</summary>
+
+Suppose the test data lie at $x > 1$, and there $y$ was 1 in the training period and is 0 now. The weights emphasize exactly the training rows that teach the outdated value. A model with equal weights would lean more on the other
+rows. Neither model is good, and no weighting can replace current labels.
+</details>
+
+## References
+
+1. H. Shimodaira, "Improving predictive inference under covariate shift by weighting the log-likelihood function", *Journal of Statistical Planning and Inference* 90 (2000), 227–244,
+   [doi:10.1016/S0378-3758(00)00115-4](https://doi.org/10.1016/S0378-3758%2800%2900115-4). The theory of the weights.
+2. S. Rabanser, S. Günnemann and Z. C. Lipton, "Failing loudly: an empirical study of methods for detecting dataset shift" (2018), [arXiv:1810.11953](https://arxiv.org/abs/1810.11953). Free.
+3. scikit-learn, [Cross-validation](https://scikit-learn.org/stable/modules/cross_validation.html). Free.

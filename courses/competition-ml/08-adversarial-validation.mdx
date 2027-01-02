@@ -1,0 +1,385 @@
+---
+course: competition-ml
+chapter: 08-adversarial-validation
+title: "Can a Model Tell the Files Apart?"
+order: 8
+---
+
+## A new question for the same data
+
+The training file and the test file of a competition contain the same columns. Are they really alike? One could compare the distributions of 200 columns one by one. There is a more
+direct way: we train a model to decide whether a row comes from the training file or from the test file.
+
+If the files were divided at random, the task is hopeless, and the AUC stays at 0.5. If the model succeeds, the files differ, and the model knows where. This check is called
+**adversarial validation**. It finds changes in single columns and in combinations of columns at the same time. The idea of a classifier as a test for a difference between two samples is
+also known in statistics, and Rabanser and others compare it with other methods [1].
+
+## The check
+
+Both files are joined without the target. A new label says where each row comes from, and the prediction is made by cross-validation.
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import (
+    StratifiedKFold,
+    cross_val_predict,
+)
+
+def adversarial(train, test):
+    X = pd.concat([train, test], ignore_index=True)
+    origin = np.r_[np.zeros(len(train)), np.ones(len(test))]
+    model = HistGradientBoostingClassifier(
+        max_iter=60, max_leaf_nodes=8, random_state=0)
+    cv = StratifiedKFold(5, shuffle=True, random_state=0)
+    p = cross_val_predict(model, X, origin, cv=cv,
+                          method="predict_proba")[:, 1]
+    return roc_auc_score(origin, p), p
+
+rng = np.random.default_rng(0)
+
+def make(n, year):
+    age = rng.normal(45, 12, n)
+    return pd.DataFrame(
+        {
+            "age": age,
+            "income": rng.lognormal(7.5 + 0.06 * year, 0.4, n),
+            "app_version": rng.normal(10 + 1.5 * year, 1, n),
+            "visits": rng.poisson(4, n).astype(float),
+            "spend": 30
+            + (0.5 - 0.5 * year) * (age - 45)
+            + rng.normal(0, 8, n),
+        }
+    )
+
+old, new = make(4000, 0), make(3000, 1)
+half = rng.permutation(4000)
+print("random division: ", round(adversarial(
+    old.iloc[half[:2000]], old.iloc[half[2000:]])[0], 3))
+print("training vs test:", round(adversarial(old, new)[0], 3))
+```
+
+```output
+random division:  0.493
+training vs test: 0.869
+```
+
+
+For the random division the AUC lies near 0.5. For the real files it is high. How far from 0.5 must it be before one worries? With several thousand rows its standard error is about 0.01, so 0.53 is a real
+difference. Whether the difference does any harm is a separate question.
+
+## Which columns are responsible?
+
+The importance in this model shows which columns separate the files. We remove the strongest one and repeat the check until the AUC is close to 0.5. This gives a list of the
+changed columns in the order of their strength.
+
+```python
+from sklearn.inspection import permutation_importance
+
+def drift_list(train, test, stop=0.53):
+    columns = list(train.columns)
+    while columns:
+        auc, _ = adversarial(train[columns], test[columns])
+        if auc < stop:
+            print(
+                f"AUC {auc:.3f}  no difference left:", columns
+            )
+            return
+        X = pd.concat([train[columns], test[columns]])
+        origin = np.r_[np.zeros(len(train)), np.ones(len(test))]
+        m = HistGradientBoostingClassifier(
+            max_iter=60, max_leaf_nodes=8, random_state=0
+        ).fit(X, origin)
+        imp = permutation_importance(
+            m,
+            X,
+            origin,
+            scoring="roc_auc",
+            n_repeats=3,
+            random_state=0,
+        )
+        worst = columns[int(np.argmax(imp.importances_mean))]
+        print(f"AUC {auc:.3f}  strongest column: {worst}")
+        columns.remove(worst)
+
+drift_list(old, new)
+```
+
+```output
+AUC 0.869  strongest column: app_version
+AUC 0.667  strongest column: spend
+AUC 0.522  no difference left: ['age', 'income', 'visits']
+```
+
+
+![Separation of the files before and after removing columns](/figures/competition-ml/adversarial-scores.png)
+*Figure 1. Distribution of the predicted probability "comes from the test file". Left: all columns. Right: without the version of the app. The more the two
+distributions overlap, the more similar are the files. (Simulated data.)*
+
+The version of the app is the strongest sign, since newer customers have newer versions. The second finding concerns the spending. Its own distribution and that of the age are almost the same in both files, and
+only the relation between them has changed. A comparison of single columns would have missed it. The income has grown by 6%, which is little compared with its scatter, and the check overlooks it.
+
+## Three kinds of change
+
+Three cases must be kept apart, because they have different consequences (Data Wrangling & EDA, Chapter 30).
+
+**The features change.** The test file contains more young people than the training file, but young people behave as before. A flexible model with enough young people in the
+training data has no problem.
+
+**The relation changes.** The same features now lead to another target. Adversarial validation cannot see this if the features alone look as before, because the test target is unknown.
+
+**A feature is an artefact.** The version, a date or a counter grows with time. Its test values never occurred in the training. Trees treat all of them like the largest known value.
+
+Only the third case calls for a quick decision: the column is removed or replaced by a stable quantity, for example "days since the last update" instead of the version.
+
+## Harmful or harmless?
+
+Whether a changed column should be removed is decided by a validation that contains the same change. If the change comes with time, a validation in time shows it. We compare models with and without
+the changed columns on a later part of the training data.
+
+```python
+def outcome(df, year, version_effect):
+    z = 0.06 * (df.age - 45) + 0.3 * (df.visits - 4)
+    z = z + version_effect * (df.app_version - 10 - 1.5 * year)
+    return (rng.random(len(df)) < 1 / (1 + np.exp(-z))).astype(
+        int
+    )
+
+parts = [make(4000, t) for t in (0, 1, 2)]        # three years
+for t, d in enumerate(parts):
+    d["relative"] = d.app_version - d.app_version.mean()
+common = ["age", "income", "visits", "spend"]
+sets = {
+    "without version": common,
+    "version": common + ["app_version"],
+    "relative version": common + ["relative"],
+}
+print("effect   columns            next year   two years")
+for effect in (0.0, 1.0):
+    y = [outcome(d, t, effect) for t, d in enumerate(parts)]
+    for name, columns in sets.items():
+        m = HistGradientBoostingClassifier(
+            max_iter=80, max_leaf_nodes=8, random_state=0
+        )
+        m.fit(parts[0][columns], y[0])
+        s = []
+        for t in (1, 2):
+            p = m.predict_proba(parts[t][columns])[:, 1]
+            s.append(roc_auc_score(y[t], p))
+        print(
+            f"{effect:>6}   {name:<17} {s[0]:>10.3f} "
+            f"{s[1]:>11.3f}"
+        )
+```
+
+```output
+effect   columns            next year   two years
+   0.0   without version        0.714       0.703
+   0.0   version                0.716       0.703
+   0.0   relative version       0.712       0.705
+   1.0   without version        0.666       0.675
+   1.0   version                0.756       0.709
+   1.0   relative version       0.765       0.793
+```
+
+
+If the version is unrelated to the target (effect 0), it hardly matters whether the column is kept. In the second case the version carries information inside of each year, namely whether somebody uses a newer version than others. The plain
+column loses much of its value after two years, because the scale has moved. The relative version, which is the version minus the average of the year, keeps its value. A changed column should therefore not be deleted at once. Often it
+can be expressed in a form that does not change.
+
+## A validation that resembles the test
+
+The model of the adversarial check can be used in another way. Its predicted probability tells for each training row how similar it is to the test file. The training rows with the
+highest values form a validation part that resembles the test file. Scores on this part are often closer to the leaderboard than those of random folds.
+
+```python
+auc, p = adversarial(old, new)
+similarity = p[: len(old)]
+chosen = similarity >= np.quantile(similarity, 0.8)
+print(
+    "mean of the income: all training rows, chosen rows, "
+    "test rows"
+)
+print(
+    [
+        round(float(v))
+        for v in (
+            old.income.mean(), old.income[chosen].mean(),
+            new.income.mean()
+        )
+    ]
+)
+print("mean of the app version in the same order")
+print([round(float(v), 1) for v in (
+    old.app_version.mean(), old.app_version[chosen].mean(),
+    new.app_version.mean())])
+```
+
+```output
+mean of the income: all training rows, chosen rows, test rows
+[1973, 2060, 2074]
+mean of the app version in the same order
+[10.0, 11.3, 11.5]
+```
+
+
+The chosen rows lie between the two files. They cannot be made equal to the test file if the training data contain no such rows at all. The method has a second weakness: the chosen rows are
+missing in the training, and these would be the most valuable ones. Therefore they are used for the evaluation only, and the final model is trained with all rows.
+
+The next chapter uses the same probabilities as weights for the training.
+
+## Practical hints
+
+Identifiers, dates and counters are left out of the check at first. They separate the files perfectly and hide everything else. Afterwards they are examined separately.
+
+Missing values are kept as such. A column that is missing in 3% of the training rows and in 40% of the test rows is a typical finding, which points to a changed process of collection.
+
+A high AUC is no reason for panic. In competitions with a cut in time it is almost always above 0.7. The question is always whether the changed columns matter for the target, and whether the validation contains the
+same change.
+
+**Example 1.** In a competition on loans the check gives an AUC of 0.93. The strongest column is the number of days since the birth of the credit file, which grows with the date. After
+the removal of four such columns the AUC falls to 0.61. The score in a validation with random folds decreases by 0.003 through the removal. In a validation in time it rises by 0.004, and the public score rises
+by 0.005.
+
+## Summary
+
+Adversarial validation trains a model to distinguish training rows from test rows. An AUC near 0.5 means that the files agree. Otherwise the importance in this model shows the responsible columns.
+
+Not every change is harmful. Columns that grow with time are removed or made relative. The effect of a removal is judged by a validation that contains the change. The predicted probabilities can select
+a validation part that resembles the test file.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import cross_val_predict
+
+rng = np.random.default_rng(0)
+
+def check(shift, correlation, n=3000):
+    cov = [[1, 0], [0, 1]]
+    a = rng.multivariate_normal([0, 0], cov, n)
+    cov = [[1, correlation], [correlation, 1]]
+    b = rng.multivariate_normal([shift, 0], cov, n)
+    X, origin = np.vstack([a, b]), np.repeat([0, 1], n)
+    m = HistGradientBoostingClassifier(
+        max_iter=50, random_state=0
+    )
+    p = cross_val_predict(
+        m, X, origin, cv=5, method="predict_proba"
+    )
+    return roc_auc_score(origin, p[:, 1])
+
+for shift, correlation in (
+    (0, 0),
+    (0.3, 0),
+    (0, 0.3),
+    (0, 0.7),
+):
+    print(
+        f"shift {shift}, correlation {correlation}: AUC "
+        f"{check(shift, correlation):.3f}"
+    )
+```
+
+```output
+shift 0, correlation 0: AUC 0.498
+shift 0.3, correlation 0: AUC 0.541
+shift 0, correlation 0.3: AUC 0.552
+shift 0, correlation 0.7: AUC 0.689
+```
+
+
+Which changes would a comparison of single columns overlook?
+
+## Exercise
+
+### 1. Reading a result
+
+The check gives 0.50 on all columns. The public score is nevertheless much worse than the validation. Name two explanations.
+
+<details>
+<summary>Solution</summary>
+
+The relation between features and target may have changed, which the check cannot see. Or the validation leaks, for instance by groups that occur on both sides, although the features have the same distribution.
+</details>
+
+### 2. Remove or transform?
+
+Propose a stable replacement for each column: the customer number (given in ascending order), the year of construction of a car, the total number of earlier purchases, the price in a country with high inflation.
+
+<details>
+<summary>Solution</summary>
+
+Customer number: remove. Year of construction: age of the car at the date of the row. Number of purchases: purchases per month since registration, or those of the last 90 days. Price: ratio to the average price of the month.
+</details>
+
+### 3. One column at a time
+
+Write a function that computes for each column alone the AUC of the separation with the Mann–Whitney statistic, that is, without any model. Which change does it miss in the data of this chapter?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import pandas as pd
+from scipy.stats import mannwhitneyu
+
+def single_column_drift(train, test):
+    out = {}
+    for c in train.columns:
+        u = mannwhitneyu(test[c], train[c]).statistic
+        a = u / (len(train) * len(test))
+        out[c] = max(a, 1 - a)
+    return pd.Series(out).sort_values(ascending=False)
+
+rng = np.random.default_rng(0)
+age = rng.normal(45, 12, (2, 3000))
+a = pd.DataFrame(
+    {
+        "age": age[0],
+        "version": rng.normal(10, 1, 3000),
+        "spend": 0.5 * age[0] + rng.normal(0, 8, 3000),
+    }
+)
+b = pd.DataFrame(
+    {
+        "age": age[1],
+        "version": rng.normal(11.5, 1, 3000),
+        "spend": 22.5 + rng.normal(0, 10, 3000),
+    }
+)
+print(single_column_drift(a, b).round(3).to_string())
+```
+
+```output
+version    0.853
+age        0.518
+spend      0.503
+```
+
+
+It misses the changed relation between age and spending, because each column alone looks almost as before.
+</details>
+
+### 4. The check on the folds
+
+What does it mean if the adversarial model can distinguish the folds of your own cross-validation from each other?
+
+<details>
+<summary>Solution</summary>
+
+The folds were not formed at random. With folds by time or by groups this is intended and shows how different the parts are. With random folds it points to an error, for instance a feature that was computed separately in each fold.
+</details>
+
+## References
+
+1. S. Rabanser, S. Günnemann and Z. C. Lipton, "Failing loudly: an empirical study of methods for detecting dataset shift" (2018),
+   [arXiv:1810.11953](https://arxiv.org/abs/1810.11953). A comparison of tests, with classifiers among them. Free.
+2. Kaggle, [Competitions documentation](https://www.kaggle.com/docs/competitions). Free.
+3. scikit-learn, [Cross-validation](https://scikit-learn.org/stable/modules/cross_validation.html). Free.

@@ -1,0 +1,316 @@
+---
+course: competition-ml
+chapter: 06-validation-and-leaderboard
+title: "Validation Against Leaderboard"
+order: 6
+---
+
+## Two thermometers
+
+One's own validation says 0.871, and the leaderboard says 0.858. Is something wrong? The difference alone says little. Two thermometers may show different
+degrees and still agree about which room is warmer. For decisions only this agreement counts: does an improvement in the validation appear on the leaderboard as
+well?
+
+Chapter 4 has shown how noisy a public score is. Here we use several submissions together, in order to check whether the validation points in the right
+direction.
+
+## A record of pairs
+
+For each submission one notes the score of the validation and the public score. After ten or fifteen submissions the pairs form a picture. We simulate two
+situations. In the first the validation is unbiased up to a constant. In the second it rewards something that does not exist in the test data.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+k = 15  # submissions so far
+quality = 0.850 + 0.012 * rng.random(k)  # true test score
+fake = 0.030 * rng.random(k)  # gain only at home
+
+def record(quality, fake, se_cv=0.001, se_public=0.002):
+    cv = quality + 0.012 + fake + rng.normal(0, se_cv, k)
+    public = quality + rng.normal(0, se_public, k)
+    return cv, public
+
+good = record(quality, 0 * fake)
+bad = record(quality, fake)
+for name, (cv, public) in (
+    ("healthy", good),
+    ("misleading", bad),
+):
+    r = np.corrcoef(cv, public)[0, 1]
+    print(
+        f"{name:<11} mean difference "
+        f"{np.mean(cv - public):.3f}, correlation {r:.2f}"
+    )
+```
+
+```output
+healthy     mean difference 0.012, correlation 0.84
+misleading  mean difference 0.028, correlation 0.30
+```
+
+
+![Validation score against public score for two cases](/figures/competition-ml/cv-vs-public.png)
+*Figure 1. Each point is a submission. Left: the points lie along a line, and the constant difference is harmless. Right: progress in the validation does not
+appear on the leaderboard. (Simulated data.)*
+
+A constant difference is normal. The training data and the test data may differ in difficulty, and the final model is trained with more rows than the models
+in the folds. The correlation is the decisive number.
+
+## Which correlation can be expected?
+
+Even a perfect validation does not reach a correlation of 1, because both numbers are noisy. If the true qualities scatter with the standard deviation
+$\sigma_t$, the expected correlation is
+
+$$
+\rho = \frac{\sigma_t^2}{\sqrt{(\sigma_t^2 + s_{\text{cv}}^2)(\sigma_t^2 + s_{\text{pub}}^2)}} , \tag{1}
+$$
+
+where $s_{\text{cv}}$ and $s_{\text{pub}}$ are the standard errors of the differences between submissions. At the beginning of a competition the models differ a
+lot, and the correlation is high. At the end all models are nearly equally good. Then $\sigma_t$ is small, the correlation drops, and nothing is wrong.
+
+```python
+def expected_r(spread, se_cv, se_public):
+    a = spread**2 + se_cv**2
+    b = spread**2 + se_public**2
+    return spread**2 / np.sqrt(a * b)
+
+print("spread of the models   expected correlation")
+for spread in (0.02, 0.005, 0.002, 0.0005):
+    print(
+        f"{spread:>19} "
+        f"{expected_r(spread, 0.0005, 0.002):>15.2f}"
+    )
+```
+
+```output
+spread of the models   expected correlation
+               0.02            0.99
+              0.005            0.92
+              0.002            0.69
+             0.0005            0.17
+```
+
+
+Before one looks for a fault, the observed correlation is therefore compared with this expectation. With the small differences of the last weeks the
+leaderboard cannot confirm anything, and the decisions rest on the validation alone.
+
+## Finding the cause
+
+If the correlation is clearly lower than expected, the submissions are examined in pairs. One takes two submissions that differ in one thing only and compares the
+two changes. The feature or setting whose gain appears only at home is the suspect. Four causes are frequent.
+
+- *The cut is different.* Groups or times are mixed in the folds (Chapter 5).
+- *A feature leaks.* It was computed with the target or with rows of the validation part (Chapter 14).
+- *The distribution has changed.* A feature has other values or another meaning in the test data (Chapter 8).
+- *The validation was overfitted.* Hundreds of trials were selected by the same folds (Evaluation & Tuning, Chapter 15).
+
+The next program estimates the value of each change twice, by a regression of both scores on the list of components that a submission contained.
+
+```python
+parts = ["lags", "target code", "image size", "more trees"]
+# unknown to us
+value_test = np.array([0.006, 0.000, 0.003, 0.001])
+# one is a leak
+value_cv = np.array([0.006, 0.007, 0.003, 0.001])
+used = rng.integers(0, 2, (24, 4))  # 24 submissions
+cv = 0.86 + used @ value_cv + rng.normal(0, 0.0005, 24)
+public = 0.85 + used @ value_test + rng.normal(0, 0.0015, 24)
+
+A = np.column_stack([np.ones(24), used])
+def effects(score):
+    beta, rss, *_ = np.linalg.lstsq(A, score, rcond=None)
+    s2 = rss[0] / (24 - 5)
+    se = np.sqrt(s2 * np.diag(np.linalg.inv(A.T @ A)))
+    return beta[1:], se[1:]
+
+(b_cv, se_cv), (b_pub, se_pub) = effects(cv), effects(public)
+print(f"{'component':<12} validation      public")
+for name, a, sa, b, sb in zip(
+    parts, b_cv, se_cv, b_pub, se_pub
+):
+    flag = "  <--" if abs(a - b) > 3 * np.hypot(sa, sb) else ""
+    print(f"{name:<12} {a:.4f} {b:>10.4f} ± {sb:.4f}{flag}")
+```
+
+```output
+component    validation      public
+lags         0.0064     0.0056 ± 0.0007
+target code  0.0068    -0.0004 ± 0.0006  <--
+image size   0.0028     0.0030 ± 0.0007
+more trees   0.0010     0.0010 ± 0.0006
+```
+
+
+The second component is worth 0.007 in the validation and nothing on the leaderboard. The regression uses all submissions at once and is therefore more
+exact than a comparison of two of them.
+
+## The leaderboard as an additional fold
+
+If both measurements are trustworthy, they can be combined. The public rows act like a further fold. The weight follows from the variances of the differences
+(Chapter 4). In practice many participants use a simple rule: a change is accepted if the validation improves clearly, or if the validation improves a little and the
+leaderboard does not contradict.
+
+```python
+def simulate_rule(rule, trials=4000, seed=0):
+    r = np.random.default_rng(seed)
+    gain = r.normal(0, 0.001, trials)  # true gains
+    cv = gain + r.normal(0, 0.0008, trials)  # measured gains
+    public = gain + r.normal(0, 0.002, trials)
+    accept = rule(cv, public)
+    return gain[accept].sum() / trials * 1000, accept.mean()
+
+w = (1 / 0.0008**2) / (1 / 0.0008**2 + 1 / 0.002**2)
+rules = {
+    "validation only": lambda c, p: c > 0,
+    "public only": lambda c, p: p > 0,
+    "both must rise": lambda c, p: (c > 0) & (p > 0),
+    "weighted mean": lambda c, p: w * c + (1 - w) * p > 0,
+}
+print(f"{'rule':<16} gain per trial (1/1000)   accepted")
+for name, rule in rules.items():
+    gain, share = simulate_rule(rule)
+    print(f"{name:<16} {gain:>15.3f} {share:>17.0%}")
+```
+
+```output
+rule             gain per trial (1/1000)   accepted
+validation only            0.301               50%
+public only                0.166               51%
+both must rise             0.241               31%
+weighted mean              0.311               50%
+```
+
+
+The weighted mean is best, and the validation alone is almost as good. The popular rule that both scores must rise rejects many true improvements, and the
+leaderboard alone wastes half of the possible gain.
+
+## Spending the submissions
+
+A submission is a measurement with a price, since only a few are allowed each day. The most useful ones answer a question: does this kind of feature work in the test
+data? It is informative to send in versions that differ strongly in one aspect, even if one of them is worse. Ten almost equal files teach nothing.
+
+At the beginning it pays to send the simple models as well, in order to obtain pairs with a large spread. They fix the line in Figure 1, on which later
+submissions can be judged.
+
+**Example 1.** A participant finds that the validation and the public score have a correlation of 0.2 after 20 submissions. The regression shows that all features
+with the word `price` bring nothing in public. A look at the data reveals that the test file contains prices in another currency for a part of the shops. After
+the conversion the correlation rises to 0.9, and the public score improves by 0.02.
+
+## Summary
+
+The difference between validation and public score is less important than their common movement. The expected correlation depends on how much the submissions
+differ, and it is low when all models are nearly equally good.
+
+If the scores contradict each other, a regression on the components of the submissions shows which change behaves differently. Possible causes are another cut, a leak, a
+changed distribution or an overfitted validation. For decisions the validation usually carries the main weight.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+print(
+    "submissions   95% range of the observed correlation "
+    "(true 0.8)"
+)
+for k in (5, 10, 20, 50):
+    r = []
+    for _ in range(3000):
+        z = rng.normal(size=(k, 2))
+        x = z[:, 0]
+        y = 0.8 * x + 0.6 * z[:, 1]
+        r.append(np.corrcoef(x, y)[0, 1])
+    low, high = np.quantile(r, [0.025, 0.975])
+    print(f"{k:>11} {low:>13.2f} to {high:.2f}")
+```
+
+```output
+submissions   95% range of the observed correlation (true 0.8)
+          5         -0.02 to 0.99
+         10          0.39 to 0.96
+         20          0.56 to 0.92
+         50          0.68 to 0.88
+```
+
+
+How many submissions are needed before a correlation of 0.3 is a reliable sign of a problem?
+
+## Exercise
+
+### 1. Harmless or not?
+
+Validation: 0.80, 0.82, 0.85. Public: 0.76, 0.78, 0.81. Is there a reason for concern?
+
+<details>
+<summary>Solution</summary>
+
+No. The difference is constant, and all changes agree. The test data are a little more difficult.
+</details>
+
+### 2. The expected correlation
+
+The spread of the models is 0.001, the standard errors are 0.0005 and 0.002. Compute the expected correlation with formula (1).
+
+<details>
+<summary>Solution</summary>
+
+$10^{-6}/\sqrt{1.25 \cdot 10^{-6} \cdot 5 \cdot 10^{-6}} = 1/2.5 = 0.4$.
+</details>
+
+### 3. The weight for a decision
+
+In the simulation of the rules vary the standard error of the public score between 0.0005 and 0.005 and compare the rules "validation only" and "weighted mean".
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def gains(se_public, se_cv=0.0008, n=200_000):
+    r = np.random.default_rng(0)
+    g = r.normal(0, 0.001, n)
+    cv = g + r.normal(0, se_cv, n)
+    public = g + r.normal(0, se_public, n)
+    w = se_public**2 / (se_public**2 + se_cv**2)
+    both = w * cv + (1 - w) * public
+    return [1000 * np.mean(g * (s > 0)) for s in (cv, both)]
+
+for se in (0.0005, 0.001, 0.002, 0.005):
+    a, b = gains(se)
+    print(f"{se}: validation {a:.3f}, weighted {b:.3f}")
+```
+
+```output
+0.0005: validation 0.312, weighted 0.368
+0.001: validation 0.312, weighted 0.339
+0.002: validation 0.312, weighted 0.321
+0.005: validation 0.312, weighted 0.313
+```
+
+
+The public score is valuable only if its error is not much larger than that of the validation.
+</details>
+
+### 4. A dangerous habit
+
+Somebody adapts the validation scheme until the correlation with the leaderboard is as high as possible, and tries 30 schemes. What speaks for this and what against it?
+
+<details>
+<summary>Solution</summary>
+
+A scheme that imitates the test data better raises the correlation, so the search has a sense. With few submissions, however, the correlation itself is noisy, and the
+best of 30 schemes is partly lucky. The choice should be supported by an argument about how the test file was made.
+</details>
+
+## References
+
+1. R. Roelofs and others, "A meta-analysis of overfitting in machine learning", *NeurIPS* (2019),
+   [proceedings page](https://papers.nips.cc/paper/2019/hash/ee39e503b6bedf0c98c388b7e8589aca-Abstract.html). How public and private scores are related. Free.
+2. C. Dwork and others, "The reusable holdout: preserving validity in adaptive data analysis", *Science* 349 (2015), 636–638,
+   [doi:10.1126/science.aaa9375](https://doi.org/10.1126/science.aaa9375). Why repeated looks at the same data spoil an estimate.
+3. A. Blum and M. Hardt, "The Ladder: a reliable leaderboard for machine learning competitions" (2015),
+   [arXiv:1502.04585](https://arxiv.org/abs/1502.04585). Free.

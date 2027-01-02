@@ -1,0 +1,395 @@
+---
+course: competition-ml
+chapter: 07-seeds-and-repeats
+title: "Seeds, Folds, and Small Improvements"
+order: 7
+---
+
+## An improvement of 0.0004
+
+A new feature raises the cross-validation score from 0.8621 to 0.8625. The same program with another seed gives 0.8618. Was the feature useful? In the last weeks of a
+competition almost all gains have this size, and most of them are smaller than the noise of a single measurement.
+
+Small gains add up, and it is worth recognizing them. This requires a measurement with little noise. The chapter separates the sources of the noise and shows how each is
+reduced at the lowest cost.
+
+## Three sources of noise
+
+The score of a model changes with the **seed** of the training, which decides the sampling of rows and columns. It changes with the **folds**, that is, the division of
+the training rows. And it would change with other **data**, since the rows at hand are a sample.
+
+The first two can be reduced by repetition. The third cannot be reduced, but it cancels to a large extent when two models are compared on the same rows.
+
+```python
+import numpy as np
+from lightgbm import LGBMClassifier
+from scipy.stats import rankdata
+from sklearn.model_selection import StratifiedKFold
+
+def auc(y, s):
+    r = rankdata(s)
+    n1 = y.sum()
+    return (r[y == 1].sum() - n1 * (n1 + 1) / 2) / (
+        n1 * (len(y) - n1)
+    )
+
+rng = np.random.default_rng(0)
+n = 5000
+X = rng.normal(size=(n, 12))
+z = (
+    X[:, 0]
+    - 0.7 * X[:, 1]
+    + 0.5 * X[:, 2] * X[:, 3]
+    + 0.4 * X[:, 4]
+    - 1
+)
+y = (rng.random(n) < 1 / (1 + np.exp(-z))).astype(int)
+
+def cv_score(X, seed, fold_seed, trees=60):
+    oof = np.zeros(n)
+    folds = StratifiedKFold(
+        5, shuffle=True, random_state=fold_seed
+    )
+    for a, b in folds.split(X, y):
+        m = LGBMClassifier(
+            n_estimators=trees,
+            learning_rate=0.1,
+            num_leaves=12,
+            subsample=0.7,
+            subsample_freq=1,
+            colsample_bytree=0.6,
+            random_state=seed,
+            n_jobs=1,
+            verbose=-1,
+        )
+        oof[b] = m.fit(X[a], y[a]).predict_proba(X[b])[:, 1]
+    return auc(y, oof)
+
+only_seed = [cv_score(X, s, 0) for s in range(10)]
+only_folds = [cv_score(X, 0, s) for s in range(10)]
+both = [cv_score(X, s, s) for s in range(10, 20)]
+for name, v in (
+    ("seed", only_seed),
+    ("folds", only_folds),
+    ("both", both),
+):
+    print(
+        f"{name:<6} standard deviation {np.std(v, ddof=1):.5f}"
+    )
+```
+
+```output
+seed   standard deviation 0.00200
+folds  standard deviation 0.00382
+both   standard deviation 0.00177
+```
+
+
+
+
+Both sources are of similar size here, and each is far larger than 0.0004. A single run cannot prove such a gain.
+
+## Equal seeds for both candidates
+
+The simplest improvement costs nothing. Both versions are run with the same folds. The influence of the division then affects both in a similar way and cancels in the
+difference. The seed of the training helps less, because an additional column changes the sequence of random decisions.
+
+```python
+useful = np.column_stack(
+    [X, X[:, 2] * X[:, 3] + rng.normal(0, 0.9, n)]
+)
+useless = np.column_stack([X, rng.normal(size=n)])
+
+def differences(X_new, paired, repeats=8):
+    out = []
+    for s in range(repeats):
+        other = s if paired else s + 100
+        out.append(
+            cv_score(X_new, s, s) - cv_score(X, other, other)
+        )
+    return np.array(out)
+
+for name, X_new in (
+    ("useful column", useful),
+    ("useless column", useless),
+):
+    for paired in (False, True):
+        d = differences(X_new, paired)
+        kind = "same folds" if paired else "other folds"
+        print(
+            f"{name:<15} {kind:<12} gain {d.mean():+.5f}, "
+            f"scatter {d.std(ddof=1):.5f}"
+        )
+```
+
+```output
+useful column   other folds  gain +0.00296, scatter 0.00403
+useful column   same folds   gain +0.00308, scatter 0.00219
+useless column  other folds  gain -0.00079, scatter 0.00382
+useless column  same folds   gain -0.00066, scatter 0.00154
+```
+
+
+
+
+With the same folds the scatter of the difference is smaller. The mean over eight repetitions has a standard error that is smaller by another factor of $\sqrt 8$. Only now
+the useful and the useless column can be told apart.
+
+## How many repetitions?
+
+If the difference scatters with the standard deviation $s_d$ from repetition to repetition, the mean over $m$ repetitions has the standard error $s_d/\sqrt m$. In order to
+recognize a gain $g$ with two standard errors one needs
+
+$$
+m = \Bigl(\frac{2 s_d}{g}\Bigr)^2 \tag{1}
+$$
+
+repetitions. For $s_d = 0.0010$ and $g = 0.0005$ these are 16. This number grows quickly for smaller gains, and there is a limit. The repetitions remove only the noise of
+seeds and folds. The rows themselves remain the same sample, and a gain that is specific to them appears in all repetitions.
+
+![Scatter of the mean difference against the number of repetitions](/figures/competition-ml/repeats-noise.png)
+*Figure 1. Standard error of the mean difference between two models. Equal folds reduce it at once, and repetitions reduce it further with the square root of their
+number. (Simulated data.)*
+
+The limit is estimated by a bootstrap over the rows. One draws rows from the averaged out-of-fold predictions of both models and computes the difference each time.
+
+```python
+def oof_mean(X, seeds):
+    total = np.zeros(n)
+    for s in seeds:
+        folds = StratifiedKFold(5, shuffle=True, random_state=s)
+        for a, b in folds.split(X, y):
+            m = LGBMClassifier(
+                n_estimators=60,
+                learning_rate=0.1,
+                num_leaves=12,
+                subsample=0.7,
+                subsample_freq=1,
+                colsample_bytree=0.6,
+                random_state=s,
+                n_jobs=1,
+                verbose=-1,
+            )
+            total[b] += m.fit(X[a], y[a]).predict_proba(X[b])[
+                :, 1
+            ]
+    return total / len(seeds)
+
+base, new = oof_mean(X, range(8)), oof_mean(useful, range(8))
+boot = []
+for _ in range(1000):
+    i = rng.integers(0, n, n)
+    boot.append(auc(y[i], new[i]) - auc(y[i], base[i]))
+print(f"gain {auc(y, new) - auc(y, base):+.5f},"
+      f" error from the rows {np.std(boot):.5f}")
+one_run = np.mean([cv_score(X, s, s) for s in range(4)])
+print(f"mean score of a single run:       {one_run:.4f}")
+print(f"score of the averaged prediction: {auc(y, base):.4f}")
+```
+
+```output
+gain +0.00265, error from the rows 0.00187
+mean score of a single run:       0.7638
+score of the averaged prediction: 0.7709
+```
+
+
+
+
+## Averaging over seeds
+
+The last line shows a second use of repetitions. The mean of the predictions of several runs is better than a single run. The random part of the predictions cancels, as in
+bagging (Classical Machine Learning, Chapter 24). In almost every competition the final model is trained with five to twenty seeds, and the predictions are averaged.
+
+This is a real improvement. The opposite habit, trying many seeds and keeping the best, improves nothing. The best seed was lucky on these folds and has no advantage
+in the test data.
+
+```python
+X_new_data = rng.normal(size=(20000, 12))
+z_new = (
+    X_new_data[:, 0]
+    - 0.7 * X_new_data[:, 1]
+    + 0.4 * X_new_data[:, 4]
+    + 0.5 * X_new_data[:, 2] * X_new_data[:, 3]
+    - 1
+)
+y_new = (rng.random(20000) < 1 / (1 + np.exp(-z_new))).astype(
+    int
+)
+
+def test_predictions(seed):
+    m = LGBMClassifier(
+        n_estimators=60, learning_rate=0.1, num_leaves=12,
+        subsample=0.7, subsample_freq=1, colsample_bytree=0.6,
+        random_state=seed, n_jobs=1, verbose=-1)
+    return m.fit(X, y).predict_proba(X_new_data)[:, 1]
+
+P = np.array([test_predictions(s) for s in range(10)])
+single = [auc(y_new, p) for p in P]
+lucky = int(np.argmax(only_seed))
+print(f"average single run on new data: {np.mean(single):.4f}")
+print(f"run with the best seed at home: {single[lucky]:.4f}")
+print(
+    "mean of ten runs:               "
+    f"{auc(y_new, P.mean(axis=0)):.4f}"
+)
+```
+
+```output
+average single run on new data: 0.7779
+run with the best seed at home: 0.7779
+mean of ten runs:               0.7823
+```
+
+
+
+
+## A measurement plan
+
+The considerations lead to a plan that saves time.
+
+1. In the beginning gains are large. One run with five fixed folds is enough, and everything is compared on the same folds.
+2. When the gains fall below the scatter of a single run, each candidate is evaluated with three to five repetitions, for the old and the new version alike.
+3. A gain below the standard error from the rows is never proven. Such changes are accepted only if there is a good reason for them, or they are collected and tested together.
+
+Cheaper models also help. A smaller learning rate with more trees, and the averaging of the out-of-fold predictions before the score is computed, both reduce the influence of the
+seed.
+
+**Example 1.** A team examines 60 candidate features with a single run each and accepts 31 that showed a gain. The total validation score rises by 0.006, and the leaderboard does
+not move. With five paired repetitions only 9 of the 60 gains exceed two standard errors. The model with these nine features is simpler, and it gains 0.002 in public and in
+private.
+
+## Summary
+
+The score of a validation fluctuates with the seed and with the folds. Two versions are compared on the same folds, and small gains require several repetitions. Repetitions do
+not remove the chance that lies in the rows, whose size a bootstrap shows.
+
+The mean of the predictions over several seeds is a real improvement. The choice of the best seed is not.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+sd_single = 0.0010        # scatter of one paired difference
+print("true gain   repetitions   right decisions")
+for gain in (0.0002, 0.0005, 0.0010):
+    for m in (1, 4, 16):
+        d = gain + rng.normal(0, sd_single / np.sqrt(m), 20000)
+        print(f"{gain:>9} {m:>13} {np.mean(d > 0):>14.0%}")
+```
+
+```output
+true gain   repetitions   right decisions
+   0.0002             1            58%
+   0.0002             4            65%
+   0.0002            16            79%
+   0.0005             1            69%
+   0.0005             4            84%
+   0.0005            16            98%
+    0.001             1            84%
+    0.001             4            98%
+    0.001            16           100%
+```
+
+
+
+
+How many repetitions are needed for 90% right decisions at each of the three gains?
+
+## Exercise
+
+### 1. By hand
+
+The paired difference of two models scatters by 0.0008 from run to run. How many repetitions does a gain of 0.0004 require, if it should be twice its standard error?
+
+<details>
+<summary>Solution</summary>
+
+$(2 \cdot 0.0008/0.0004)^2 = 16$.
+</details>
+
+### 2. Seed of the best run
+
+Ten seeds give scores between 0.861 and 0.864. Somebody sends in the model with 0.864 and writes that it is better by 0.002 than the average. What should be expected?
+
+<details>
+<summary>Solution</summary>
+
+An average result. The differences between seeds are mostly luck on these validation rows, and the test data do not repeat it.
+</details>
+
+### 3. More folds or more repetitions?
+
+With a budget of 20 trainings one can use four repetitions of five folds or one run with 20 folds. Compare the scatter of the score for logistic regression on simulated
+data.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss
+from sklearn.model_selection import KFold
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(300, 10))
+y = (X[:, 0] + rng.normal(size=300) > 0).astype(int)
+
+def score(folds, seeds):
+    out = []
+    for s in seeds:
+        p = np.zeros(300)
+        for a, b in KFold(
+            folds, shuffle=True, random_state=s
+        ).split(X):
+            m = LogisticRegression().fit(X[a], y[a])
+            p[b] = m.predict_proba(X[b])[:, 1]
+        out.append(log_loss(y, p))
+    return np.mean(out)
+
+for name, folds, k in (
+    ("5 folds, 4 times", 5, 4),
+    ("20 folds, once", 20, 1),
+):
+    v = [
+        score(folds, range(100 * i, 100 * i + k))
+        for i in range(12)
+    ]
+    print(
+        f"{name:<17} mean {np.mean(v):.4f}, scatter "
+        f"{np.std(v):.4f}"
+    )
+```
+
+```output
+5 folds, 4 times  mean 0.5041, scatter 0.0041
+20 folds, once    mean 0.4993, scatter 0.0032
+```
+
+
+
+
+Twenty folds train on more data, so that the mean is a little better, and their scatter is small as well. The repeated five folds have the advantage that they show the influence of
+the division.
+</details>
+
+### 4. Sixty candidates
+
+Sixty useless features are tested with one run each, and each measured gain is normal with mean 0 and standard deviation 0.001. How many are accepted by the rule "gain above zero", and
+which total gain does the validation show if the accepted gains add up?
+
+<details>
+<summary>Solution</summary>
+
+About 30. The mean of the positive half of a normal distribution is $0.8 \cdot 0.001$, and the sum is about $30 \cdot 0.0008 = 0.024$, without any real improvement.
+</details>
+
+## References
+
+1. scikit-learn, [Cross-validation](https://scikit-learn.org/stable/modules/cross_validation.html). Repeated and stratified folds. Free.
+2. S. Raschka, "Model evaluation, model selection, and algorithm selection in machine learning" (2018),
+   [arXiv:1811.12808](https://arxiv.org/abs/1811.12808). Bias and variance of the estimates. Free.
+3. LightGBM, [Parameters tuning](https://lightgbm.readthedocs.io/en/stable/Parameters-Tuning.html). The settings with random sampling. Free.

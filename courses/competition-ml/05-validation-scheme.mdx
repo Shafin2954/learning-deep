@@ -1,0 +1,394 @@
+---
+course: competition-ml
+chapter: 05-validation-scheme
+title: "A Validation That Imitates the Test"
+order: 5
+---
+
+## How was the test part made?
+
+The organizers once cut their data into two files. They drew rows at random, or they took the last three months, or they put whole
+customers aside. The participants are rarely told exactly which method was used. Yet everything depends on it, because a validation is right
+if it repeats the same cut inside of the training data.
+
+Data Wrangling & EDA, Chapter 29, described the types of validation schemes. This chapter shows how the type is recognized from the two files,
+and how the folds are then built.
+
+## Evidence in the two files
+
+The features of the test rows are known. We can therefore compare the files column by column. Three observations are decisive.
+
+*Times.* If all dates of the test file lie after those of the training file, the cut is a cut in time. If they overlap completely, time played no
+role.
+
+*Groups.* For each column with many repeated values, such as a customer number, we compute the share of test values that occur in training. Near
+100% means the same customers, and near 0% means new ones.
+
+*Shares.* If the distributions of all columns agree up to chance, the cut was probably random.
+
+```python
+import numpy as np
+import pandas as pd
+
+def make_visits(rng, customers=1500, days=360):
+    n = 20000
+    start = pd.Timestamp("2025-01-01")
+    customer = rng.integers(0, customers, n)
+    return pd.DataFrame(
+        {
+            "customer": customer,
+            "shop": rng.integers(0, 40, n),
+            "date": start
+            + pd.to_timedelta(rng.integers(0, days, n), "D"),
+            "amount": rng.gamma(2, 15, n).round(2),
+        }
+    )
+
+def compare_files(train, test):
+    for c in train.columns:
+        a, b = train[c], test[c]
+        if pd.api.types.is_datetime64_any_dtype(a):
+            later = np.mean(b > a.max())
+            print(
+                f"{c:<10} {later:.0%} of the test rows "
+                "lie after the training data"
+            )
+        elif (
+            a.dtype.kind in "iuO"
+            and a.duplicated().mean() > 0.5
+        ):
+            known = np.mean(b.isin(a))
+            print(
+                f"{c:<10} {known:.0%} of the test rows "
+                "have a known value"
+            )
+
+rng = np.random.default_rng(0)
+df = make_visits(rng)
+cuts = {
+    "random": rng.random(len(df)) < 0.3,
+    "by time": df.date >= "2025-10-01",
+    "by customer": df.customer.isin(
+        rng.choice(1500, 450, replace=False)
+    ),
+}
+for name, is_test in cuts.items():
+    print(f"--- cut {name}")
+    compare_files(df[~is_test], df[is_test])
+```
+
+```output
+--- cut random
+customer   100% of the test rows have a known value
+shop       100% of the test rows have a known value
+date       0% of the test rows lie after the training data
+--- cut by time
+customer   100% of the test rows have a known value
+shop       100% of the test rows have a known value
+date       100% of the test rows lie after the training data
+--- cut by customer
+customer   0% of the test rows have a known value
+shop       100% of the test rows have a known value
+date       0% of the test rows lie after the training data
+```
+
+
+Each cut leaves a clear trace. In the second case the customers are known although the time is new, so that both facts matter: the validation must
+lie in the future, and the customers may repeat.
+
+![Three kinds of division and the matching validation](/figures/competition-ml/split-types.png)
+*Figure 1. Three ways in which a test file can be cut from the data. The validation part inside of the training data repeats the same cut.*
+
+## What a wrong scheme costs
+
+We simulate customers with their own habits that no column describes, except for the customer number itself. The test file contains new customers. A
+random validation puts visits of the same customer on both sides and allows the model to learn the habits by heart.
+
+```python
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import (
+    GroupKFold, KFold, cross_val_predict
+)
+
+def make_rows(rng, n, first, customers):
+    c = rng.integers(0, customers, n)
+    # constant per customer
+    traits = rng.normal(size=(customers, 4))
+    habit = rng.normal(0, 1.5, customers)
+    x = rng.normal(size=n)
+    z = x + 0.4 * traits[c, 0] + habit[c]
+    X = np.column_stack([x, traits[c]])
+    y = (rng.random(n) < 1 / (1 + np.exp(-z))).astype(int)
+    return X, y, c + first
+
+X, y, customer = make_rows(rng, 6000, 0, 600)
+# new customers
+X_test, y_test, _ = make_rows(rng, 6000, 1000, 600)
+
+model = RandomForestClassifier(
+    200, min_samples_leaf=3, random_state=0, n_jobs=4
+)
+for name, cv in (
+    ("random folds", KFold(5, shuffle=True, random_state=0)),
+    ("folds by customer", GroupKFold(5)),
+):
+    p = cross_val_predict(
+        model,
+        X,
+        y,
+        cv=cv,
+        groups=customer,
+        method="predict_proba",
+    )[:, 1]
+    print(f"{name:<18} {roc_auc_score(y, p):.3f}")
+p = model.fit(X, y).predict_proba(X_test)[:, 1]
+print(f"{'test file':<18} {roc_auc_score(y_test, p):.3f}")
+```
+
+```output
+random folds       0.776
+folds by customer  0.665
+test file          0.667
+```
+
+
+The random folds promise a result that the test file does not confirm. The folds by customer are close to the truth. More harmful than the wrong number
+is the wrong direction: with random folds every feature that helps to recognize customers looks like progress.
+
+## Folds in time
+
+For a cut in time the validation uses the last part of the training data, with the same length and the same gap as the test file. If the test file covers the
+month after the training data, a validation month is cut off. Several earlier months give additional estimates.
+
+```python
+def time_folds(dates, length, folds, gap=0):
+    """Train on the past, validate on `length` days, newest first."""
+    last = dates.max()
+    for k in range(folds):
+        end = last - pd.Timedelta(days=k * length)
+        begin = end - pd.Timedelta(days=length - 1)
+        train = dates < begin - pd.Timedelta(days=gap)
+        valid = (dates >= begin) & (dates <= end)
+        yield np.flatnonzero(train), np.flatnonzero(valid)
+
+dates = df.date[~cuts["by time"]].reset_index(drop=True)
+for a, b in time_folds(dates, length=30, folds=3, gap=7):
+    print(f"train to {dates[a].max():%d %b}, validate"
+          f" {dates[b].min():%d %b} to {dates[b].max():%d %b},"
+          f" {len(b)} rows")
+```
+
+```output
+train to 24 Aug, validate 01 Sep to 30 Sep, 1632 rows
+train to 25 Jul, validate 02 Aug to 31 Aug, 1644 rows
+train to 25 Jun, validate 03 Jul to 01 Aug, 1708 rows
+```
+
+
+The newest fold resembles the test file most and receives the highest attention. The older folds show whether a finding is stable. An improvement that
+appears in only one of three months is probably chance or a peculiarity of that month.
+
+## Stratified folds
+
+If the cut was random, the folds are random too. With a rare class one demands in addition that each fold contains the same share of positive cases
+(`StratifiedKFold`). For a regression with extreme values the target is divided into bins, and the folds are stratified by these bins. This does not
+change the mean of the estimate. It reduces the scatter between the folds.
+
+Both requirements, whole groups and equal shares, are fulfilled approximately by `StratifiedGroupKFold`.
+
+```python
+from sklearn.model_selection import StratifiedKFold
+
+spend = rng.lognormal(3, 1.3, 3000)  # a few huge values
+bins = pd.qcut(spend, 10, labels=False)
+for name, folds in (
+    (
+        "random",
+        KFold(5, shuffle=True, random_state=1).split(spend),
+    ),
+    (
+        "stratified by bins",
+        StratifiedKFold(5, shuffle=True, random_state=1).split(
+            spend, bins
+        ),
+    ),
+):
+    medians = [np.median(spend[b]) for _, b in folds]
+    print(f"{name:<19} medians per fold:", np.round(medians, 1))
+```
+
+```output
+random              medians per fold: [20.6 19.  20.7 20.5 20.5]
+stratified by bins  medians per fold: [20.3 20.4 20.3 20.2 20.5]
+```
+
+
+## One file with the folds
+
+The folds are computed once and saved as a file with two columns, the identifier and the number of the fold. Every model of every team member uses this file.
+There are two reasons. Scores are comparable only on the same folds. And the out-of-fold predictions of different models can later be combined
+only if they were made with the same division (Chapter 21).
+
+```python
+folds = pd.DataFrame({"row": np.arange(len(y)), "fold": -1})
+for k, (_, valid) in enumerate(
+    GroupKFold(5).split(X, y, customer)
+):
+    folds.loc[valid, "fold"] = k
+assert (folds.fold >= 0).all()
+per_customer = (
+    pd.Series(folds.fold.to_numpy()).groupby(customer).nunique()
+)
+print(
+    "rows per fold:",
+    folds.fold.value_counts().sort_index().tolist(),
+)
+print(
+    "largest number of folds for one customer:",
+    per_customer.max(),
+)
+```
+
+```output
+rows per fold: [1201, 1200, 1199, 1200, 1200]
+largest number of folds for one customer: 1
+```
+
+
+## When the evidence is mixed
+
+Sometimes the test file contains both known and new customers, or the public part covers the first weeks and the private part the rest. Then the
+validation should contain the same mixture. One can also compute two scores, one for the known and one for the new customers, and weight them with the
+shares in the test file.
+
+If the kind of the cut remains unclear, the next two chapters help: the comparison of one's own scores with the leaderboard, and a model that tries to
+distinguish the two files (Chapter 8).
+
+**Example 1.** In a competition about earthquakes in a laboratory the training file is one long recording, and the test file consists of short pieces from a
+later experiment. Participants with random folds obtained errors of 1.4 and saw 1.6 on the leaderboard. Neighbouring pieces of a recording are almost equal,
+so random folds had put twins on both sides. With folds made of whole earthquakes the validation rose to 1.9 at first. It now measured the real problem,
+and the features that improved it also improved the private score.
+
+## Summary
+
+A validation is right if it repeats the cut by which the test file was made. The comparison of the two files shows whether the cut was made by time, by group
+or at random. A wrong scheme gives wrong numbers and, worse, rewards the wrong features.
+
+Folds in time imitate the length and the gap of the test period. Stratification reduces the scatter. The folds are saved once and used by all models.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.model_selection import GroupKFold, KFold
+from sklearn.neighbors import KNeighborsRegressor
+
+rng = np.random.default_rng(0)
+t = np.arange(2000)
+wave = np.cumsum(rng.normal(size=2000))  # a slow random walk
+X = t.reshape(-1, 1)
+block = t // 200  # ten blocks in time
+
+def error(cv):
+    out = []
+    for a, b in cv.split(X, wave, block):
+        m = KNeighborsRegressor(3).fit(X[a], wave[a])
+        out.append(np.mean(np.abs(m.predict(X[b]) - wave[b])))
+    return np.mean(out)
+
+print(
+    "random folds: "
+    f"{error(KFold(5, shuffle=True, random_state=0)):.2f}"
+)
+print(f"whole blocks: {error(GroupKFold(5)):.2f}")
+```
+
+```output
+random folds: 0.68
+whole blocks: 5.47
+```
+
+
+Change the length of the blocks. From which length on does the error no longer grow, and why is the result of the random folds useless for a forecast?
+
+## Exercise
+
+### 1. Which cut?
+
+Describe the cut for each observation: (a) all test dates lie in the training period, and 2% of the test shops occur in training, (b) the test dates follow the
+training dates, and 98% of the shops are known, (c) no differences are found in any column.
+
+<details>
+<summary>Solution</summary>
+
+(a) By shop. (b) By time. (c) Random.
+</details>
+
+### 2. The gap
+
+The target is "cancels within 60 days". The test file begins directly after the training file. Why should the validation leave a gap of 60 days all the same?
+
+<details>
+<summary>Solution</summary>
+
+The labels of the last 60 training days depend on events inside the validation period. Without the gap the training would contain information from the
+validation period. At the time of the real prediction, labels of the last 60 days would not be known either.
+</details>
+
+### 3. A mixture of known and new
+
+Write a function that computes the score for known and for new groups separately and combines them with given shares.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def mixed_score(metric, y, p, is_known, share_known):
+    known = metric(y[is_known], p[is_known])
+    new = metric(y[~is_known], p[~is_known])
+    return (
+        known, new,
+        share_known * known + (1 - share_known) * new
+    )
+
+rng = np.random.default_rng(0)
+y = rng.normal(size=1000)
+is_known = rng.random(1000) < 0.8
+p = y + np.where(is_known, 0.5, 1.2) * rng.normal(size=1000)
+mse = lambda y, p: np.mean((y - p) ** 2)
+print(
+    [
+        round(float(v), 2)
+        for v in mixed_score(mse, y, p, is_known, 0.3)
+    ]
+)
+```
+
+```output
+[0.24, 1.46, 1.09]
+```
+
+
+The formula is exact for measures that are means over rows. For the AUC it is only an approximation.
+</details>
+
+### 4. Random folds that are right
+
+Each customer occurs on average ten times in the training file and ten times in the test file, and the cut was random. Should the folds keep customers together?
+
+<details>
+<summary>Solution</summary>
+
+No. In the test the model meets known customers, and it may use what it has learned about them. Folds by customer would underestimate the score and would
+reject useful features such as the history of a customer.
+</details>
+
+## References
+
+1. scikit-learn, [Cross-validation](https://scikit-learn.org/stable/modules/cross_validation.html). All classes for folds with pictures. Free.
+2. S. Raschka, "Model evaluation, model selection, and algorithm selection in machine learning" (2018),
+   [arXiv:1811.12808](https://arxiv.org/abs/1811.12808). A detailed overview of the methods. Free.
+3. Kaggle, [Competitions documentation](https://www.kaggle.com/docs/competitions). Free.

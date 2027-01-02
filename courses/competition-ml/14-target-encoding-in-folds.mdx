@@ -1,0 +1,355 @@
+---
+course: competition-ml
+chapter: 14-target-encoding-in-folds
+title: "Target Encoding in Practice"
+order: 14
+---
+
+## The strongest and most dangerous feature
+
+A table contains 5,000 merchants. For each merchant the mean of the target in the training data is a single number that says how risky it is. This **target encoding** is often the strongest feature of a competition, and it is the most frequent cause of a validation that looks wonderful and a leaderboard that does not.
+
+Data Wrangling & EDA, Chapter 23, explained the idea, the shrinkage and the leak of the own target. This chapter treats the questions that arise in a competition: how the encoding is nested into a cross-validation, how much shrinkage is right, which other statistics of the target are useful, and how the test rows are encoded.
+
+## Three ways to compute the same mean
+
+We compare three versions for data in which the merchant carries some information and another column with many values carries none.
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import KFold
+
+rng = np.random.default_rng(0)
+N, merchants = 24000, 1500
+risk = rng.normal(0, 0.9, merchants)
+df = pd.DataFrame({
+    "merchant": rng.integers(0, merchants, N),
+    "ticket": rng.integers(0, 4000, N),          # pure noise
+    "amount": rng.normal(size=N),
+})
+z = -1 + risk[df.merchant] + 0.5 * df.amount
+df["y"] = (rng.random(N) < 1 / (1 + np.exp(-z))).astype(int)
+train, test = df[:12000].copy(), df[12000:].copy()
+
+def encode(fit, apply, column, k=10):
+    prior = fit.y.mean()
+    s = fit.groupby(column).y.agg(["sum", "count"])
+    value = (s["sum"] + k * prior) / (s["count"] + k)
+    return apply[column].map(value).fillna(prior)
+
+def encode_in_folds(fit, column, k=10, folds=5, seed=0):
+    out = pd.Series(index=fit.index, dtype=float)
+    cv = KFold(folds, shuffle=True, random_state=seed)
+    for a, b in cv.split(fit):
+        out.iloc[b] = encode(
+            fit.iloc[a], fit.iloc[b], column, k
+        )
+    return out
+
+per_value = len(train) / train.ticket.nunique()
+print(f"{per_value:.1f} training rows per ticket")
+```
+
+```output
+3.2 training rows per ticket
+```
+
+The first function encodes one table with the targets of another. The second encodes the training table by folds, so that no row sees its own target. The naive version would encode the training table with itself.
+
+```python
+def evaluate(columns, method):
+    Xa, Xb = train[["amount"]].copy(), test[["amount"]].copy()
+    for c in columns:
+        if method == "naive":
+            Xa[c] = encode(train, train, c)
+        else:
+            Xa[c] = encode_in_folds(train, c)
+        Xb[c] = encode(train, test, c)
+    m = HistGradientBoostingClassifier(
+        max_iter=60, max_leaf_nodes=8, random_state=0
+    )
+    m.fit(Xa, train.y)
+    fit_auc = roc_auc_score(train.y, m.predict_proba(Xa)[:, 1])
+    return fit_auc, roc_auc_score(
+        test.y, m.predict_proba(Xb)[:, 1]
+    )
+
+print("columns             method     training    test")
+for columns in (["merchant"], ["merchant", "ticket"]):
+    for method in ("naive", "in folds"):
+        a, b = evaluate(columns, method)
+        print(
+            f"{' + '.join(columns):<19} {method:<10} "
+            f"{a:>7.3f} {b:>8.3f}"
+        )
+```
+
+```output
+columns             method     training    test
+merchant            naive        0.813    0.680
+merchant            in folds     0.685    0.689
+merchant + ticket   naive        0.919    0.585
+merchant + ticket   in folds     0.687    0.688
+```
+
+
+![Encoded value of a worthless column against the target](/figures/competition-ml/encoding-leak.png)
+*Figure 1. Encoding of the column `ticket`, which has no relation to the target. Computed with the own row, the encoding separates the classes. Computed in folds, it does not. (Simulated data.)*
+
+With the naive encoding the worthless column looks excellent in the training, because with three rows per value the mean contains the own answer. The model relies on it and fails in the test. The encoding in folds loses nothing.
+
+## Nesting in the cross-validation
+
+The score of a model with target encoding must be measured in the same way in which it will be used. In each outer fold the encoding is computed anew from the outer training part. This part receives its encoding by inner folds, and the outer validation part is encoded with the whole outer training part.
+
+It is a common mistake to encode the whole training file once by folds and then to run the cross-validation on the result. The rows of the outer training part then contain encodings that were computed with targets of the validation part. The following program measures the error.
+
+```python
+def cv_auc(nested, seed):
+    cv = KFold(5, shuffle=True, random_state=seed)
+    columns = ["merchant", "ticket"]
+    once = {
+        c: encode_in_folds(train, c, seed=seed) for c in columns
+    }
+    oof = np.zeros(len(train))
+    for a, b in cv.split(train):
+        ta, tb = train.iloc[a], train.iloc[b]
+        Xa, Xb = ta[["amount"]].copy(), tb[["amount"]].copy()
+        for c in columns:
+            if nested:
+                Xa[c] = encode_in_folds(ta, c, seed=seed + 50)
+                Xb[c] = encode(ta, tb, c)
+            else:
+                Xa[c], Xb[c] = once[c].iloc[a], once[c].iloc[b]
+        m = HistGradientBoostingClassifier(
+            max_iter=60, max_leaf_nodes=8, random_state=0
+        )
+        m.fit(Xa, ta.y)
+        oof[b] = m.predict_proba(Xb)[:, 1]
+    return roc_auc_score(train.y, oof)
+
+for nested in (False, True):
+    s = [cv_auc(nested, seed) for seed in range(4)]
+    print(f"{'nested' if nested else 'encoded once':<13}"
+          f" {np.mean(s):.4f} (scatter {np.std(s):.4f})")
+```
+
+```output
+encoded once  0.6694 (scatter 0.0026)
+nested        0.6681 (scatter 0.0033)
+```
+
+
+For a single encoding with moderate shrinkage the difference is small here. Both values lie a little below the test score of 0.688, because each fold has fewer rows for the encoding. This is the reason why the shortcut is popular. It becomes dangerous with many encoded columns, with small categories and with little shrinkage. Since the nested version costs only a few lines, it is the safer habit.
+
+`sklearn.preprocessing.TargetEncoder` contains the inner folds: `fit_transform` encodes by folds, and `transform` uses the whole training part. In a pipeline this gives the nested scheme automatically [1].
+
+## How much shrinkage?
+
+The constant $k$ pulls the mean of small categories towards the overall mean. Micci-Barreca proposed such formulas in 2001 [2]. If the category effects scatter with the variance $\tau^2$ and the target within a category with $\sigma^2$, the best value is
+
+$$
+k = \frac{\sigma^2}{\tau^2} . \tag{1}
+$$
+
+Strong categories need little shrinkage, and weak ones much. The value can be estimated from the data or tried out.
+
+```python
+print("k       AUC of the encoding alone: merchant   ticket")
+for k in (0.1, 3, 10, 30, 300):
+    a = [roc_auc_score(test.y, encode(train, test, c, k))
+         for c in ("merchant", "ticket")]
+    print(f"{k:<6} {a[0]:>34.4f} {a[1]:>8.4f}")
+g = train.groupby("merchant").y.agg(["mean", "count"])
+within = (g["mean"] * (1 - g["mean"]) * g["count"]).sum() / (
+    g["count"].sum() - len(g))
+between = g["mean"].var() - (within / g["count"]).mean()
+print(f"estimate by formula (1): k = {within / between:.0f}")
+```
+
+```output
+k       AUC of the encoding alone: merchant   ticket
+0.1                                0.6504   0.4986
+3                                  0.6509   0.4996
+10                                 0.6514   0.4993
+30                                 0.6507   0.5001
+300                                0.6502   0.5000
+estimate by formula (1): k = 8
+```
+
+
+The result is insensitive in a wide range. A factor of three in $k$ hardly matters, and the estimate lies in the good region.
+
+## Further statistics of the target
+
+The mean is not the only possibility. For a regression with skewed values the median, the quantiles and the standard deviation of the target in each category can be useful. In classification with several classes each class has its own rate. For a category and a time column the mean of the most recent target values can be better than that of all.
+
+Combined categories are encoded as well (Chapter 12). The pair merchant and hour has more values and fewer rows for each, so that it needs the shrinkage urgently. A good variant pulls the mean of the pair not towards the overall mean but towards the mean of the merchant.
+
+```python
+hours = 6
+night = rng.normal(0, 1.0, (merchants, hours))
+d = pd.DataFrame({"merchant": rng.integers(0, merchants, N),
+                  "hour": rng.integers(0, hours, N)})
+z = -1 + risk[d.merchant] + night[d.merchant, d.hour]
+d["y"] = (rng.random(N) < 1 / (1 + np.exp(-z))).astype(int)
+a, b = d[:16000], d[16000:]
+pair = lambda t: t.merchant * 10 + t.hour
+first = encode(a, b, "merchant", k=5)
+s = (
+    a.groupby(pair(a))
+    .y.agg(["sum", "count"])
+    .reindex(pair(b))
+    .fillna(0)
+)
+s.index = b.index
+to_mean = (s["sum"] + 5 * a.y.mean()) / (s["count"] + 5)
+to_merchant = (s["sum"] + 5 * first) / (s["count"] + 5)
+for name, v in (
+    ("merchant", first),
+    ("pair, towards the mean", to_mean),
+    ("pair, towards the merchant", to_merchant),
+):
+    print(f"{name:<27} {roc_auc_score(b.y, v):.3f}")
+```
+
+```output
+merchant                    0.663
+pair, towards the mean      0.660
+pair, towards the merchant  0.687
+```
+
+
+With fewer than two rows per pair the plain shrinkage loses the information about the merchant. The step-by-step version keeps both.
+
+## Order instead of folds
+
+CatBoost uses another scheme. The rows are put into a random order, and each row is encoded with the targets of the rows before it (Classical Machine Learning, Chapter 30). With dated rows the natural order takes the place of the random one. This is the earlier rate of Chapter 13, and it is the right choice if the test rows lie in the future.
+
+**Example 1.** A team reports a cross-validation of 0.94 and a public score of 0.79. The notebook computes 30 target encodings at the beginning, with the whole training file and without folds. After the change to nested folds the validation falls to 0.80 and agrees with the leaderboard. Of the 30 encodings five are
+useful, and with these alone both scores rise to 0.81.
+
+## Summary
+
+Target encoding replaces a category by the shrunken mean of the target. The training rows are encoded in folds, and the test rows with the whole training file. In a cross-validation this procedure is repeated inside of each outer fold.
+
+The shrinkage follows from the ratio of the variances, and its exact value is unimportant. Medians, rates of several classes and encodings of pairs extend the idea. With dated rows only earlier targets are used.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import KFold
+
+rng = np.random.default_rng(0)
+n = 10000
+y = pd.Series(rng.integers(0, 2, n))  # no feature helps
+print("rows per category   naive AUC   AUC in folds")
+for size in (2, 5, 20, 100):
+    c = pd.Series(rng.integers(0, n // size, n))
+    naive = y.groupby(c).transform("mean")
+    folds = pd.Series(0.5, index=y.index)
+    for a, b in KFold(5, shuffle=True, random_state=0).split(y):
+        mean = y.iloc[a].groupby(c.iloc[a]).mean()
+        folds.iloc[b] = c.iloc[b].map(mean).fillna(0.5)
+    print(f"{size:>17} {roc_auc_score(y, naive):>11.3f}"
+          f" {roc_auc_score(y, folds):>14.3f}")
+```
+
+```output
+rows per category   naive AUC   AUC in folds
+                2       0.868          0.496
+                5       0.752          0.497
+               20       0.622          0.491
+              100       0.557          0.502
+```
+
+
+The values in folds lie mostly a little below 0.5. Explain why: what does a positive row do to the mean of the other rows of its category?
+
+## Exercise
+
+### 1. By hand
+
+A merchant has four orders with the targets 1, 1, 0, 1. The overall rate is 0.2 and $k = 4$. Compute the shrunken rate.
+
+<details>
+<summary>Solution</summary>
+
+$(3 + 4 \cdot 0.2)/(4 + 4) = 0.475$.
+</details>
+
+### 2. Which rows are used?
+
+A cross-validation has five outer folds, and the encoding has five inner folds. With how many per cent of the training file is the encoding of a row in the outer training part computed, and with how many that of a row in the outer validation part?
+
+<details>
+<summary>Solution</summary>
+
+$0.8 \cdot 0.8 = 64\%$ and $80\%$.
+</details>
+
+### 3. The encoder of scikit-learn
+
+Build a pipeline with `TargetEncoder` for the two categories and boosting, and compare its cross-validation score with the nested version of this chapter.
+
+<details>
+<summary>Solution</summary>
+
+```python
+from sklearn.compose import make_column_transformer
+from sklearn.model_selection import cross_val_predict
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import TargetEncoder
+
+inner = KFold(5, shuffle=True, random_state=1)
+encoder = make_column_transformer(
+    (
+        TargetEncoder(smooth=10, cv=inner),
+        ["merchant", "ticket"],
+    ),
+    remainder="passthrough",
+)
+model = make_pipeline(encoder, HistGradientBoostingClassifier(
+    max_iter=60, max_leaf_nodes=8, random_state=0))
+X = train[["merchant", "ticket", "amount"]]
+p = cross_val_predict(
+    model,
+    X,
+    train.y,
+    method="predict_proba",
+    cv=KFold(5, shuffle=True, random_state=0),
+)[:, 1]
+print(f"pipeline {roc_auc_score(train.y, p):.4f},"
+      f" nested by hand {cv_auc(True, 0):.4f}")
+```
+
+```output
+pipeline 0.6640, nested by hand 0.6645
+```
+
+
+With `smooth="auto"` the encoder estimates the shrinkage for each category from the variances.
+</details>
+
+### 4. New categories in the test file
+
+All merchants in the test file are new. What does target encoding bring, and what would the validation with random folds say?
+
+<details>
+<summary>Solution</summary>
+
+Nothing: every test row receives the overall mean. With random folds the merchants are known, and the encoding looks very useful. Only folds by merchant show the truth, as in Chapter 5.
+</details>
+
+## References
+
+1. scikit-learn, [Target encoder's internal cross fitting](https://scikit-learn.org/stable/auto_examples/preprocessing/plot_target_encoder_cross_val.html). The same experiment with the built-in class. Free.
+2. D. Micci-Barreca, "A preprocessing scheme for high-cardinality categorical attributes in classification and prediction problems", *ACM SIGKDD Explorations* 3 (2001), 27–32, [doi:10.1145/507533.507538](https://doi.org/10.1145/507533.507538). The origin of the
+   shrunken encoding.
+3. M. Kuhn and K. Johnson, [*Feature Engineering and Selection*](https://feat.engineering/). Supervised encodings of categories. Free online.

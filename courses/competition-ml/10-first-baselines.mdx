@@ -1,0 +1,323 @@
+---
+course: competition-ml
+chapter: 10-first-baselines
+title: "The First Baselines"
+order: 10
+---
+
+## A ladder of simple models
+
+On the first day four models are trained: a constant, a model with a single feature, a linear model, and boosting with the default settings. None of them will win. Together they show what is difficult about the task.
+
+If the linear model is almost as good as boosting, the relations are nearly linear, and interactions play a small role. If a single feature reaches most of the score, it deserves a close look, perhaps as a leak (Chapter 3). If boosting is
+not better than the constant, either the features contain nothing or something is wrong in the program.
+
+This chapter builds the ladder, uses a learning curve to choose a practical amount of data, and derives the next steps from the results.
+
+## Preparing a table quickly
+
+The first models need numbers. Categories become codes, dates become a number of days, and missing values stay missing for boosting and are filled for the linear model. Everything else waits. A careful preparation on the first day is wasted if the task later turns out to
+be different.
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss, roc_auc_score
+from sklearn.model_selection import (
+    StratifiedKFold,
+    cross_val_predict,
+)
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+def quick_numbers(df):
+    out = pd.DataFrame(index=df.index)
+    for c in df.columns:
+        if pd.api.types.is_datetime64_any_dtype(df[c]):
+            out[c] = (df[c] - df[c].min()).dt.days
+        elif pd.api.types.is_numeric_dtype(df[c]):
+            out[c] = df[c].astype(float)
+        else:
+            codes = df[c].astype("category").cat.codes
+            out[c] = codes.where(codes >= 0).astype(float)
+    return out
+
+rng = np.random.default_rng(0)
+n = 20000
+raw = pd.DataFrame({
+    "age": rng.integers(18, 80, n).astype(float),
+    "city": rng.choice(["Dhaka", "Lima", "Oslo", "Rome"], n),
+    "joined": pd.Timestamp("2022-01-01")
+              + pd.to_timedelta(rng.integers(0, 900, n), "D"),
+    "orders": rng.poisson(3, n),
+    "returns": rng.poisson(0.5, n),
+    "rating": rng.normal(4, 0.6, n).clip(1, 5).round(1),
+})
+raw.loc[rng.random(n) < 0.15, "rating"] = np.nan
+ratio = raw.returns / (raw.orders + 1)
+z = (-1.5 + 3.0 * ratio + 0.9 * (raw.city == "Lima")
+     - 0.02 * (raw.age - 50) + 0.7 * raw.rating.isna())
+y = (
+    (rng.random(n) < 1 / (1 + np.exp(-z)))
+    .astype(int)
+    .to_numpy()
+)
+X = quick_numbers(raw)
+print(X.head(3).to_string())
+```
+
+```output
+    age  city  joined  orders  returns  rating
+0  70.0   0.0     841     4.0      1.0     4.6
+1  57.0   2.0     857     5.0      1.0     4.5
+2  49.0   1.0      60     4.0      0.0     3.3
+```
+
+
+## The ladder
+
+All steps use the same folds. For each step we note the score and the gain over the step before.
+
+```python
+cv = StratifiedKFold(5, shuffle=True, random_state=0)
+
+def oof(model, X):
+    return cross_val_predict(model, X, y, cv=cv,
+                             method="predict_proba")[:, 1]
+
+boosting = HistGradientBoostingClassifier(
+    max_iter=100, learning_rate=0.08, random_state=0)
+linear = make_pipeline(SimpleImputer(), StandardScaler(),
+                       LogisticRegression())
+small = HistGradientBoostingClassifier(
+    max_iter=20, random_state=0
+)
+single = {c: roc_auc_score(y, oof(small, X[[c]])) for c in X}
+best = max(single, key=single.get)
+
+ladder = {
+    "constant": np.full(n, y.mean()),
+    f"only {best}": oof(small, X[[best]]),
+    "linear": oof(linear, X),
+    "boosting": oof(boosting, X),
+}
+print(f"{'model':<14} log loss     AUC")
+for name, p in ladder.items():
+    print(
+        f"{name:<14} {log_loss(y, p):>8.4f} "
+        f"{roc_auc_score(y, p):>7.4f}"
+    )
+```
+
+```output
+model          log loss     AUC
+constant         0.6525  0.5000
+only returns     0.6174  0.6330
+linear           0.6017  0.6787
+boosting         0.5764  0.7172
+```
+
+
+![Scores of the four baselines](/figures/competition-ml/baseline-ladder.png)
+*Figure 1. AUC of the four baselines. The distances between the steps show what the task demands. (Simulated data.)*
+
+The step from the linear model to boosting is almost as large as that from a single column to all columns. Something in the data is not linear. Here it is the codes of the cities, whose order has no meaning, and the information that a rating is missing. Both can be given to the linear model as own columns, and we
+learn from this which features are worth building.
+
+## Single columns
+
+The list of the scores of single columns takes a minute and answers several questions at once. Which columns are strong? Are there suspiciously strong ones? Which ones seem to be useless?
+
+```python
+for c, a in sorted(single.items(), key=lambda t: -t[1]):
+    print(f"{c:<8} {a:.3f} {'#' * int(200 * (a - 0.5))}")
+```
+
+```output
+returns  0.633 ##########################
+age      0.582 ################
+city     0.574 ##############
+rating   0.548 #########
+orders   0.547 #########
+joined   0.497
+```
+
+
+A column with the value 0.5 is not necessarily useless. It may work only together with others. In this example the ratio of returns to orders carries the information, and each of the two alone shows only a part of it.
+
+## How many rows for experiments?
+
+If the training takes twenty minutes, one can try three ideas in an hour. With a tenth of the rows it may take one minute. The **learning curve** shows whether conclusions from a sample can be trusted. It
+gives the score for growing numbers of training rows.
+
+```python
+valid = np.arange(n) >= 15000
+print("rows     AUC")
+for m in (500, 1500, 5000, 15000):
+    model = HistGradientBoostingClassifier(
+        max_iter=100, learning_rate=0.08, random_state=0
+    )
+    model.fit(X[:m], y[:m])
+    p = model.predict_proba(X[valid])[:, 1]
+    print(f"{m:>5} {roc_auc_score(y[valid], p):.4f}")
+```
+
+```output
+rows     AUC
+  500 0.6573
+ 1500 0.6678
+ 5000 0.6951
+15000 0.7198
+```
+
+
+Two readings are possible. If the curve is still rising at the end, more data would help, and external data or pseudo-labels are worth considering (Chapter 23). If it is flat, more rows bring nothing and better features are needed.
+
+For experiments one chooses a size at which the curve has become fairly flat. Comparisons of features are then usually the same as with all rows. The final training uses everything.
+
+## Checking the program itself
+
+Before the first experiments the pipeline is tested with two artificial targets. With a randomly permuted target every model must return to the value of the constant. With a target that is computed directly from a feature the score must be
+nearly perfect. The first test finds leaks in the program, and the second finds errors in the alignment of rows.
+
+```python
+shuffled = rng.permutation(y)
+p = cross_val_predict(boosting, X, shuffled, cv=cv,
+                      method="predict_proba")[:, 1]
+print(f"permuted target: AUC {roc_auc_score(shuffled, p):.3f}")
+easy = (X["age"] > 40).astype(int)
+p = cross_val_predict(boosting, X, easy, cv=cv,
+                      method="predict_proba")[:, 1]
+print(f"easy target:     AUC {roc_auc_score(easy, p):.3f}")
+```
+
+```output
+permuted target: AUC 0.510
+easy target:     AUC 1.000
+```
+
+
+## The list of next steps
+
+At the end of the first day there is a list of questions, ordered by the expected gain. In this example it might contain the following points. The cities should be encoded without an order. Missing ratings need their own column. The ratio of returns to
+orders should be tried. The learning curve is still rising clearly, so that the amount of data matters.
+
+One should resist the temptation to tune the settings of the model on the first day. The gain is small compared with new features, and the best settings change when features are added.
+
+**Example 1.** A participant skips the baselines and builds a neural network with text, pictures and tables for three weeks. The network reaches an AUC of 0.81. A colleague asks for the value of boosting with the six columns of the table alone. It is 0.83, and the single
+column "number of earlier complaints" reaches 0.79. The three weeks had improved a part that contributed almost nothing.
+
+## Summary
+
+Four quick models show what a task demands: a constant, a single feature, a linear model and boosting. The distances between them point to leaks, nonlinear relations and missing information.
+
+The learning curve shows whether more data would help and which sample is sufficient for experiments. A permuted and an easy target test the program. Only then does the work on the features begin.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import LinearRegression
+
+rng = np.random.default_rng(0)
+Z = rng.normal(size=(6000, 5))
+targets = {
+    "linear": Z @ [1, 0.5, 0, 0, 0.2],
+    "product": Z[:, 0] * Z[:, 1],
+    "both": Z[:, 0] + Z[:, 1] * Z[:, 2],
+}
+for name, f in targets.items():
+    t = f + 0.5 * rng.normal(size=6000)
+    print(f"{name:<8}", end="")
+    for m in (LinearRegression(),
+              HistGradientBoostingRegressor(random_state=0)):
+        m.fit(Z[:4000], t[:4000])
+        print(f"{m.score(Z[4000:], t[4000:]):>8.3f}", end="")
+    print()
+```
+
+```output
+linear     0.838   0.819
+product   -0.006   0.736
+both       0.471   0.852
+```
+
+
+The columns show $R^2$ for the linear model and for boosting. Add a target for which a single threshold decides. Which of the two models wins, and by how much?
+
+## Exercise
+
+### 1. Reading the ladder
+
+Log loss: constant 0.52, best single feature 0.31, linear 0.305, boosting 0.30. What do you examine first?
+
+<details>
+<summary>Solution</summary>
+
+The single feature. It explains nearly everything and may be a leak. If it is legitimate, the task is nearly solved by it, and the other features should be judged by what they add to it.
+</details>
+
+### 2. Codes for a linear model
+
+Why is the code of the city (0, 1, 2, 3) suitable for boosting and unsuitable for a linear model?
+
+<details>
+<summary>Solution</summary>
+
+Boosting separates single codes by several splits. A linear model multiplies the code by one number and thus assumes that Oslo lies exactly between Lima and Rome in its effect. It needs one column per city.
+</details>
+
+### 3. Improving the linear model
+
+Add separate columns for the cities, for the missing rating and for the ratio of returns to orders to the linear model. How close does it come to boosting?
+
+<details>
+<summary>Solution</summary>
+
+```python
+X2 = X.copy()
+for city in ("Dhaka", "Lima", "Oslo", "Rome"):
+    X2[f"is_{city}"] = (raw.city == city).astype(float)
+X2["no_rating"] = raw.rating.isna().astype(float)
+X2["ratio"] = raw.returns / (raw.orders + 1)
+for name, model, data in (
+    ("linear, first version", linear, X),
+    ("linear, new columns", linear, X2),
+    ("boosting, first version", boosting, X),
+    ("boosting, new columns", boosting, X2),
+):
+    print(
+        f"{name:<24} {roc_auc_score(y, oof(model, data)):.4f}"
+    )
+```
+
+```output
+linear, first version    0.6787
+linear, new columns      0.7239
+boosting, first version  0.7172
+boosting, new columns    0.7165
+```
+
+
+With the right columns the linear model is better than boosting. The target was generated in exactly this form.
+</details>
+
+### 4. The sample for experiments
+
+The learning curve gives 0.801 with 20,000 rows, 0.812 with 100,000 and 0.815 with 800,000. One training takes 10 seconds, 1 minute and 12 minutes. Which size do you use for experiments with features, and which risk remains?
+
+<details>
+<summary>Solution</summary>
+
+100,000 rows: the score is close to the final one, and 60 experiments fit into an hour. Features for rare categories are underestimated in the sample, because each category has only an eighth of its rows. Such features are checked with all rows.
+</details>
+
+## References
+
+1. L. Grinsztajn, E. Oyallon and G. Varoquaux, "Why do tree-based models still outperform deep learning on tabular data?" (2022), [arXiv:2207.08815](https://arxiv.org/abs/2207.08815). Why boosting is the natural baseline for tables. Free.
+2. N. Erickson and others, "AutoGluon-Tabular: robust and accurate AutoML for structured data" (2020), [arXiv:2003.06505](https://arxiv.org/abs/2003.06505). What a fully automatic solution reaches on Kaggle data. Free.
+3. Kaggle Learn, [Feature engineering](https://www.kaggle.com/learn/feature-engineering). A short course with a baseline as the starting point. Free.

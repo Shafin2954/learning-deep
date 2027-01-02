@@ -1,0 +1,369 @@
+---
+course: competition-ml
+chapter: 13-features-from-the-past
+title: "Features From the Past"
+order: 13
+---
+
+## What was known in March
+
+A customer orders on 12 March. Will this order be returned? The history of the customer helps: the number of earlier orders, the share of earlier returns, the time since the last order. All these quantities belong to the moment of the order. The same customer has other values in June.
+
+The group statistics of Chapter 11 use all rows of a customer. They contain the later orders too. If the test rows lie in the future, or if the model must decide at the moment of the order, only the past may be used. This chapter shows four types of such features and how their correctness is tested.
+
+## Sorting first
+
+All calculations assume that the rows are sorted by customer and time. Afterwards the original order is restored through the index.
+
+```python
+import numpy as np
+import pandas as pd
+
+rng = np.random.default_rng(0)
+customers, n = 1500, 15000
+habit = rng.normal(-1.2, 1.3, customers)
+df = pd.DataFrame(
+    {
+        "customer": rng.integers(0, customers, n),
+        "time": pd.Timestamp("2025-01-01")
+        + pd.to_timedelta(
+            rng.integers(0, 365 * 24 * 60, n), "min"
+        ),
+        "amount": rng.lognormal(3.5, 0.6, n).round(2),
+    }
+)
+df["returned"] = (rng.random(n) < 1 / (1 + np.exp(
+    -habit[df.customer]))).astype(int)
+df = df.sort_values(["customer", "time"]).reset_index(drop=True)
+print(df.head(4).to_string())
+```
+
+```output
+   customer                time  amount  returned
+0         0 2025-01-25 22:02:00   49.44         1
+1         0 2025-01-29 07:01:00   13.23         0
+2         0 2025-02-03 17:55:00  136.75         0
+3         0 2025-03-07 21:12:00   17.57         0
+```
+
+
+## Values of the last event
+
+The simplest feature is the value of the previous row of the same customer. `shift(1)` inside of the group moves the column down by one row. The first row of each customer has no predecessor and receives a missing value, which is an information in itself: a new customer.
+
+```python
+g = df.groupby("customer")
+df["last_amount"] = g.amount.shift(1)
+df["last_returned"] = g.returned.shift(1)
+df["days_since_last"] = (
+    (df.time - g.time.shift(1)).dt.total_seconds() / 86400)
+df["change"] = df.amount / df.last_amount
+columns = ["amount", "last_amount", "last_returned",
+           "days_since_last"]
+print(df.loc[:3, columns].round(1).to_string())
+```
+
+```output
+   amount  last_amount  last_returned  days_since_last
+0    49.4          NaN            NaN              NaN
+1    13.2         49.4            1.0              3.4
+2   136.8         13.2            0.0              5.5
+3    17.6        136.8            0.0             32.1
+```
+
+
+The time since the last event is among the strongest features in many competitions about customers. Its counterpart, the time until the next event, may be used only if the next event is known, which is almost never the case in an application.
+
+## Statistics of the whole past
+
+The number of earlier rows is given by `cumcount`. The sum of the earlier values is the running sum minus the own value. Their quotient is the mean of the past.
+
+With a target such as "returned" this mean is the earlier return rate of the customer. At the beginning it is based on a few orders and is therefore shrunk towards the overall rate, as in formula (1) of Chapter 11.
+
+```python
+df["orders_before"] = g.cumcount()
+earlier_returns = g.returned.cumsum() - df.returned
+prior, k = 0.28, 3
+df["rate_before"] = (
+    (earlier_returns + k * prior) / (df.orders_before + k))
+amount_before = g.amount.cumsum() - df.amount
+df["mean_amount_before"] = (
+    amount_before / df.orders_before.where(df.orders_before > 0)
+)
+
+groups = pd.cut(df.rate_before, [0, 0.2, 0.3, 0.5, 1])
+print(df.groupby(groups, observed=True).returned
+        .agg(["mean", "size"]).round(3).to_string())
+```
+
+```output
+              mean  size
+rate_before
+(0.0, 0.2]   0.139  4950
+(0.2, 0.3]   0.254  4564
+(0.3, 0.5]   0.377  3983
+(0.5, 1.0]   0.604  1503
+```
+
+
+The earlier rate separates the customers well. We have used the target of other rows, but only of earlier ones. Is this allowed? It depends on the delay. If a return is registered two weeks after the order, the returns of the last two weeks were not yet known at the time of the new order. Then the running sum must stop two weeks
+earlier.
+
+## Windows of time
+
+The distant past is often less important than the recent one. Statistics over the last 30 days react to changes. With the `rolling` function of pandas a window can be given as a duration. The argument `closed="left"` excludes the own row.
+
+```python
+by_time = df.set_index("time").groupby("customer")
+recent = by_time.amount.rolling("30D", closed="left").agg(
+    ["count", "sum"]
+)
+df["orders_30d"] = recent["count"].fillna(0).to_numpy()
+df["sum_30d"] = recent["sum"].fillna(0).to_numpy()
+df["share_recent"] = df.orders_30d / df.orders_before.where(
+    df.orders_before > 0)
+print(df[["orders_before", "orders_30d", "sum_30d"]].describe()
+        .loc[["mean", "50%", "max"]].round(1).to_string())
+```
+
+```output
+      orders_before  orders_30d  sum_30d
+mean            5.0         0.8     31.2
+50%             5.0         1.0     16.2
+max            22.0         6.0    398.6
+```
+
+
+An alternative without a border is the exponentially weighted mean, in which each older value counts less by a constant factor. It needs one parameter and no window. Time Series & Forecasting, Chapter 11, describes it.
+
+![A window, the whole past, and the forbidden future](/figures/competition-ml/past-windows.png)
+*Figure 1. Which orders of a customer enter a feature of the order marked by the vertical line. The future orders on the right must never be used.*
+
+## Do the features help?
+
+The validation must lie in the future, as in the application. We train with the first nine months and test on the last three.
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
+
+# uses the future
+df["all_rate"] = (g.returned.transform("sum") - df.returned) / (
+    g.returned.transform("count") - 1
+)
+early = df.time < "2025-10-01"
+sets = {
+    "amount only": ["amount"],
+    "+ last event": [
+        "amount", "last_returned", "days_since_last"
+    ],
+    "+ rate before": ["amount", "rate_before", "orders_before"],
+    "+ rate with the future": ["amount", "all_rate"],
+}
+for name, columns in sets.items():
+    m = HistGradientBoostingClassifier(
+        max_iter=60, max_leaf_nodes=8, random_state=0
+    )
+    m.fit(df.loc[early, columns], df.returned[early])
+    p = m.predict_proba(df.loc[~early, columns])[:, 1]
+    print(
+        f"{name:<23} "
+        f"{roc_auc_score(df.returned[~early], p):.3f}"
+    )
+```
+
+```output
+amount only             0.478
++ last event            0.588
++ rate before           0.723
++ rate with the future  0.737
+```
+
+
+The rate with the future looks best and is useless. In the application the later returns do not exist. In a test file without targets the feature could not even be computed for the test rows in the same way.
+
+## A test for the future
+
+Errors in the calculation of such features are easily made and hard to see. A simple test finds them. We take one moment, delete all later rows, compute the features again and compare. A correct feature of an earlier row does not change.
+
+```python
+def features(d):
+    d = d.sort_values(["customer", "time"])
+    g = d.groupby("customer")
+    return pd.DataFrame(
+        {
+            "last_amount": g.amount.shift(1),
+            "mean_before": (g.amount.cumsum() - d.amount)
+            / g.cumcount(),
+            "mean_all": g.amount.transform("mean"),
+            "rank_in_group": g.amount.rank(pct=True),
+        }
+    )
+
+cut = pd.Timestamp("2025-07-01")
+full = features(df)[df.time < cut]
+past = features(df[df.time < cut]).loc[full.index]
+for c in full:
+    same = np.isclose(full[c], past[c], equal_nan=True)
+    print(
+        f"{c:<14} "
+        f"{'uses the future' if not same.all() else 'ok'} "
+        f"({1 - same.mean():.0%} changed)"
+    )
+```
+
+```output
+last_amount    ok (0% changed)
+mean_before    ok (0% changed)
+mean_all       uses the future (99% changed)
+rank_in_group  uses the future (85% changed)
+```
+
+
+The test belongs to every project with dated rows. It finds the future in statistics, in ranks, in scaling and in filled gaps alike.
+
+## Equal times and missing history
+
+Two details cause trouble in practice. If several rows have exactly the same time, "earlier" is not defined. Orders in the same shopping basket must not see each other's answers. One then computes the statistics for each basket and shifts them by one basket.
+
+New customers have no history. Boosting handles the missing values. It is useful to add the number of earlier rows, because the model can then trust a rate of 50% after 20 orders more than one after two.
+
+If the test period is long, the history of a test row ends at the end of the training file, unless the test file contains the intermediate events. A validation should imitate this: for a row two months after the cut the last two months of targets are not available.
+
+**Example 1.** In a competition on loan applications a team uses "number of earlier loans" and "share of late payments so far". For the training rows both are computed up to the day of the application. For the test rows a mistake in a merge uses the whole table. The validation shows 0.79 and the leaderboard 0.71. The test
+with the deleted future finds the error in ten minutes.
+
+## Summary
+
+Features from the past describe each event with the knowledge of its moment. The last value, the time since the last event, the running mean and statistics over a window are the usual types. Targets of earlier rows may be used if they were known at that time.
+
+Correctness is tested by deleting the later rows and computing again. The validation lies in the future and imitates the age that the history has in the test file.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import pandas as pd
+
+d = pd.DataFrame(
+    {
+        "user": ["a", "a", "a", "a", "b", "b"],
+        "day": pd.to_datetime(
+            [
+                "2025-01-01", "2025-01-05", "2025-01-20",
+                "2025-03-01", "2025-01-02", "2025-01-03"
+            ]
+        ),
+        "value": [1, 2, 3, 4, 10, 20],
+    }
+)
+v = d.groupby("user").value
+d["previous"] = v.shift(1)
+d["mean_before"] = (v.cumsum() - d.value) / v.cumcount()
+# contains the own row
+d["wrong"] = v.cumsum() / (v.cumcount() + 1)
+window = d.set_index("day").groupby("user").value.rolling(
+    "20D", closed="left").sum()
+d["sum_20d"] = window.to_numpy()
+d["day"] = d.day.dt.strftime("%d %b")
+print(d.round(2).to_string(index=False))
+```
+
+```output
+user    day  value  previous  mean_before  wrong  sum_20d
+   a 01 Jan      1       NaN          NaN    1.0      NaN
+   a 05 Jan      2       1.0          1.0    1.5      1.0
+   a 20 Jan      3       2.0          1.5    2.0      3.0
+   a 01 Mar      4       3.0          2.0    2.5      NaN
+   b 02 Jan     10       NaN          NaN   10.0      NaN
+   b 03 Jan     20      10.0         10.0   15.0     10.0
+```
+
+
+Add the exponentially weighted mean of the past with `v.transform(lambda s: s.shift(1).ewm(alpha=0.5).mean())` and check it by hand for user a.
+
+## Exercise
+
+### 1. By hand
+
+A customer has orders with the amounts 10, 30, 20 and 60 in this order. Give for the fourth order the last amount, the mean of the past, and the ratio of the amount to this mean.
+
+<details>
+<summary>Solution</summary>
+
+20, 20, and 3.
+</details>
+
+### 2. Allowed or not?
+
+The model decides at the moment of the order. Which features are allowed: the number of orders of this customer in the same month, the number of orders before this one in the same month, the mean delivery time of earlier orders, the rating that the customer gives for this order?
+
+<details>
+<summary>Solution</summary>
+
+The second and the third are allowed, the third only for orders already delivered. The first contains later orders, and the fourth does not exist yet.
+</details>
+
+### 3. A delay of fourteen days
+
+Returns are known fourteen days after the order. Compute for each order the number of returns of the customer that were known at its time.
+
+<details>
+<summary>Solution</summary>
+
+```python
+known = df.loc[df.returned == 1, ["customer", "time"]].copy()
+known["time"] += pd.Timedelta(days=14)
+known = known.sort_values("time")
+known["known_returns"] = (
+    known.groupby("customer").cumcount() + 1
+)
+orders = df[["customer", "time", "returned"]].sort_values(
+    "time"
+)
+out = pd.merge_asof(orders, known, on="time", by="customer")
+out["known_returns"] = out.known_returns.fillna(0).astype(int)
+print(
+    out.known_returns.value_counts()
+    .sort_index()
+    .head(5)
+    .to_string()
+)
+print(
+    "mean without delay:",
+    round(float((g.returned.cumsum() - df.returned).mean()), 2),
+    " with delay:", round(float(out.known_returns.mean()), 2)
+)
+```
+
+```output
+known_returns
+0    6895
+1    3411
+2    1797
+3    1149
+4     714
+mean without delay: 1.45  with delay: 1.33
+```
+
+
+`merge_asof` finds for each order the last known state before its time.
+</details>
+
+### 4. A long test period
+
+The training file ends on 30 June, and the test file covers July to September without targets. The feature "return rate so far" is computed for September rows with the returns until June. How should the feature be computed for the training rows?
+
+<details>
+<summary>Solution</summary>
+
+With a history of comparable age. For a training row the history should end a random number of days earlier, between zero and three months, or the training is divided into three models for the distances of one, two and three months. Otherwise the model learns to trust a fresh history that does not exist in the
+test period.
+</details>
+
+## References
+
+1. pandas, [Group by: split-apply-combine](https://pandas.pydata.org/docs/user_guide/groupby.html). `shift`, `cumsum` and windows in groups. Free.
+2. C. S. Bojer and J. P. Meldgaard, "Kaggle forecasting competitions: an overlooked learning opportunity" (2020), [arXiv:2009.07701](https://arxiv.org/abs/2009.07701). Features from the past in the winning solutions. Free.
+3. S. Kaufman, S. Rosset, C. Perlich and O. Stitelman, "Leakage in data mining: formulation, detection, and avoidance", *ACM Transactions on Knowledge Discovery from Data* 6 (2012),
+   [doi:10.1145/2382577.2382579](https://doi.org/10.1145/2382577.2382579). The principle that no feature may be newer than the decision.

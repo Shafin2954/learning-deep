@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Draw the explanatory figures of the Applied / Competition ML course.
+
+    python tools/figures/competition_ml.py            # all figures
+    python tools/figures/competition_ml.py leaderboard-noise  # only these
+
+Files go to web/public/figures/competition-ml/<name>.png. Names describe the picture, not the
+chapter number, so renumbering a course never breaks a link.
+"""
+import sys
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "web/public/figures/competition-ml"
+BLUE, ORANGE, AQUA, INK, MUTED, GRID = "#257de0", "#f47230", "#00b894", "#191919", "#666666", "#e6e6e6"
+plt.rcParams.update({
+    "font.family": "DejaVu Sans", "font.size": 11, "text.color": INK, "axes.labelcolor": MUTED,
+    "xtick.color": MUTED, "ytick.color": MUTED, "axes.edgecolor": GRID, "axes.titlesize": 12,
+    "axes.titlecolor": INK, "axes.spines.top": False, "axes.spines.right": False,
+    "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8, "axes.axisbelow": True,
+})
+
+
+def arrow(ax, tail, tip, color, lw=2.4):
+    ax.annotate("", xy=tip, xytext=tail, arrowprops=dict(arrowstyle="-|>", color=color, lw=lw,
+                shrinkA=0, shrinkB=0, mutation_scale=16), zorder=4)
+
+
+def label(ax, xy, text, **kw):
+    ax.text(*xy, text, color=kw.pop("color", INK), zorder=6,
+            bbox=dict(facecolor="white", edgecolor="none", pad=1.2, alpha=0.9), **kw)
+
+
+def plane(ax, xlim, ylim):
+    ax.set_xlim(*xlim); ax.set_ylim(*ylim); ax.set_aspect("equal")
+    ax.axhline(0, color="#bdbdbd", lw=1, zorder=1); ax.axvline(0, color="#bdbdbd", lw=1, zorder=1)
+    ax.tick_params(length=0)
+
+
+FIGS = {}
+
+
+def figure(f):
+    FIGS[f.__name__.replace("_", "-")] = f
+
+
+@figure
+def competition_data():
+    fig, ax = plt.subplots(figsize=(8.2, 2.7)); ax.axis("off"); ax.set_xlim(0, 13); ax.set_ylim(-.9, 2.9)
+    def box(x, w, c, a, t, s):
+        ax.add_patch(plt.Rectangle((x, 0), w, 1.5, facecolor=c, alpha=a, edgecolor=c, lw=1.5)); ax.text(x + w / 2, .95, t, ha="center", va="center"); ax.text(x + w / 2, .45, s, ha="center", va="center", fontsize=9)
+    box(0, 7.6, BLUE, .22, "training rows", "features and answers"); box(8, 1.2, ORANGE, .45, "public", "20%"); box(9.2, 3.8, ORANGE, .18, "private", "80%"); ax.text(3.8, 1.85, "train.csv", ha="center", color=MUTED); ax.text(10.5, 1.85, "test.csv: features only", ha="center", color=MUTED); ax.text(3.8, -.45, "own validation", ha="center", fontsize=9.5); ax.text(8.6, -.45, "score at once", ha="center", fontsize=9.5); ax.text(11.2, -.45, "score after the end", ha="center", fontsize=9.5); return fig
+
+
+@figure
+def loss_concentration():
+    r = np.random.default_rng(0); y = r.lognormal(5, .8, 20000); p = np.median(y) * np.exp(.5 * r.normal(size=20000)); fig, ax = plt.subplots(figsize=(6.8, 3.8)); q = np.arange(1, 20001) / 200
+    for l, c, n, x in (((y - p) ** 2, ORANGE, "squared error", 7), (abs(y - p), BLUE, "absolute error", 21), ((np.log1p(y) - np.log1p(p)) ** 2, AQUA, "squared log error", 0)):
+        s = np.cumsum(np.sort(l)[::-1]); s = 100 * s / s[-1]; ax.plot(q, s, color=c, lw=2.3)
+        if x: k = np.searchsorted(q, x); ax.text(*((8, 96) if x == 7 else (30, 58)), n, va="center")
+        else: k = np.searchsorted(q, 42); ax.annotate(n, (42, s[k]), (52, 76), va="center", arrowprops=dict(arrowstyle="-", color=MUTED, lw=.9))
+    ax.set_xlim(0, 100); ax.set_ylim(0, 102); ax.set_xlabel("share of the cases in %, largest errors first"); ax.set_ylabel("share of the total error in %"); return fig
+
+
+@figure
+def id_leak():
+    r = np.random.default_rng(0); n = 6000; c = np.repeat([0, 1, 2], [1500, 2500, 2000]); i = np.arange(n) * 3 + r.integers(0, 3, n); a = r.integers(20, 90, n); k = np.array([1.2, -1.5, -.2])[c] + .02 * (a - 55); y = r.random(n) < 1 / (1 + np.exp(-k)); w = 200; m = np.convolve(y, np.ones(w) / w, "valid"); fig, ax = plt.subplots(figsize=(7.4, 3.2)); ax.plot(i[w // 2:w // 2 + len(m)], 100 * m, color=BLUE, lw=1.9); ax.axhline(100 * y.mean(), color=MUTED, lw=1, ls="--"); ax.text(8200, 100 * y.mean() + 2, "mean of all rows", ha="center", color=MUTED)
+    for x, t, h in ((2250, "first clinic", 84), (8200, "second clinic", 29), (15000, "third clinic", 57)): ax.text(x, h, t, ha="center")
+    ax.set_ylim(0, 100); ax.set_xlabel("identifier"); ax.set_ylabel("positive cases in %"); return fig
+
+
+@figure
+def shake_up():
+    fig, A = plt.subplots(1, 2, figsize=(8.4, 4)); r = np.random.default_rng(1); t = r.normal(0, .003, 1000)
+    for ax, e, n in zip(A, (.0005, .005), ("small error", "large error")):
+        a, b = [(-(t + r.normal(0, s, 1000))).argsort().argsort() + 1 for s in (e, e / 2)]; ax.plot(a, b, "o", color=BLUE, ms=3, alpha=.45, mew=0); k = a <= 10; ax.plot(a[k], b[k], "o", color=ORANGE, ms=5.5); ax.set_title(n, pad=18); ax.set_xlabel("public rank"); ax.set_xlim(-20, 1010); ax.set_ylim(-20, 1010); ax.set_aspect("equal"); ax.text(-5, 1030, "public top 10 in orange", va="bottom", fontsize=9, color=MUTED)
+    A[0].set_ylabel("private rank"); return fig
+
+
+@figure
+def split_types():
+    fig, A = plt.subplots(1, 3, figsize=(8.8, 3.1)); r = np.random.default_rng(3); R, K = 9, 22
+    for ax, t in zip(A, ("random", "by time", "by customer")):
+        ax.grid(False)
+        for i in range(R):
+            for k in range(K):
+                if t == "random": u = r.random(); g = 2 if u < .25 else 1 if u < .45 else 0
+                elif t == "by time": g = 2 if k > 16 else 1 if k > 12 else 0
+                else: g = 2 if i in (1, 6) else 1 if i in (3, 8) else 0
+                ax.add_patch(plt.Rectangle((k, i), .86, .8, color=(BLUE, AQUA, ORANGE)[g], alpha=(.35, .8, .8)[g], lw=0))
+        ax.set_xlim(0, K); ax.set_ylim(0, R); ax.set_xticks([]); ax.set_yticks([]); ax.set_xlabel("time"); ax.set_title(t); [s.set_visible(False) for s in ax.spines.values()]
+    A[0].set_ylabel("customers"); fig.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=c, alpha=a) for c, a in ((BLUE, .35), (AQUA, .8), (ORANGE, .8))], labels=["training", "validation", "test file"], loc="lower center", ncol=3, frameon=False, bbox_to_anchor=(.5, 0)); [ax.set_xlabel("time\n\n") for ax in A]; return fig
+
+
+@figure
+def cv_vs_public():
+    r = np.random.default_rng(0); k = 15; q = .850 + .012 * r.random(k); f = .030 * r.random(k); fig, A = plt.subplots(1, 2, figsize=(8.2, 3.7), sharey=True)
+    for ax, g, t in zip(A, (0 * f, f), ("healthy", "misleading")):
+        c = q + .012 + g + r.normal(0, .001, k); p = q + r.normal(0, .002, k); ax.plot(c, p, "o", color=BLUE, ms=7); x = np.array([.855, .895]); ax.plot(x, x, color=MUTED, lw=1, ls="--"); ax.set_title(t); ax.set_xlim(.857, .907); ax.set_ylim(.844, .868); ax.set_xlabel("own validation")
+    A[0].set_ylabel("public score"); A[0].text(.8695, .8665, "equal scores", color=MUTED, ha="left"); return fig
+
+
+@figure
+def repeats_noise():
+    m = np.arange(1, 26); fig, ax = plt.subplots(figsize=(7, 3.6))
+    for s, c, n in ((.0030, ORANGE, "different folds"), (.0015, BLUE, "the same folds")): ax.plot(m, 1000 * s / np.sqrt(m), "o-", color=c, ms=4, lw=1.8); ax.text(25.4, 1000 * s / 5 + (.03 if s < .002 else .1), n, va="bottom")
+    ax.axhline(.25, color=MUTED, lw=1, ls="--"); ax.text(1, .12, "needed to recognize a gain of 0.0005", color=MUTED, va="center", fontsize=9.5); ax.set_xlim(0, 31); ax.set_ylim(0, 3.2); ax.set_xticks([1, 5, 10, 15, 20, 25]); ax.set_xlabel("number of repetitions"); ax.set_ylabel("standard error × 1000"); return fig
+
+
+@figure
+def adversarial_scores():
+    import pandas as pd
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.model_selection import StratifiedKFold, cross_val_predict
+    r = np.random.default_rng(0)
+    def make(n, t): a = r.normal(45, 12, n); return np.column_stack([a, r.lognormal(7.5 + .06 * t, .4, n), r.normal(10 + 1.5 * t, 1, n), r.poisson(4, n), 30 + (.5 - .5 * t) * (a - 45) + r.normal(0, 8, n)])
+    X = np.vstack([make(4000, 0), make(3000, 1)]); o = np.r_[np.zeros(4000), np.ones(3000)]; fig, A = plt.subplots(1, 2, figsize=(8.4, 3.4), sharey=True)
+    for ax, c, t in zip(A, ([0, 1, 2, 3, 4], [0, 1, 3, 4]), ("all columns", "without the app version")):
+        p = cross_val_predict(HistGradientBoostingClassifier(max_iter=60, max_leaf_nodes=8, random_state=0), X[:, c], o, cv=StratifiedKFold(5, shuffle=True, random_state=0), method="predict_proba")[:, 1]; b = np.linspace(0, 1, 31)
+        for k, q, n in ((0, BLUE, "training rows"), (1, ORANGE, "test rows")): h, _ = np.histogram(p[o == k], b, density=True); ax.stairs(h, b, color=q, lw=2, fill=False); ax.stairs(h, b, color=q, alpha=.15, fill=True)
+        ax.set_title(t); ax.set_xlabel('probability "test file"'); ax.set_xlim(0, 1)
+    A[0].text(.15, 2.9, "training rows"); A[0].text(.62, 2.9, "test rows"); A[0].set_ylabel("density"); return fig
+
+
+@figure
+def weighted_fit():
+    r = np.random.default_rng(2); f = lambda x: np.sin(1.5 * x) + .3 * x; a = r.normal(0, 1, 250); y = f(a) + .3 * r.normal(size=250); w = np.exp(-.5 * ((a - 1.2) / .8) ** 2 + .5 * a ** 2); g = np.linspace(-2.6, 3.4, 200); fig, (ax, bx) = plt.subplots(2, 1, figsize=(7.2, 4.9), sharex=True, height_ratios=[3, 1]); ax.scatter(a, y, s=12 * w / w.mean() + 3, color=MUTED, alpha=.35, lw=0); ax.plot(g, f(g), color=INK, lw=1.3, ls="--")
+    for ww, c in ((None, BLUE), (np.sqrt(w), ORANGE)): k = np.polyfit(a, y, 1, w=ww); ax.plot(g, np.polyval(k, g), color=c, lw=2.3); v = np.polyval(k, -2.1 if ww is None else -1.9); ax.text(-2.55, np.polyval(k, -2.55) + (-.1 if ww is None else .12), "without weights" if ww is None else "with weights", va="top" if ww is None else "bottom")
+    ax.text(2.95, f(2.95) - .1, "truth", ha="left", va="top"); ax.set_ylim(-2.6, 2.3); ax.set_ylabel("target"); d = lambda x, m, s: np.exp(-.5 * ((x - m) / s) ** 2) / s
+    for m, s, c, n, x in ((0, 1, BLUE, "training data", -1.9), (1.2, .8, ORANGE, "test data", 2.45)): bx.fill_between(g, d(g, m, s), color=c, alpha=.3, lw=0); bx.text(x, .62, n, ha="center")
+    bx.set_yticks([]); bx.grid(False); bx.set_xlabel("feature"); return fig
+
+
+@figure
+def baseline_ladder():
+    n = ["constant", "best single column", "linear model", "boosting"]; v = [.5, .633, .679, .717]; fig, ax = plt.subplots(figsize=(7, 2.8)); y = np.arange(4)[::-1]; ax.hlines(y, .5, v, color=BLUE, lw=5, alpha=.35); ax.plot(v, y, "o", color=BLUE, ms=10)
+    for a, b in zip(v, y): ax.text(a + .006, b, f"{a:.3f}", va="center")
+    ax.set_yticks(y, n); ax.tick_params(axis="y", labelcolor=INK, length=0); ax.set_xlim(.495, .73); ax.set_ylim(-.6, 3.6); ax.set_xlabel("AUC"); ax.grid(axis="y", visible=False); return fig
+
+
+@figure
+def group_ratio():
+    r = np.random.default_rng(0); L = r.lognormal(3.5, .8, 400); s = r.integers(0, 400, 12000); a = L[s] * r.lognormal(0, .5, 12000); u = np.log(a / L[s]); y = r.random(12000) < 1 / (1 + np.exp(2.5 - 1.8 * u)); m = np.bincount(s, a, 400) / np.bincount(s, minlength=400); fig, A = plt.subplots(1, 2, figsize=(8.4, 3.4), sharey=True)
+    for ax, v, t, k in zip(A, (a, a / m[s]), ("amount", "amount / mean of the shop"), ((3, 400), (.15, 5))):
+        b = np.geomspace(*k, 31)
+        for q, c in ((~y, BLUE), (y, ORANGE)): h = np.histogram(v[q], b)[0] / q.sum(); ax.stairs(100 * h, b, color=c, lw=2); ax.stairs(100 * h, b, color=c, alpha=.15, fill=True)
+        ax.set_xscale("log"); ax.set_xlabel(t)
+    A[0].set_xticks([5, 20, 100, 400], ["5", "20", "100", "400"]); A[1].set_xticks([.2, .5, 1, 2, 5], ["0.2", "0.5", "1", "2", "5"]); [x.minorticks_off() for x in A]; A[0].set_ylabel("share of the orders in %"); A[1].text(.47, 7.4, "normal", ha="right"); A[1].text(2.1, 7.4, "fraudulent"); return fig
+
+
+@figure
+def count_effect():
+    r = np.random.default_rng(0); n = 200000; w = r.random(n) < .15; b = np.where(w, r.integers(1000, 31000, n), r.zipf(1.6, n).clip(max=2000)); y = r.random(n) < 1 / (1 + np.exp(1.5 + 2.5 * w - .03 * r.integers(0, 24, n))); c = np.bincount(b)[b] / 10; e = [0, .35, 1.05, 3, 10, 100, 1000, 1e5]; n_ = ["1–3", "4–10", "11–30", "31–100", "101–1,000", "1,001–10,000", "over 10,000"]; v = [100 * y[(c > l) & (c <= h)].mean() for l, h in zip(e, e[1:])]; fig, ax = plt.subplots(figsize=(7.6, 3.3)); ax.bar(range(7), v, color=BLUE, width=.72); [ax.text(i, q + .5, f"{q:.0f}%", ha="center") for i, q in enumerate(v)]; ax.set_xticks(range(7), n_, fontsize=9.5); ax.set_xlabel("occurrences of the browser version"); ax.set_ylabel("click rate in %"); ax.grid(axis="x", visible=False); ax.set_ylim(0, 31); return fig
+
+
+@figure
+def past_windows():
+    fig, ax = plt.subplots(figsize=(8, 2.9)); x = np.array([.4, 1.3, 2.9, 3.6, 5.2, 6.1, 6.6, 8.4, 9.3]); k = 6.1; ax.axis("off"); ax.set_xlim(-2.2, 10.2); ax.set_ylim(-.9, 3.6)
+    for y, a, b, c, t in ((2.6, 0, 6.0, BLUE, "whole past"), (1.6, 3.9, 6.0, BLUE, "last 30 days"), (.6, 0, 10, ORANGE, "all rows")):
+        ax.add_patch(plt.Rectangle((a, y - .3), b - a, .6, color=c, alpha=.16, lw=0)); ax.text(-.2, y, t, ha="right", va="center")
+        for q in x: u = a <= q <= b and (q != k or c == ORANGE); ax.plot(q, y, "o", color=(c if u else "white"), mec=(c if u else MUTED), ms=8)
+    ax.plot([k, k], [-.1, 3.2], color=INK, lw=1.4); ax.text(k, 3.3, "this order", ha="center"); ax.annotate("", (10.1, -.35), (0, -.35), arrowprops=dict(arrowstyle="-|>", color=MUTED)); ax.text(3, -.75, "past", ha="center", color=MUTED); ax.text(8.1, -.75, "future", ha="center", color=MUTED); return fig
+
+
+@figure
+def encoding_leak():
+    import pandas as pd
+    r = np.random.default_rng(1); n = 12000; c = r.integers(0, 4000, n); y = pd.Series((r.random(n) < .3).astype(int)); f = r.integers(0, 5, n); s = y.groupby(c); k = 10; p = y.mean(); a = (s.transform("sum") + k * p) / (s.transform("count") + k); b = np.zeros(n)
+    for q in range(5): t = y[f != q].groupby(c[f != q]).agg(["sum", "count"]).reindex(c[f == q]).fillna(0).to_numpy(); b[f == q] = (t[:, 0] + k * p) / (t[:, 1] + k)
+    fig, A = plt.subplots(1, 2, figsize=(8.4, 3.3), sharey=True); e = np.linspace(.16, .56, 21)
+    for ax, v, t in zip(A, (a, b), ("computed with the own row", "computed in folds")):
+        for q, col in ((0, BLUE), (1, ORANGE)): h = np.histogram(v[y == q], e)[0] / (y == q).sum(); ax.stairs(100 * h, e, color=col, lw=2); ax.stairs(100 * h, e, color=col, alpha=.15, fill=True)
+        ax.set_title(t); ax.set_xlabel("encoded value")
+    A[0].text(.17, 14.3, "target 0"); A[0].text(.43, 12, "target 1"); A[0].set_ylabel("share of the rows in %"); return fig
+
+
+@figure
+def missing_blocks():
+    r = np.random.default_rng(3); M = np.column_stack([np.repeat((r.random(60) < s)[:, None], k, 1) for k, s in ((5, .15), (8, .35), (3, .6))]); p = r.permutation(16); fig, A = plt.subplots(1, 2, figsize=(8, 3.7), sharey=True)
+    for ax, m, t in zip(A, (M[:, p], M), ("columns as given", "columns sorted by pattern")): ax.imshow(np.where(m[..., None], np.array([.15, .49, .88]), np.array([.93, .94, .95])), aspect="auto", interpolation="nearest"); ax.set_title(t); ax.grid(False); ax.set_xlabel("columns"); ax.set_xticks([]); ax.set_yticks([]); [ax.axvline(x - .5, color="white", lw=1) for x in range(1, 16)]
+    A[0].set_ylabel("rows"); return fig
+
+
+@figure
+def entity_keys():
+    P = ((100, .10), (100, .48), (6, .38), (100, .64)); fig, ax = plt.subplots(figsize=(6.8, 3.9)); n = ["bank", "bank + region", "bank + region + age", "bank + region + first day"]; o = [(-8, 9, "right"), (-8, 9, "right"), (9, 0, "left"), (-9, 9, "right")]
+    for (x, y), t, (a, b, h) in zip(P, n, o): g = t.endswith("day"); ax.plot(x, y, "o", color=ORANGE if g else BLUE, ms=10); ax.annotate(t, (x, y), (a, b), textcoords="offset points", ha=h, va="center")
+    ax.set_xlim(0, 105); ax.set_ylim(0, .75); ax.set_xlabel("rows with partners in %"); ax.set_ylabel("agreement of the targets"); return fig
+
+
+if __name__ == "__main__":
+    OUT.mkdir(parents=True, exist_ok=True)
+    for name in sys.argv[1:] or FIGS:
+        fig = FIGS[name](); fig.tight_layout(); fig.savefig(OUT / f"{name}.png", dpi=160, facecolor="white"); plt.close(fig); print(name)
