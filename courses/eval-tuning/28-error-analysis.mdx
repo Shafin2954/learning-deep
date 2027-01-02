@@ -1,0 +1,292 @@
+---
+course: eval-tuning
+chapter: 28-error-analysis
+title: "Error Analysis"
+order: 28
+---
+
+## Where the errors are
+
+A model for recognizing spoken commands has an error rate of 8%. This number does not say what should be done next. Somebody
+listens to a hundred of the wrong cases and makes a list. In 41 of them there is music in the background, in 23 the speaker
+has a strong accent, in 15 the label is wrong, and the rest is mixed. Now the next step is clear.
+
+**Error analysis** is the systematic examination of the cases in which a model is wrong. It usually brings more than another
+round of tuning. This chapter describes the reading of errors, the search for weak groups, and the decision about what is
+worth improving.
+
+## Reading a hundred errors
+
+The simplest method is also the most effective. One draws a random sample of about a hundred errors, looks at each, and
+writes down a cause. The categories arise while reading. The result is a table with numbers, and every number has an upper
+limit for a gain attached to it. If 41% of the errors come from music in the background and this cause is removed completely,
+the error rate falls from 8 to 4.7% at best.
+
+Three rules make the work reliable. The sample is random and does not consist of the most curious cases. It comes from
+validation data, because reading the test data would spoil them. And a comparison sample of correct cases is read as well. If
+40% of these contain music too, the music is not the cause.
+
+With $n$ errors read and the share $\hat p$ of a category the standard error is $\sqrt{\hat p(1 - \hat p)/n}$. For a hundred
+cases it is at most 5 points. This is precise enough for deciding between large and small causes.
+
+## Slices
+
+With tables the causes can be searched with the computer. A **slice** is a group of cases that is described by a simple
+condition, for example "region = north and age < 25". For each slice the error is compared with that of the other cases.
+
+```python
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+from sklearn.ensemble import HistGradientBoostingClassifier
+
+rng = np.random.default_rng(0); n = 12000
+df = pd.DataFrame({"region": rng.choice(["north", "south", "east", "west"], n), "device": rng.choice(["phone", "tablet", "desktop"], n, p=[0.5, 0.2, 0.3]), "age": rng.integers(18, 80, n), "visits": rng.poisson(4, n)})
+z = 1.2 * (df.visits - 4) / 2 + 0.03 * (df.age - 45) + 0.5 * (df.device == "desktop"); weak = (df.region == "north") & (df.device == "tablet"); y = (rng.random(n) < 1 / (1 + np.exp(-np.where(weak, -0.6 * z, 2.2 * z)))).astype(int)      # a hidden group behaves differently
+X = df.assign(region=df.region.astype("category").cat.codes, device=df.device.astype("category").cat.codes); a, b = slice(0, 5000), slice(5000, None); m = HistGradientBoostingClassifier(max_iter=30, max_leaf_nodes=6, random_state=0).fit(X.drop(columns="region")[a], y[a])
+V = df[b].assign(age=pd.cut(df[b].age, [17, 30, 45, 60, 80]).astype(str), visits=pd.cut(df[b].visits, [-1, 2, 4, 6, 99]).astype(str)); err = pd.Series((m.predict(X.drop(columns="region")[b]) != y[b]).astype(float), index=V.index)
+print(f"error rate {err.mean():.3f}")
+for c in ("region", "device"): print(err.groupby(V[c]).agg(["mean", "size"]).round(3).T.to_string())
+```
+
+```output
+error rate 0.194
+region      east     north     south      west
+mean       0.169     0.256     0.182     0.168
+size    1791.000  1780.000  1683.000  1746.000
+device   desktop     phone    tablet
+mean       0.167     0.171     0.288
+size    2114.000  3457.000  1429.000
+```
+
+The single columns show a higher error in the north and for tablets. The cause lies in their combination, which is found only
+by examining pairs.
+
+## Searching many slices
+
+Combinations of two conditions already give hundreds of slices. With so many comparisons some look bad by chance. A search
+must therefore combine three things: the size of the effect, a test, and a correction for the number of tests. Chung and
+others describe such a search in their tool Slice Finder [1].
+
+For a slice with $n_1$ cases and the error $e_1$, and the remaining $n_2$ cases with the error $e_2$, the test statistic is
+the difference divided by its standard error. The $p$-values are then treated with the method of Benjamini and Hochberg
+(Probability & Statistics, Chapter 26).
+
+```python
+from itertools import combinations
+
+def slices(V, err, size=60):
+    out = []
+    for cols in [(c,) for c in V] + list(combinations(V, 2)):
+        for key, g in err.groupby([V[c] for c in cols]):
+            r = err.drop(g.index)
+            if len(g) >= size: out.append((" & ".join(f"{c}={k}" for c, k in zip(cols, key if isinstance(key, tuple) else (key,))), len(g), g.mean(), (g.mean() - r.mean()) / np.sqrt(g.var() / len(g) + r.var() / len(r))))
+    t = pd.DataFrame(out, columns=["slice", "n", "error", "z"]).sort_values("z", ascending=False).reset_index(drop=True); p = norm.sf(t.z); t["keep"] = p <= np.maximum.accumulate((p <= 0.05 * np.arange(1, len(t) + 1) / len(t))[::-1])[::-1] * 0.05 * np.arange(1, len(t) + 1) / len(t); return t
+t = slices(V, err); print(f"{len(t)} slices tested, {t.keep.sum()} kept"); print(t.head(6).round(3).to_string(index=False))
+```
+
+```output
+99 slices tested, 27 kept
+                        slice    n  error      z  keep
+ region=north & device=tablet  370  0.630 18.007  True
+                visits=(2, 4] 2787  0.276 13.562  True
+ age=(45, 60] & visits=(2, 4]  686  0.356  9.488  True
+                device=tablet 1429  0.288  9.130  True
+device=tablet & visits=(2, 4]  563  0.345  7.952  True
+                 region=north 1780  0.256  7.145  True
+```
+
+![Error rate and size of all tested slices](/figures/eval-tuning/slice-search.png)
+*Figure 1. Error rate against size for all slices with one or two conditions. The curve is the limit for a single test at the level of 5%. Small slices scatter widely by chance, and one combination stands out clearly. (Simulated data.)*
+
+The combination of north and tablet heads the list with an error above 60%. Some of the other slices overlap with it. The
+cases with three or four visits have another reason. They lie near the border of the decision, where every model has a high
+error, and nothing needs to be repaired there. After a problem has been found, its cases are removed and the search is
+repeated, in order to see whether something else remains.
+
+## Learning where the errors are
+
+Another way uses a model. A small tree is trained to predict the *error* of each case from the features. Its leaves are
+slices with high and low error rates. It finds combinations of more than two conditions and chooses the borders of numbers
+itself. It is trained on one half of the validation data and checked on the other, because its leaves are chosen for a high
+error.
+
+```python
+from sklearn.tree import DecisionTreeClassifier, export_text
+
+D = pd.get_dummies(df[b][["region", "device"]], dtype=float).assign(age=df[b].age, visits=df[b].visits); h = np.arange(len(D)) % 2 == 0
+e = DecisionTreeClassifier(max_leaf_nodes=5, min_samples_leaf=100, random_state=0).fit(D[h], err[h]); leaf = e.apply(D[~h]); tr = e.apply(D[h]); print(export_text(e, feature_names=list(D), decimals=1, show_weights=False).replace("class: 0.0", "leaf").replace("class: 1.0", "leaf"))
+print("error in the leaves (first half → second half):", "  ".join(f"{err[h][tr == k].mean():.2f} → {err[~h][leaf == k].mean():.2f}" for k in np.unique(tr)))
+```
+
+```output
+|--- visits <= 5.5
+|   |--- visits <= 1.5
+|   |   |--- leaf
+|   |--- visits >  1.5
+|   |   |--- device_tablet <= 0.5
+|   |   |   |--- leaf
+|   |   |--- device_tablet >  0.5
+|   |   |   |--- region_north <= 0.5
+|   |   |   |   |--- leaf
+|   |   |   |--- region_north >  0.5
+|   |   |   |   |--- leaf
+|--- visits >  5.5
+|   |--- leaf
+
+error in the leaves (first half → second half): 0.06 → 0.08  0.08 → 0.08  0.22 → 0.23  0.22 → 0.23  0.60 → 0.56
+```
+
+## Bias or noise?
+
+A high error in a slice has different causes, and each has its own remedy.
+
+| Finding | Likely cause | Remedy |
+|---|---|---|
+| The model is wrong there also on the training data | the model is too simple or a feature is missing | features, interactions, a more flexible model |
+| Good on training data, bad on validation data | too few cases in the slice | more data, weights, stronger penalty |
+| People disagree about the labels too | noise in the labels or a real limit | clearer rules for labels, accept the error |
+| The errors began at a certain date | the data have changed | Data Wrangling & EDA, Chapter 30 |
+
+In the example the model does not know the region. This is the reason for the errors. The second model receives the region
+and has trees that can combine it with the device.
+
+```python
+m2 = HistGradientBoostingClassifier(max_iter=60, max_leaf_nodes=10, random_state=0).fit(X[a], y[a]); e2 = m2.predict(X[b]) != y[b]; w = weak[b].to_numpy()
+print(f"error in the slice: before {err[w].mean():.3f}, after {e2[w].mean():.3f};  all other cases: before {err[~w].mean():.3f}, after {e2[~w].mean():.3f};  total: {err.mean():.3f} → {e2.mean():.3f}")
+```
+
+```output
+error in the slice: before 0.630, after 0.432;  all other cases: before 0.170, after 0.170;  total: 0.194 → 0.183
+```
+
+The error in the slice falls by a third and remains high. Only about 250 training cases belong to this slice, and its rule is
+the opposite of the general one. The next remedy is therefore more data from the north, or a model of its own for this group.
+
+## The largest errors first
+
+Besides the slices, single cases deserve attention: those with the highest loss. A model that was very sure and wrong has met
+either a wrong label, a rare situation or a fault in the processing. Reading the fifty cases with the largest loss regularly
+uncovers errors in the data. The next chapter uses this idea for the search for wrong labels.
+
+## From the list to the next step
+
+After the analysis every cause has a size, a possible gain and a cost. The order of the work follows from the gain per unit
+of work and not from the technical appeal. The possible gain of a slice is its share of all cases times the excess of its
+error over the rest. A slice with 2% of the cases and an error of 50% offers at most one point of the total error, whereas a
+slice with 30% of the cases and an error that is 5 points too high offers 1.5 points.
+
+The size is not the only criterion. An error for a small group may be unacceptable for reasons of safety or fairness, however
+small its contribution to the average is. Such slices are placed on a permanent list, and their error is reported for each
+new version of the model, together with the total. In this way an improvement of the average cannot hide a loss in an
+important group.
+
+**Example 1.** A team for the recognition of products in photographs has worked on a larger network for two months and gained 0.4
+points. An afternoon with 120 wrong pictures shows that 38 of them contain two products, and that the label names the one in
+the background. A rule for the labels, "the product nearest to the centre", and a correction of 900 training pictures bring 1.9
+points within two weeks. The team introduces a fixed date each month for reading errors.
+
+## Summary
+
+Error analysis examines where and why a model fails. Reading a random sample of errors gives a table of causes with their
+possible gains. Slices are groups described by simple conditions. A search through many of them needs a correction for the
+number of tests.
+
+The remedy depends on the cause: missing features, too few cases, unclear labels or changed data. The order of the work
+follows from the possible gain and the cost. Important groups are followed permanently.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from scipy.stats import norm
+
+rng = np.random.default_rng(0); n = 4000; err = rng.random(n) < 0.10; F = rng.integers(0, 5, (n, 8))          # errors without any pattern
+z = []
+for i in range(8):
+    for j in range(i + 1, 8):
+        for a in range(5):
+            for b in range(5): s = (F[:, i] == a) & (F[:, j] == b); z.append((err[s].mean() - err[~s].mean()) / np.sqrt(0.09 * (1 / s.sum() + 1 / (~s).sum())))
+z = np.array(z); print(f"{len(z)} slices, largest z {z.max():.2f}; 'significant' without correction: {np.sum(z > norm.ppf(0.95))}, with the limit of Bonferroni ({norm.ppf(1 - 0.05 / len(z)):.2f}): {np.sum(z > norm.ppf(1 - 0.05 / len(z)))}")
+s = rng.random(n) < 0.03; err2 = np.where(s, rng.random(n) < 0.25, err); print(f"a real slice with 3% of the cases and an error of 25%: z = {(err2[s].mean() - err2[~s].mean()) / np.sqrt(0.09 * (1 / s.sum() + 1 / (~s).sum())):.1f}")
+```
+
+```output
+700 slices, largest z 3.87; 'significant' without correction: 34, with the limit of Bonferroni (3.80): 1
+a real slice with 3% of the cases and an error of 25%: z = 4.6
+```
+
+How small may a real slice be, so that it is still found after the correction?
+
+## Exercise
+
+### 1. Possible gains
+
+The error rate is 12%. Of 150 errors read, 60 have the cause A, 45 the cause B and 45 others. The work for A would take 6
+weeks and remove half of its errors, that for B 1 week and remove a third. What should be done first?
+
+<details>
+<summary>Solution</summary>
+
+A: $12 \cdot 0.4 \cdot 0.5 = 2.4$ points, 0.4 per week. B: $12 \cdot 0.3/3 = 1.2$ points in one week. B first, then A.
+</details>
+
+### 2. The comparison sample
+
+Among 100 errors 35 were recorded at night. Among 100 correct cases 31 were. What do you conclude?
+
+<details>
+<summary>Solution</summary>
+
+The difference of 4 points is smaller than its standard error, $\sqrt{0.35 \cdot 0.65/100 + 0.31 \cdot 0.69/100} = 6.6$
+points. The night is not recognizable as a cause.
+</details>
+
+### 3. Slices of a regression
+
+Write a function that lists for a regression the mean error (with its sign) and the mean absolute error of each group of a
+column. Test it with a model that predicts too low values in one group.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import pandas as pd
+
+def report(g, y, p): e = y - p; return pd.DataFrame({"n": e.groupby(g).size(), "mean error": e.groupby(g).mean(), "± (95%)": 1.96 * e.groupby(g).std() / np.sqrt(e.groupby(g).size()), "mean absolute": e.abs().groupby(g).mean()}).round(2)
+
+rng = np.random.default_rng(0); g = pd.Series(rng.choice(["a", "b", "c"], 900)); y = pd.Series(rng.normal(10, 2, 900)); p = y + rng.normal(0, 1, 900) - 0.8 * (g == "b"); print(report(g, y, p).to_string())
+```
+
+```output
+     n  mean error  ± (95%)  mean absolute
+a  287        0.13     0.12           0.83
+b  286        0.78     0.12           1.07
+c  327       -0.02     0.11           0.82
+```
+
+The sign matters: a systematic deviation can be corrected, and pure scatter cannot.
+</details>
+
+### 4. Why two halves?
+
+Explain why the error of a slice that was found by a search is overestimated on the same data, and how large the effect is
+for random slices of 60 cases with an error rate of 10%, if 500 slices are searched.
+
+<details>
+<summary>Solution</summary>
+
+The slice was chosen as the maximum of many noisy values, as in Chapter 15. The standard error is $\sqrt{0.09/60} = 0.039$,
+and the largest of 500 values lies about three standard errors above the mean, which gives an apparent error of about 21%
+without any real problem.
+</details>
+
+## References
+
+1. Y. Chung, T. Kraska, N. Polyzotis, K. H. Tae and S. E. Whang, "Automated data slicing for model validation: a big data –
+   AI integration approach" (2018), [arXiv:1807.06068](https://arxiv.org/abs/1807.06068). The tool Slice Finder. Free.
+2. M. Mitchell and others, "Model cards for model reporting" (2018), [arXiv:1810.03993](https://arxiv.org/abs/1810.03993). A
+   form for reporting the quality in groups. Free.
+3. scikit-learn, [Metrics and scoring](https://scikit-learn.org/stable/modules/model_evaluation.html). The measures that can
+   be computed for each slice. Free.

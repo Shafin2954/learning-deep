@@ -1,0 +1,308 @@
+---
+course: eval-tuning
+chapter: 31-experiment-tracking
+title: "Keeping Track of Experiments"
+order: 31
+---
+
+## The model of last March
+
+In March somebody obtained an AUC of 0.874. In June nobody can reach more than 0.861. Was it another version of the data, a
+setting that was never written down, or a lucky seed? The file is called `final_v2_new.ipynb`, and its cells were run in an
+unknown order.
+
+An experiment that cannot be repeated is only an anecdote. This chapter describes what must be recorded, how a small store
+for experiments works, what tools like MLflow add, and how an honest report is written.
+
+## What determines a result
+
+A result is a function of five things: the code, the data, the settings, the random numbers and the software. If all of them
+are recorded, it can be repeated.
+
+- **Code.** The identifier of the commit in the version control, and a note whether there were changes that had not been
+  committed.
+- **Data.** A fingerprint of the content, the query or file it came from, and the division into training and test.
+- **Settings.** All of them, also those that were left at their default values, since defaults change between versions.
+- **Random numbers.** The seeds for the division, for the model and for the sampling.
+- **Software.** The versions of Python and of the important libraries.
+
+The results are stored next to them: all measures and not only the favourite one, the predictions for the validation cases,
+the time, and a sentence that says *why* the experiment was made.
+
+## Fingerprints
+
+A **hash** turns any content into a short code of fixed length. The same content gives the same code, and the smallest change
+gives another. Two data sets with the same hash are equal for all practical purposes. The name of a file says nothing, and
+its hash says everything about equality.
+
+```python
+import hashlib, json
+import numpy as np
+import pandas as pd
+
+def fingerprint(obj):
+    if isinstance(obj, pd.DataFrame): raw = pd.util.hash_pandas_object(obj, index=False).values.tobytes() + "|".join(f"{c}:{t}" for c, t in obj.dtypes.items()).encode()
+    elif isinstance(obj, np.ndarray): raw = str((obj.shape, obj.dtype)).encode() + obj.tobytes()
+    else: raw = json.dumps(obj, sort_keys=True).encode()
+    return hashlib.sha256(raw).hexdigest()[:10]
+
+df = pd.DataFrame({"a": [1, 2, 3], "b": [0.5, 0.25, 0.125]}); other = df.copy(); other.loc[2, "b"] = 0.1250001
+print("data        ", fingerprint(df), " a tiny change", fingerprint(other)); print("settings    ", fingerprint({"depth": 3, "rate": 0.1}), " another order of the keys", fingerprint({"rate": 0.1, "depth": 3}))
+```
+
+```output
+data         935ddd1f59  a tiny change f2a13ccb1c
+settings     4b684d5177  another order of the keys 4b684d5177
+```
+
+For settings the keys are sorted first, so that the same settings in another order give the same fingerprint. In this way an
+experiment that was already made can be recognized before it is run again.
+
+## A small store
+
+The simplest store is a text file with one line of JSON for each experiment. Lines are only added and never changed. This
+format can be read by every program, survives a crash, and is easily compared in the version control.
+
+```python
+import platform, tempfile, time
+from pathlib import Path
+import sklearn
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import log_loss, roc_auc_score
+
+class Store:
+    def __init__(self, path): self.path = Path(path)
+    def run(self, name, why, settings, data, job):
+        start = time.time(); rec = {"name": name, "why": why, "settings": settings, "data": fingerprint(data), "software": {"python": platform.python_version(), "sklearn": sklearn.__version__}}; rec["id"] = fingerprint({k: rec[k] for k in ("settings", "data", "software")})
+        if any(r["id"] == rec["id"] for r in self.all()): print(f"{name}: already done"); return
+        try: rec |= {"status": "ok", "metrics": job(data, **settings)}
+        except Exception as e: rec |= {"status": f"failed: {type(e).__name__}", "metrics": {}}
+        rec["seconds"] = round(time.time() - start, 1); self.path.open("a").write(json.dumps(rec) + "\n")
+    def all(self): return [json.loads(l) for l in self.path.open()] if self.path.exists() else []
+
+def train(D, max_leaf_nodes, learning_rate, seed):
+    r = np.random.default_rng(seed); i = r.permutation(len(D)); a, b = i[:3000], i[3000:]; X, y = D.drop(columns="y").to_numpy(), D.y.to_numpy(); p = HistGradientBoostingClassifier(max_iter=60, max_leaf_nodes=max_leaf_nodes, learning_rate=learning_rate, random_state=seed).fit(X[a], y[a]).predict_proba(X[b])[:, 1]
+    return {"auc": round(float(roc_auc_score(y[b], p)), 4), "log_loss": round(float(log_loss(y[b], p)), 4)}
+rng = np.random.default_rng(0); D = pd.DataFrame(rng.normal(size=(5000, 6)), columns=list("abcdef")); D["y"] = (rng.random(5000) < 1 / (1 + np.exp(-(D.a + D.b * D.c)))).astype(int)
+st = Store(Path(tempfile.mkdtemp()) / "runs.jsonl")
+for seed in (0, 1, 2): st.run("small trees", "baseline", {"max_leaf_nodes": 4, "learning_rate": 0.1, "seed": seed}, D, train); st.run("large trees", "does depth help the interaction?", {"max_leaf_nodes": 31, "learning_rate": 0.1, "seed": seed}, D, train)
+st.run("small trees", "once more", {"max_leaf_nodes": 4, "learning_rate": 0.1, "seed": 0}, D, train); st.run("broken", "a wrong setting", {"max_leaf_nodes": 1, "learning_rate": 0.1, "seed": 0}, D, train)
+T = pd.json_normalize(st.all()); print(T[["id", "name", "settings.seed", "status", "metrics.auc", "metrics.log_loss"]].to_string(index=False))
+```
+
+```output
+small trees: already done
+        id        name  settings.seed                        status  metrics.auc  metrics.log_loss
+6717d752bd small trees              0                            ok       0.7434            0.6023
+97b4b0f020 large trees              0                            ok       0.7471            0.5987
+8aa450383f small trees              1                            ok       0.7372            0.6051
+80a26c9de8 large trees              1                            ok       0.7387            0.6072
+8b1ca6585c small trees              2                            ok       0.7462            0.6012
+e8be1c3b83 large trees              2                            ok       0.7357            0.6067
+2ea756624b      broken              0 failed: InvalidParameterError          NaN               NaN
+```
+
+Failed experiments are stored too. They prevent others from repeating the same mistake, and they belong to the number of
+trials that an honest report needs (Chapter 15).
+
+![What belongs to the record of an experiment](/figures/eval-tuning/experiment-record.png)
+*Figure 1. The inputs and results that are stored for each experiment. The identifier is computed from the inputs, so that equal experiments are recognized.*
+
+## From the store to a comparison
+
+With a complete store the analysis is a matter of a few lines. Experiments that differ only in the seed are averaged, and the
+differences are computed for equal seeds.
+
+```python
+W = T[T.status == "ok"].pivot(index="settings.seed", columns="name", values="metrics.auc"); dif = W["small trees"] - W["large trees"]
+print(W.to_string()); print(f"small minus large trees: {dif.mean():+.4f} ± {dif.std(ddof=1) / np.sqrt(len(dif)):.4f} (standard error over the seeds)")
+```
+
+```output
+name           large trees  small trees
+settings.seed
+0                   0.7471       0.7434
+1                   0.7387       0.7372
+2                   0.7357       0.7462
+small minus large trees: +0.0018 ± 0.0044 (standard error over the seeds)
+```
+
+## Repeating exactly
+
+Even with fixed seeds a second run is not always identical. Sums of floating-point numbers depend on the order of the terms,
+and several threads finish in changing order. On graphics processors many operations are not deterministic unless this is
+requested. Small differences of this kind are harmless, as long as they are known.
+
+Two levels should be distinguished. **Repeatable** means that the same code with the same data gives the same number, at
+least within a small tolerance. **Robust** means that other seeds and divisions lead to the same *conclusion*. The second is
+more important. A result that exists only for the seed 42 is repeatable and worthless.
+
+A test belongs to the routine: once a week an old experiment is chosen at random and run again from its record. Only such a
+test shows whether the records are really complete.
+
+## Tools
+
+For one person a file is enough. Several people with thousands of experiments need more: a server, a page with plots, a place
+for files. **MLflow** is the best-known free tool [1]. Its basic terms correspond to those above. An *experiment* contains
+*runs*, a run has *parameters*, *metrics* and *artifacts* (files such as models and plots). In addition there is a register
+of models that records which version is used in operation. Optuna stores its trials in a database and can pass them on to
+MLflow.
+
+Large data sets do not belong in the version control of the code. Tools such as DVC store them elsewhere and keep only their
+fingerprints together with the code.
+
+The choice of the tool is less important than the habit. A complete file that everybody fills in is better than a server with
+half of the experiments.
+
+## The report
+
+A reader must be able to judge how much a result is worth. The following points should be found in every report, and they
+summarize this course.
+
+1. The question, the decision that depends on it, and the measure with the reason for its choice (Chapters 1–6).
+2. The simple baselines and the value of the best possible or the human performance, if known.
+3. The origin of the data, the division, and the reason why it corresponds to the later use (Chapter 12).
+4. The number of all trials and the budget for tuning of each compared method (Chapters 13–20).
+5. The result with an interval, and for comparisons the paired difference (Chapters 7 and 14).
+6. The errors in important groups and typical wrong cases (Chapters 28 and 30).
+7. The known limits: for which cases the model was not tested and must not be used.
+8. The record that allows a repetition.
+
+Pineau and others describe how such a checklist was introduced at a large conference, and that the share of papers with
+published code rose considerably afterwards [2].
+
+**Example 1.** Two colleagues obtain 0.874 and 0.861 with "the same" model. Both have a record. The settings, the seeds and
+the code agree. The fingerprint of the data differs. The older file contained 1,900 customers twice, since the export had
+been run two times, and some copies lay in the test part. The value of March was wrong, and the one of June was right.
+Without the fingerprint the search might have lasted for weeks, or the old value would have become the official target.
+
+## Summary
+
+A result is determined by code, data, settings, random numbers and software. All five are recorded automatically, and hashes
+serve as fingerprints of data and settings. A file with one line for each experiment is a sufficient store for a single
+person, and tools such as MLflow help teams.
+
+Repeatable results have the same numbers, and robust ones lead to the same conclusion with other seeds. A good report
+contains baselines, intervals, the number of trials, the errors in groups and the limits of the model.
+
+## Try it Yourself
+
+```python
+import hashlib, json
+
+def chain(records):                                                      # each line contains the hash of the line before it
+    out, last = [], ""
+    for r in records: last = hashlib.sha256((last + json.dumps(r, sort_keys=True)).encode()).hexdigest()[:12]; out.append({**r, "hash": last})
+    return out
+def check(log):
+    last = ""
+    for i, r in enumerate(log):
+        last = hashlib.sha256((last + json.dumps({k: v for k, v in r.items() if k != "hash"}, sort_keys=True)).encode()).hexdigest()[:12]
+        if last != r["hash"]: return f"changed from line {i + 1} on"
+    return "complete and unchanged"
+log = chain([{"run": i, "auc": 0.80 + 0.01 * i} for i in range(5)]); print([r["hash"] for r in log]); print(check(log)); log[2]["auc"] = 0.95; print(check(log))
+```
+
+```output
+['be0d2ac94c4d', 'eabc75eddf33', '48876d7568cb', 'dc13adbb2755', '9b665d240c87']
+complete and unchanged
+changed from line 3 on
+```
+
+Such a chain shows later changes of old records. Extend the program so that a deleted line is discovered as well. Why is the
+last line a special case?
+
+## Exercise
+
+### 1. What is missing?
+
+A note says: "XGBoost, depth 6, rate 0.05, AUC 0.91, good!" List what is missing for a repetition and for a judgement.
+
+<details>
+<summary>Solution</summary>
+
+Repetition: data and division, the other settings, the number of trees, the seed, the versions, the code. Judgement: the
+baseline, the interval, the number of trials, whether 0.91 was measured on validation or test data, and the purpose.
+</details>
+
+### 2. The same and not the same
+
+Why does the sum of the numbers 0.1, 0.2 and 0.3 depend on the order, and what follows for the comparison of two runs?
+
+<details>
+<summary>Solution</summary>
+
+Floating-point numbers are rounded after each addition, and $(0.1 + 0.2) + 0.3$ differs from $0.1 + (0.2 + 0.3)$ in the last
+digit. Results should be compared with a tolerance, and a fingerprint should be computed from rounded predictions, if threads
+may change the order.
+</details>
+
+### 3. Fingerprints of data
+
+Write a function that gives the same fingerprint for two tables that contain the same rows in different order. When is this
+desired, and when is it dangerous?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import hashlib
+import numpy as np
+import pandas as pd
+
+def unordered(df): h = np.sort(pd.util.hash_pandas_object(df[sorted(df.columns)], index=False).to_numpy()); return hashlib.sha256(h.tobytes()).hexdigest()[:10]
+df = pd.DataFrame({"a": range(5), "b": list("vwxyz")}); print(unordered(df), unordered(df.sample(frac=1, random_state=0)), unordered(df.iloc[:4]))
+```
+
+```output
+62206f24d8 62206f24d8 e9355121a5
+```
+
+It is useful for exports from a database, whose order is arbitrary. It is dangerous if the division into training and test
+data depends on the order of the rows, because equal fingerprints then do not guarantee equal results.
+</details>
+
+### 4. A plan for a report
+
+Take a model that you have trained in one of the earlier courses and write a report with the eight points of this chapter.
+Which point was the most difficult to answer afterwards?
+
+<details>
+<summary>Solution</summary>
+
+There is no fixed solution. For most projects the number of trials and the exact division cannot be reconstructed. These are
+the two entries that should be recorded automatically from the first day.
+</details>
+
+## Under the Trench
+
+Rare and advanced topics you should at least know the name of. You won't need them daily, but you'll stop being surprised
+when you meet them.
+
+- **Conformal prediction sets** — sets of classes that contain the right one with a guaranteed frequency, built from the
+  scores on held-out data.
+- **Influence functions** — estimate how a prediction would change if one training case were removed, without training again.
+- **Data Shapley** — the Shapley value with training cases as players, which measures what each case contributes to the
+  quality.
+- **Concept activation vectors** — test whether a network uses a concept that people understand, such as "striped", by a
+  direction in its inner representation.
+- **Partial AUC** — the area under the ROC curve within the range of false positive rates that is acceptable in use.
+- **Always-valid inference** — intervals that remain correct although one looks at a running comparison every day.
+- **Population-based training** — changes the settings of many parallel networks during their training and copies the good
+  ones.
+- **Multi-fidelity Gaussian processes** — combine cheap rough trials and expensive exact ones in one surrogate model.
+- **Population stability index** — a common number for the change of a distribution in operation, with rules of thumb for
+  alarms.
+- **Causal fairness** — asks whether a decision would have been the same if the person had belonged to the other group, with
+  a causal model.
+
+## References
+
+1. MLflow, [documentation](https://mlflow.org/docs/latest/). Runs, parameters, metrics, artifacts and the register of models.
+   Free.
+2. J. Pineau and others, "Improving reproducibility in machine learning research" (2020),
+   [arXiv:2003.12206](https://arxiv.org/abs/2003.12206). The checklist and its effect. Free.
+3. M. Mitchell and others, "Model cards for model reporting" (2018), [arXiv:1810.03993](https://arxiv.org/abs/1810.03993). A
+   form for the report about a model. Free.
+4. T. Gebru and others, "Datasheets for datasets" (2018), [arXiv:1803.09010](https://arxiv.org/abs/1803.09010). The same for
+   data. Free.

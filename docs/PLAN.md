@@ -582,33 +582,33 @@ from scratch. *Uses:* ch. 1–11 (and Prob/Stats foundations).
 ---
 
 ### 17. Evaluation, Tuning & Interpretability
-1. Classification metrics: precision/recall/F1, ROC vs PR ●
-2. Regression & ranking metrics ●
-3. Threshold selection; cost-sensitive decisions ●
-4. Probability calibration (Platt, isotonic) ●
-5. Cross-validation pitfalls in practice ●
-6. Hyperparameter search: grid → random → Bayesian ●
-7. **Optuna**: samplers, pruners, multi-objective ●
-8. Feature importance: permutation, gain, drop-column
-9. **SHAP**: theory + reading the plots ●
-10. Partial dependence, ICE, surrogate models
-11. Error analysis as a discipline
-12. Experiment tracking: what to log and why
+Written in the book style of CLAUDE.md rule 13, one topic per chapter.
+
+*Measures:* 1. Confusion matrix · 2. ROC curves · 3. Precision–recall curves · 4. Several classes · 5. Regression ·
+6. Rankings · 7. Uncertainty of a score
+*Decisions:* 8. Thresholds from costs · 9. Capacity and several actions · 10. Calibration · 11. Changed base rates
+*Validation:* 12. Leaks · 13. Nested cross-validation · 14. Comparing two models · 15. The winner's curse
+*Tuning:* 16. Grid and random search · 17. Bayesian optimization · 18. Optuna · 19. Stopping trials early ·
+20. Several objectives
+*Explaining:* 21. Importance · 22. Partial dependence · 23. Accumulated effects · 24. Shapley values · 25. SHAP ·
+26. Surrogate models · 27. Counterfactuals
+*After the training:* 28. Error analysis · 29. Wrong labels · 30. Fairness · 31. Keeping track of experiments
 
 **Under the Trench**
-- *Conformal prediction* — guaranteed-coverage prediction sets.
-- *Counterfactual & contrastive explanations* — "what would flip this?".
-- *LIME & anchors* — local model-agnostic explanations.
-- *Influence functions* — which training points drove a prediction.
-- *Fairness metrics & bias audits* — demographic parity, equalized odds.
-- *Multi-objective / Pareto tuning & ASHA/Hyperband* — efficient large sweeps.
-- *Drift & performance monitoring (PSI, KS)* — links to MLOps.
-- *Statistical significance of model comparisons* — don't ship noise.
+- *Conformal prediction sets* — sets of classes that contain the right one with a guaranteed frequency, built from the scores on held-out data.
+- *Influence functions* — estimate how a prediction would change if one training case were removed, without training again.
+- *Data Shapley* — the Shapley value with training cases as players, which measures what each case contributes to the quality.
+- *Concept activation vectors* — test whether a network uses a concept that people understand, such as "striped", by a direction in its inner representation.
+- *Partial AUC* — the area under the ROC curve within the range of false positive rates that is acceptable in use.
+- *Always-valid inference* — intervals that remain correct although one looks at a running comparison every day.
+- *Population-based training* — changes the settings of many parallel networks during their training and copies the good ones.
+- *Multi-fidelity Gaussian processes* — combine cheap rough trials and expensive exact ones in one surrogate model.
+- *Population stability index* — a common number for the change of a distribution in operation, with rules of thumb for alarms.
+- *Causal fairness* — asks whether a decision would have been the same if the person had belonged to the other group, with a causal model.
 
-**Capstone — Evaluation & tuning harness.** Build an experiment-tracking harness,
-an Optuna study (pruning + multi-objective), calibration + threshold optimization,
-and a SHAP/permutation-importance analysis — producing a decision-ready report on
-a real model. *Uses:* ch. 1–12.
+**Capstone — An evaluation and tuning system.** A program that divides the data, measures with own functions and intervals,
+tunes with early stopping, calibrates, sets a threshold from costs, explains the model, searches weak slices and wrong labels,
+and compares the present with the new model in a report. *Uses:* ch. 1–31.
 
 ---
 

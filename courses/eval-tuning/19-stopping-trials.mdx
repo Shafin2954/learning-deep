@@ -1,0 +1,286 @@
+---
+course: eval-tuning
+chapter: 19-stopping-trials
+title: "Stopping Bad Trials Early"
+order: 19
+---
+
+## The fourth week of a bad idea
+
+A network is trained for 100 epochs. After ten epochs the error of this trial is 0.62, while earlier trials had about 0.35 at
+the same point. Should the training go on for another 90 epochs? Almost certainly it will not win. If the trial is stopped,
+the saved time allows several new ones.
+
+Random search and Bayesian optimization choose *which* settings are tried. The methods of this chapter choose *how much* is
+spent on each. Both can be combined.
+
+## Partial training as a hint
+
+A cheaper version of a trial is called a trial with a smaller **budget**. The budget may be the number of epochs, the number
+of trees, the number of training cases, or the number of folds. The methods rest on one assumption: the order of the settings
+at a small budget resembles that at the full budget.
+
+The assumption can be tested with some complete trials. Here 40 settings of a boosting model are followed over 200 rounds.
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import log_loss
+
+rng = np.random.default_rng(0)
+def data(n): X = rng.normal(size=(n, 8)); q = 1 / (1 + np.exp(-(X[:, 0] * X[:, 1] + np.sin(2 * X[:, 2]) + 0.5 * X[:, 3]))); return X, (rng.random(n) < q).astype(int)
+(Xa, ya), (Xv, yv) = data(1500), data(1500)
+def curve(seed, rounds=200):
+    r = np.random.default_rng(seed); m = HistGradientBoostingClassifier(max_iter=rounds, learning_rate=10**r.uniform(-2.3, -0.2), max_leaf_nodes=int(2**r.uniform(1.3, 6)), min_samples_leaf=int(r.integers(2, 100)), early_stopping=False, random_state=0).fit(Xa, ya)
+    return np.minimum.accumulate([log_loss(yv, p[:, 1]) for p in m.staged_predict_proba(Xv)])               # best error so far
+C = np.array([curve(s) for s in range(40)]); rank = lambda v: v.argsort().argsort(); final = C[:, -1]
+for b in (5, 10, 25, 50, 100): print(f"after {b:>3} rounds: rank correlation with the final error {np.corrcoef(rank(C[:, b - 1]), rank(final))[0, 1]:+.2f}, place of the final winner {rank(C[:, b - 1])[final.argmin()] + 1}")
+```
+
+```output
+after   5 rounds: rank correlation with the final error +0.52, place of the final winner 9
+after  10 rounds: rank correlation with the final error +0.55, place of the final winner 7
+after  25 rounds: rank correlation with the final error +0.64, place of the final winner 1
+after  50 rounds: rank correlation with the final error +0.77, place of the final winner 1
+after 100 rounds: rank correlation with the final error +0.93, place of the final winner 1
+```
+
+Very early errors give only a rough order here. The later winner is in the ninth place after five rounds. Settings with a
+large learning rate are ahead at first, and some of them are overtaken later. After 50 rounds the order is already similar to
+the final one. This is the typical danger of the method: slow learners are stopped although they would win.
+
+## Successive halving
+
+The algorithm is simple [1]. Start with $n$ random settings and give each a small budget $b$. Keep the best half, and double
+the budget. Repeat until one is left. In general the best share $1/\eta$ is kept and the budget is multiplied by $\eta$,
+often 3.
+
+Each stage costs about the same, since fewer settings receive more. With $n = 27$ settings, $\eta = 3$ and budgets of 1, 3, 9
+and 27 units, the stages have 27, 9, 3 and 1 settings. Each stage costs 27 units, together 108. Complete training of all 27
+would cost 729 units.
+
+```python
+def halving(C, ids, b, eta=3, full=200):
+    spent, ids = 0, np.array(ids); done = 0
+    while True:
+        b = min(b, full); spent += len(ids) * (b - done); done = b                                         # training continues where it was stopped
+        if b == full or len(ids) == 1: return ids[C[ids, b - 1].argmin()], spent
+        ids = ids[C[ids, b - 1].argsort()[:max(1, len(ids) // eta)]]; b *= eta
+
+for b in (7, 22, 66): w, s = halving(C, range(40), b); print(f"first budget {b:>2}: winner has the final error {final[w]:.4f} (rank {rank(final)[w] + 1} of 40), {s} rounds of training;  all complete: best {final.min():.4f}, {40 * 200} rounds")
+```
+
+```output
+first budget  7: winner has the final error 0.5817 (rank 1 of 40), 756 rounds of training;  all complete: best 0.5817, 8000 rounds
+first budget 22: winner has the final error 0.5817 (rank 1 of 40), 1982 rounds of training;  all complete: best 0.5817, 8000 rounds
+first budget 66: winner has the final error 0.5817 (rank 1 of 40), 4364 rounds of training;  all complete: best 0.5817, 8000 rounds
+```
+
+![Learning curves of 27 trials in successive halving](/figures/eval-tuning/successive-halving.png)
+*Figure 1. Successive halving with 27 trials. After each stage only the best third is trained further. Most of the curves end after a small budget.*
+
+## Hyperband
+
+How large should the first budget be? With a small one many settings can be tried, and good slow ones are lost. With a large
+one few can be tried, and the decisions are reliable. The right compromise depends on the problem and is not known.
+
+**Hyperband** hedges the bet [2]. It runs several rounds of successive halving, called brackets, with different first budgets
+and about the same total cost. One bracket begins with many settings and a tiny budget, another with few settings and the
+full budget, which is an ordinary random search. In the worst case the method is slower than the best single bracket by a
+small factor only.
+
+```python
+R, eta = 81, 3; smax = int(np.log(R) / np.log(eta) + 1e-9)
+print("bracket   settings × budget in each stage")
+for s in range(smax, -1, -1):
+    n, b = int(np.ceil((smax + 1) / (s + 1) * eta**s)), R / eta**s; print(f"{s:>7}  ", "  ".join(f"{int(n / eta**i):>2} × {b * eta**i:<3.0f}" for i in range(s + 1)))
+```
+
+```output
+bracket   settings × budget in each stage
+      4   81 × 1    27 × 3     9 × 9     3 × 27    1 × 81
+      3   34 × 3    11 × 9     3 × 27    1 × 81
+      2   15 × 9     5 × 27    1 × 81
+      1    8 × 27    2 × 81
+      0    5 × 81
+```
+
+Successive halving waits at the end of each stage until all trials have finished. On many machines a slow trial then blocks
+all others. The variant ASHA promotes a trial as soon as it belongs to the best third of those that have reached its stage so
+far [3]. It is the standard for large clusters.
+
+## Pruning in Optuna
+
+Optuna calls the early stop of a trial **pruning**. The objective reports an intermediate value after each step, and asks
+whether the trial should be stopped. The decision is made by a pruner. The `MedianPruner` stops a trial whose value is worse
+than the median of the earlier trials at the same step. The `HyperbandPruner` and the `SuccessiveHalvingPruner` follow the
+rules above.
+
+```python
+import optuna
+from sklearn.linear_model import SGDClassifier
+optuna.logging.set_verbosity(optuna.logging.ERROR)
+
+Xs, ys = np.column_stack([Xa, Xa[:, [0]] * Xa[:, [1]], np.sin(2 * Xa[:, [2]])]), ya; Xw = np.column_stack([Xv, Xv[:, [0]] * Xv[:, [1]], np.sin(2 * Xv[:, [2]])])
+count = {"steps": 0}
+def objective(trial):
+    m = SGDClassifier(loss="log_loss", alpha=trial.suggest_float("alpha", 1e-6, 1, log=True), learning_rate="constant", eta0=trial.suggest_float("eta0", 1e-4, 1, log=True), random_state=0)
+    for epoch in range(30):
+        m.partial_fit(Xs, ys, classes=[0, 1]); count["steps"] += 1; v = log_loss(yv, np.clip(m.predict_proba(Xw)[:, 1], 1e-6, 1 - 1e-6))
+        trial.report(v, epoch)
+        if trial.should_prune(): raise optuna.TrialPruned()
+    return v
+for name, pr in (("no pruning", optuna.pruners.NopPruner()), ("median rule", optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=3)), ("Hyperband", optuna.pruners.HyperbandPruner(min_resource=2, max_resource=30, reduction_factor=3))):
+    count["steps"] = 0; s = optuna.create_study(study_name="search", sampler=optuna.samplers.TPESampler(seed=0), pruner=pr); s.optimize(objective, n_trials=40); k = sum(t.state.name == "PRUNED" for t in s.trials); print(f"{name:<12} best error {s.best_value:.4f}, stopped trials {k:>2}, epochs {count['steps']}")
+```
+
+```output
+no pruning   best error 0.5612, stopped trials  0, epochs 1200
+median rule  best error 0.5613, stopped trials 18, epochs 732
+Hyperband    best error 0.5611, stopped trials 30, epochs 542
+```
+
+The result is practically the same with a fraction of the epochs. The saved time would normally be used for further trials.
+
+## The other use of the word
+
+Early stopping *within* a trial has a different purpose (Classical ML, Chapter 31). There the training ends when the
+validation error of this model no longer improves, which finds the best number of rounds. Pruning ends a trial because
+*others* are better. Both are used together. The first prevents overfitting, and the second saves time.
+
+One more warning is necessary. The error of a pruned trial belongs to a smaller budget. It must not be compared with the
+final errors of complete trials. Plots and importance analyses should treat pruned trials separately.
+
+## Choosing the budget
+
+The best budget has two properties: small budgets are really cheap, and the order is preserved.
+
+- *Epochs or trees* are ideal, as the training can be continued and nothing is wasted.
+- *Smaller samples of the data* are cheap, but the best settings change with the size. With few data stronger penalties win
+  (Classical ML, Chapter 31). The order is therefore distorted in a known direction.
+- *Fewer folds* are a simple and safe choice. After the first of five folds the clearly bad settings are removed.
+- *A smaller model* or pictures with a lower resolution can serve as a rough first stage.
+
+**Example 1.** A company trains a language model with a new schedule for the learning rate. The pruner stops almost all
+trials with a slow warm-up, because their errors are high at the beginning. The best schedule according to an old, complete
+experiment has such a slow warm-up. The team sets the number of warm-up steps, before which no trial may be stopped, to 20%
+of the training. The search becomes more expensive by a quarter and finds the better schedule again.
+
+## Summary
+
+Bad trials can often be recognized after a part of the training. Successive halving gives many settings a small budget and
+lets the best share continue with a larger one. Hyperband runs several such tournaments with different first budgets, and
+ASHA does the same without waiting.
+
+All methods assume that the early order resembles the final one. Slow learners are at risk, so that the first decision must
+not come too early. In Optuna an objective reports intermediate values and can be stopped by a pruner.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); budget, full = 2700, 81                     # total epochs, epochs of a complete training
+print("method                            quality of the winner (smaller is better)")
+n = budget // full; print(f"random search, {n} trials {np.mean([rng.normal(size=n).min() for _ in range(3000)]):>28.2f}")
+for b0 in (1, 3, 9, 27):
+    stages = int(round(np.log(full / b0) / np.log(3))) + 1; n = int(budget / (stages * b0)); r = []
+    for _ in range(3000):
+        q = rng.normal(0, 1, n); b = b0
+        while b < full: seen = q + rng.normal(0, 1, len(q)) * 1.5 * (1 - b / full); q = q[seen.argsort()[:max(1, len(q) // 3)]]; b *= 3
+        r.append(q.min())
+    print(f"halving, first budget {b0:>2}, {n:>3} trials {np.mean(r):>17.2f}")
+```
+
+```output
+method                            quality of the winner (smaller is better)
+random search, 33 trials                        -2.09
+halving, first budget  1, 540 trials             -2.89
+halving, first budget  3, 225 trials             -2.67
+halving, first budget  9, 100 trials             -2.45
+halving, first budget 27,  50 trials             -2.23
+```
+
+The early error is the true one plus noise that disappears with a growing budget. Increase the noise from 1.5 to 6. How much
+remains of the advantage of a small first budget?
+
+## Exercise
+
+### 1. By hand
+
+Successive halving starts with 64 settings, $\eta = 4$ and a first budget of 2 epochs. Give the stages and the total cost if
+each stage starts again from zero.
+
+<details>
+<summary>Solution</summary>
+
+$64 \times 2$, $16 \times 8$, $4 \times 32$, $1 \times 128$. Each costs 128 epochs, together 512. Complete training of 64
+settings would need 8,192.
+</details>
+
+### 2. What is lost?
+
+Suppose the best setting is ranked among the best third at each of three stages with a probability of 90%, independently.
+With which probability does it survive? How does this change the comparison with a random search at the same cost?
+
+<details>
+<summary>Solution</summary>
+
+$0.9^3 = 73\%$. In return the method examines many more settings. Even if the best is lost, the second or third of several
+hundred is usually better than the best of thirty.
+</details>
+
+### 3. The median rule
+
+Write the median rule for an array of stored learning curves: at which step is a new curve stopped for the first time? Apply
+it to the simulated curves $e(t) = a + b\,e^{-t/c}$.
+
+```
+def stop_at(new, old, warmup=5):
+    med = np.median(old, axis=0)
+    bad = np.flatnonzero(... )
+    return ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def stop_at(new, old, warmup=5):
+    med = np.median(old, axis=0); best = np.minimum.accumulate(new); bad = np.flatnonzero((best > med) & (np.arange(len(new)) >= warmup)); return int(bad[0]) if len(bad) else None
+
+rng = np.random.default_rng(0); t = np.arange(50); make = lambda: rng.uniform(0.2, 0.5) + 0.5 * np.exp(-t / rng.uniform(2, 20)); old = np.array([make() for _ in range(10)]); new = [make() for _ in range(200)]
+stops = [stop_at(c, old) for c in new]; last = np.array([c[-1] for c in new]); top = last.argsort()[:20]
+print(f"stopped: {np.mean([s is not None for s in stops]):.0%}, of the 20 best: {np.mean([stops[i] is not None for i in top]):.0%}, saved epochs: {np.mean([0 if s is None else 50 - s for s in stops]) / 50:.0%}")
+```
+
+```output
+stopped: 70%, of the 20 best: 0%, saved epochs: 61%
+```
+
+</details>
+
+### 4. A safer rule
+
+How could the median rule be changed so that slow learners survive more often? Name two possibilities and their price.
+
+<details>
+<summary>Solution</summary>
+
+A longer phase without decisions, or a milder limit, such as the worst quarter instead of the worst half. One can also
+extrapolate the learning curve and compare the predicted final values. All of these save less time or need an additional
+model that can be wrong.
+</details>
+
+## References
+
+1. K. Jamieson and A. Talwalkar, "Non-stochastic best arm identification and hyperparameter optimization" (2015),
+   [arXiv:1502.07943](https://arxiv.org/abs/1502.07943). Successive halving. Free.
+2. L. Li, K. Jamieson, G. DeSalvo, A. Rostamizadeh and A. Talwalkar, "Hyperband: a novel bandit-based approach to
+   hyperparameter optimization" (2016), [arXiv:1603.06560](https://arxiv.org/abs/1603.06560). Free.
+3. L. Li and others, "A system for massively parallel hyperparameter tuning" (2018),
+   [arXiv:1810.05934](https://arxiv.org/abs/1810.05934). The variant ASHA. Free.
+4. Optuna, [documentation](https://optuna.readthedocs.io/en/stable/). The pruners and the calls `report` and `should_prune`.
+   Free.

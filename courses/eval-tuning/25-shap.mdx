@@ -1,0 +1,296 @@
+---
+course: eval-tuning
+chapter: 25-shap
+title: "SHAP in Practice"
+order: 25
+---
+
+## From one house to ten thousand
+
+The last chapter explained the price of one house by adding up contributions. With four features this needed 16 groups and
+some thousand evaluations of the model. A real model has 200 features, and the explanation is wanted for every customer. This
+chapter shows how the library **SHAP** computes the values quickly, how its plots are read, and where its results depend on
+choices that are easily overlooked.
+
+SHAP stands for "SHapley Additive exPlanations". The name covers the theory of Lundberg and Lee and the library that they
+wrote [1].
+
+## Exact values for trees
+
+For trees the sum over all groups can be organized along the paths of the tree. Instead of trying all $2^p$ groups, the
+algorithm follows each path from the root to a leaf and keeps account of which share of all groups would reach the leaf. The
+time grows with the number of leaves and the square of the depth, and no longer exponentially with the number of features
+[2].
+
+There are two versions, which differ in the treatment of unknown features.
+
+- **Interventional.** Unknown features take the values of a background data set. This is definition (2) of the last chapter.
+- **Path-dependent.** No background is given. At a split by an unknown feature both branches are followed, with weights equal
+  to the shares of the training cases. This is the default without a background. It mixes in some information about the
+  relations between the features.
+
+```python
+import numpy as np
+import shap
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+rng = np.random.default_rng(0); n = 3000; names = ["size", "age", "garden", "distance", "noise"]
+X = np.column_stack([rng.uniform(40, 160, n), rng.uniform(0, 80, n), rng.integers(0, 2, n), rng.exponential(5, n), rng.normal(size=n)])
+y = 2 * X[:, 0] - X[:, 1] + X[:, 2] * (1.5 * X[:, 0] - 120) - 40 * np.log1p(X[:, 3]) + rng.normal(0, 12, n)
+m = HistGradientBoostingRegressor(max_iter=150, learning_rate=0.08, random_state=0).fit(X[:2000], y[:2000]); T = X[2000:]
+with_back = shap.TreeExplainer(m, data=X[:100], feature_perturbation="interventional")(T, check_additivity=False); paths = shap.TreeExplainer(m, feature_perturbation="tree_path_dependent")(T)
+pred = m.predict(T); print("values for one case, interventional", with_back.values[0].round(1)); print("values for one case, path-dependent", paths.values[0].round(1))
+print(f"base value plus contributions {with_back.base_values[0] + with_back.values[0].sum():.1f}, prediction {pred[0]:.1f};  largest error over 1,000 cases {np.abs(with_back.base_values + with_back.values.sum(axis=1) - pred).max():.1e}")
+```
+
+```output
+values for one case, interventional [127.8 -30.9 -42.  -40.7  -3.5]
+values for one case, path-dependent [139.1 -30.  -36.1 -41.3  -3.4]
+base value plus contributions 143.8, prediction 143.7;  largest error over 1,000 cases 4.9e-02
+```
+
+Both versions add up to the prediction. They differ a little in the single values, because their base values and their
+treatment of unknown features differ. A report should state which version was used.
+
+## The values as data
+
+For $n$ cases and $p$ features the result is a table of the same shape as the data. Each entry is the contribution of one
+feature to one prediction, in the unit of the prediction. Everything else is a summary of this table.
+
+The **global importance** of a feature is usually the mean of the absolute values in its column,
+
+$$
+I_j = \frac1n\sum_{i=1}^n|\phi_{ij}| . \tag{1}
+$$
+
+It states by how much the feature moves a prediction on average. In contrast to the permutation importance it does not look
+at the target. A model that is completely wrong has large values as well.
+
+```python
+V = with_back.values; imp = np.abs(V).mean(axis=0)
+for j in np.argsort(-imp): print(f"{names[j]:<9} mean absolute contribution {imp[j]:>5.1f}, range {V[:, j].min():>+7.1f} to {V[:, j].max():>+6.1f}, correlation with the feature {np.corrcoef(V[:, j], T[:, j])[0, 1]:+.2f}")
+```
+
+```output
+size      mean absolute contribution  83.7, range  -208.4 to +173.8, correlation with the feature +0.99
+distance  mean absolute contribution  25.0, range   -74.4 to  +61.9, correlation with the feature -0.90
+age       mean absolute contribution  18.5, range   -39.2 to  +36.6, correlation with the feature -0.99
+garden    mean absolute contribution  17.1, range   -47.4 to  +37.1, correlation with the feature +0.80
+noise     mean absolute contribution   1.2, range    -5.6 to   +4.4, correlation with the feature +0.01
+```
+
+![Summary of SHAP values for all features and the contribution of the size](/figures/eval-tuning/shap-summary.png)
+*Figure 1. Left: contributions of each feature for 400 houses, coloured by the value of the feature. Right: contribution of the size against the size, for houses with and without a garden. (Simulated data.)*
+
+The left plot of Figure 1 is known as the **beeswarm plot**. Each point is one case. Its horizontal position is the
+contribution, and its colour shows whether the value of the feature was low or high. For the age the high values lie on the
+left, which means that old houses are predicted to be cheaper.
+
+## The form of an effect
+
+If the contribution of a feature is drawn against its value, a **dependence plot** results. It resembles the partial
+dependence but shows each case. A vertical spread at the same value of the feature is a sign of an interaction, because the
+contribution then depends on something else as well.
+
+In the right plot of Figure 1 the points lie on two lines. For houses with a garden the contribution of the size rises more
+steeply. The spread can be measured: after the removal of the mean curve, which other feature explains the rest best?
+
+```python
+def partner(j, bins=15):
+    b = np.digitize(T[:, j], np.quantile(T[:, j], np.linspace(0, 1, bins + 1)[1:-1])); r = np.zeros(len(T)); res = np.zeros(len(T))
+    for k in np.unique(b): q = b == k; A = np.column_stack([np.ones(q.sum()), T[q, j]]); res[q] = V[q, j] - A @ np.linalg.lstsq(A, V[q, j], rcond=None)[0]; r[q] = T[q, j] - T[q, j].mean()
+    return {names[k]: round(float(abs(np.corrcoef(res * np.sign(T[:, j] - T[:, j].mean()), T[:, k])[0, 1])), 2) for k in range(5) if k != j}, res.std()
+for j in (0, 1): d, s = partner(j); print(f"{names[j]}: spread around the mean curve {s:.1f}, relation of the rest to the other features {d}")
+```
+
+```output
+size: spread around the mean curve 12.9, relation of the rest to the other features {'age': 0.03, 'garden': 0.81, 'distance': 0.02, 'noise': 0.01}
+age: spread around the mean curve 1.9, relation of the rest to the other features {'size': 0.07, 'garden': 0.0, 'distance': 0.06, 'noise': 0.06}
+```
+
+For trees SHAP can also compute the **interaction values**, which divide each contribution into a part of the feature alone
+and parts for each pair.
+
+```python
+I = shap.TreeExplainer(m, feature_perturbation="tree_path_dependent").shap_interaction_values(T[:300]); M = np.abs(I).mean(axis=0)
+print("mean absolute values (main effects on the diagonal)"); print("          " + "".join(f"{a:>9}" for a in names)); [print(f"{a:<10}" + "".join(f"{v:9.1f}" for v in row)) for a, row in zip(names, M)];
+```
+
+```output
+mean absolute values (main effects on the diagonal)
+               size      age   garden distance    noise
+size           79.8      1.3     10.6      1.6      0.4
+age             1.3     18.2      0.4      0.7      0.3
+garden         10.6      0.4     14.5      0.4      0.2
+distance        1.6      0.7      0.4     24.6      0.5
+noise           0.4      0.3      0.2      0.5      0.9
+```
+
+Outside the diagonal only the pair of size and garden has a clear value, as in the formula by which the data were generated.
+
+## Classification and its scale
+
+For a classifier with boosting the contributions are computed for the log-odds by default and not for the probability. They
+add up on this scale. A contribution of +1 multiplies the odds by 2.7, whatever the base is. The effect on the probability,
+however, depends on the position. From 50% it leads to 73%, and from 1% to 2.7%.
+
+The values can also be computed for probabilities, with a background and the argument `model_output="probability"`. They are
+easier to explain, but interactions appear that do not exist on the scale of the log-odds, because the logistic function is
+curved.
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+
+c = (rng.random(n) < 1 / (1 + np.exp(-(0.05 * (X[:, 0] - 100) - 0.05 * (X[:, 1] - 40))))).astype(int); g = HistGradientBoostingClassifier(max_iter=80, max_leaf_nodes=6, learning_rate=0.1, random_state=0).fit(X[:2000], c[:2000]); q = 1 / (1 + np.exp(-g.decision_function(T)))
+raw = shap.TreeExplainer(g, data=X[:100])(T[:200], check_additivity=False); pr = shap.TreeExplainer(g, data=X[:100], model_output="probability")(T[:200], check_additivity=False)
+for i in (0, 1): print(f"case {i}: log-odds {raw.base_values[i]:+.2f} {raw.values[i].round(2).tolist()} → {1 / (1 + np.exp(-(raw.base_values[i] + raw.values[i].sum()))):.2f};  probability {pr.base_values[i]:.2f} {pr.values[i].round(2).tolist()} → {pr.base_values[i] + pr.values[i].sum():.2f}")
+```
+
+```output
+case 0: log-odds +0.40 [2.52, -1.33, -0.03, -0.01, 0.07] → 0.83;  probability 0.56 [0.46, -0.19, -0.0, -0.0, 0.02] → 0.83
+case 1: log-odds +0.40 [-2.79, -0.7, -0.01, 0.36, 0.34] → 0.08;  probability 0.56 [-0.45, -0.12, -0.0, 0.05, 0.05] → 0.08
+```
+
+## Other models
+
+For linear models the formula (3) of the last chapter is used. For arbitrary models the library offers sampling with pairs of
+opposite orders, which needs only the function for the prediction. For neural networks there are approximations by gradients.
+All these methods are slower or less exact than that for trees. The sum of the contributions and the repetition with another
+random seed are simple tests.
+
+If many features are strongly related, it helps to treat them as a group: the members of a group are always known or unknown
+together. Twenty columns that describe the same address then receive one common contribution.
+
+## Typical errors
+
+- *Reading contributions as effects of an intervention.* They describe the prediction (Chapter 24).
+- *Explaining a bad model.* First the quality is tested, and then the model is explained.
+- *Forgetting the background.* A different background changes every value.
+- *Ignoring the instability.* Models trained on slightly different data can give different explanations for the same case,
+  especially for related features.
+
+```python
+ex = []
+for s in range(8): i = rng.integers(0, 2000, 2000); ex.append(shap.TreeExplainer(HistGradientBoostingRegressor(max_iter=80, learning_rate=0.1, random_state=0).fit(X[i], y[i]), data=X[:50])(T[:1], check_additivity=False).values[0])
+print("one house, 8 models on bootstrap samples"); [print(f"{a:<9} {v.mean():>+7.1f} ± {v.std():.1f}") for a, v in zip(names, np.array(ex).T)];
+```
+
+```output
+one house, 8 models on bootstrap samples
+size       +133.9 ± 1.6
+age         -30.1 ± 2.5
+garden      -43.3 ± 1.7
+distance    -35.6 ± 2.3
+noise        -1.2 ± 1.0
+```
+
+**Example 1.** A mail-order company wants to know why its model suddenly rates many orders as risky. The mean absolute
+contributions by week show that one feature, the age of the customer account, has tripled its contribution since Tuesday. A
+program had begun to send the age in days instead of months. The values of the other features and the average score had drawn
+no attention. Since then the contributions of the ten most important features are monitored every day.
+
+## Summary
+
+SHAP computes Shapley values for predictions, exactly and quickly for trees. The result is a table with one contribution per
+case and feature, which adds up to the prediction. Mean absolute values give an importance, and plots of the contribution
+against the value show the form of an effect and its interactions.
+
+The background, the version of the algorithm and the scale influence the values and belong in the report. Contributions
+explain a model and not the world, and they should be tested for stability before single cases are discussed.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import shap
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+rng = np.random.default_rng(0); n = 2000; x1 = rng.normal(size=n); X = np.column_stack([x1, x1 + 0.1 * rng.normal(size=n), rng.normal(size=n)]); y = 2 * x1 + X[:, 2]
+print("leaves   mean absolute contribution of x1, its near copy x2, and x3")
+for leaves in (2, 4, 16, 64): m = HistGradientBoostingRegressor(max_leaf_nodes=leaves, max_iter=100, random_state=0).fit(X, y); print(f"{leaves:>6}  ", np.abs(shap.TreeExplainer(m, data=X[:100])(X[:400], check_additivity=False).values).mean(axis=0).round(2))
+```
+
+```output
+leaves   mean absolute contribution of x1, its near copy x2, and x3
+     2   [1.37 0.13 0.7 ]
+     4   [1.39 0.2  0.8 ]
+    16   [1.51 0.1  0.81]
+    64   [1.51 0.11 0.81]
+```
+
+The target depends on `x1` and not on `x2`. What happens if the copy is exact? Train with `max_features=0.5` and compare.
+
+## Exercise
+
+### 1. Reading a table
+
+For one case the base value is 0.20, and the contributions are +0.15, −0.05, +0.02 and +0.08. Give the prediction. Which
+share of the movement has the first feature, in absolute terms?
+
+<details>
+<summary>Solution</summary>
+
+0.40. The absolute contributions add up to 0.30, and the first has half of them.
+</details>
+
+### 2. Importance without quality
+
+A model is trained on random targets. Will the mean absolute SHAP values be zero? And the permutation importances on test
+data?
+
+<details>
+<summary>Solution</summary>
+
+The SHAP values are not zero, since the model makes different predictions for different cases. The permutation importances
+fluctuate around zero, because the predictions are useless for the targets.
+</details>
+
+### 3. Stumps are additive
+
+A boosting model whose trees have a single split is a sum of functions of one feature each. Show with the library that its
+contributions depend only on the value of the feature itself, and that the interaction values vanish.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import shap
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+rng = np.random.default_rng(0); X = rng.uniform(-1, 1, (1500, 3)); y = X[:, 0]**2 + X[:, 1] + X[:, 0] * X[:, 2]
+for leaves in (2, 8): m = HistGradientBoostingRegressor(max_leaf_nodes=leaves, max_iter=100, random_state=0).fit(X, y); I = shap.TreeExplainer(m, feature_perturbation="tree_path_dependent").shap_interaction_values(X[:200]); print(f"{leaves} leaves: largest interaction value {np.abs(I * (1 - np.eye(3))).max():.3f}")
+```
+
+```output
+2 leaves: largest interaction value 0.000
+8 leaves: largest interaction value 0.391
+```
+
+With two leaves each tree contains one feature, and no interaction is possible.
+</details>
+
+### 4. Grouping by explanations
+
+Cluster the rows of the table of contributions instead of the rows of the data. Why can this be more useful for finding types
+of customers with the same *reasons* for a high risk?
+
+<details>
+<summary>Solution</summary>
+
+All contributions have the same unit, so that no scaling is needed, and features that do not matter for the prediction have
+values near zero and do not disturb the distances. Cases are grouped by why they receive their prediction and not by whether
+they are similar in some respect. The clusters inherit all errors of the model.
+</details>
+
+## References
+
+1. S. M. Lundberg and S.-I. Lee, "A unified approach to interpreting model predictions" (2017),
+   [arXiv:1705.07874](https://arxiv.org/abs/1705.07874). Free.
+2. S. M. Lundberg and others, "From local explanations to global understanding with explainable AI for trees", *Nature
+   Machine Intelligence* 2 (2020), 56–67, [doi:10.1038/s42256-019-0138-9](https://doi.org/10.1038/s42256-019-0138-9). The
+   algorithm for trees, interaction values and plots. The first version is free at
+   [arXiv:1802.03888](https://arxiv.org/abs/1802.03888).
+3. SHAP, [documentation](https://shap.readthedocs.io/en/latest/). Examples for all kinds of models and plots. Free.
+4. D. Janzing, L. Minorics and P. Blöbaum, "Feature relevance quantification in explainable AI: a causal problem" (2019),
+   [arXiv:1910.13413](https://arxiv.org/abs/1910.13413). On the two versions. Free.

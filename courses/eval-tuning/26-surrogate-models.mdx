@@ -1,0 +1,292 @@
+---
+course: eval-tuning
+chapter: 26-surrogate-models
+title: "Simple Models of Complex Models"
+order: 26
+---
+
+## A map of a landscape
+
+A map leaves out almost everything, and this is why it is useful. In the same way a complicated model can be described by a
+simple one that imitates its predictions: a small tree, a linear formula, a few rules. Such an imitation is called a
+**surrogate model**. It may describe the whole model roughly, or the neighbourhood of a single case more exactly.
+
+Both kinds raise the same question: how faithful is the map? This chapter builds global and local surrogates and tests them.
+At the end it asks whether the complicated model is necessary at all.
+
+## A global surrogate
+
+The procedure has three steps. The complicated model predicts a set of cases. A simple model is trained with these
+*predictions* as targets, not with the true labels. Then the agreement is measured on other cases, as the share of the
+variance of the predictions that the surrogate explains. This number is called the **fidelity**.
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor, export_text
+
+rng = np.random.default_rng(0); n = 9000; names = ["income", "debt", "years", "age", "late"]
+X = np.column_stack([rng.lognormal(1.1, 0.4, n), rng.exponential(1, n), rng.exponential(5, n), rng.uniform(18, 75, n), rng.poisson(0.6, n)])
+z = -1.6 + 1.1 * X[:, 1] - 0.45 * X[:, 0] + 0.9 * X[:, 4] - 0.07 * X[:, 2] + 0.6 * X[:, 1] * (X[:, 4] > 1); y = (rng.random(n) < 1 / (1 + np.exp(-z))).astype(int)
+a, b, c = slice(0, 4000), slice(4000, 7000), slice(7000, None); big = HistGradientBoostingClassifier(max_iter=100, learning_rate=0.08, max_leaf_nodes=12, random_state=0).fit(X[a], y[a]); q = big.predict_proba(X)[:, 1]
+print(f"AUC of the boosting model {roc_auc_score(y[c], q[c]):.3f}\nleaves   fidelity (R²)   AUC of the surrogate   AUC of a tree trained on the labels")
+for k in (2, 4, 8, 16, 64):
+    s = DecisionTreeRegressor(max_leaf_nodes=k, random_state=0).fit(X[b], q[b]); d = DecisionTreeClassifier(max_leaf_nodes=k, random_state=0).fit(X[b], y[b]); p = s.predict(X[c])
+    print(f"{k:>6} {1 - np.mean((q[c] - p)**2) / q[c].var():>14.2f} {roc_auc_score(y[c], p):>20.3f} {roc_auc_score(y[c], d.predict_proba(X[c])[:, 1]):>28.3f}")
+```
+
+```output
+AUC of the boosting model 0.844
+leaves   fidelity (R²)   AUC of the surrogate   AUC of a tree trained on the labels
+     2           0.37                0.684                        0.681
+     4           0.55                0.758                        0.751
+     8           0.73                0.795                        0.803
+    16           0.81                0.810                        0.819
+    64           0.90                0.833                        0.792
+```
+
+A tree with eight leaves already explains most of the predictions. With 64 leaves a further effect appears: the surrogate
+predicts the true labels clearly better than a tree of the same size that was trained on the labels directly, which overfits.
+The predictions of the large model are smooth probabilities and contain less noise than the labels 0 and 1. This effect is
+used in order to produce small, fast models and is known as **distillation**.
+
+```python
+s = DecisionTreeRegressor(max_leaf_nodes=6, random_state=0).fit(X[b], q[b]); print(export_text(s, feature_names=names, decimals=1))
+```
+
+```output
+|--- debt <= 1.6
+|   |--- late <= 1.5
+|   |   |--- value: [0.1]
+|   |--- late >  1.5
+|   |   |--- debt <= 0.9
+|   |   |   |--- value: [0.3]
+|   |   |--- debt >  0.9
+|   |   |   |--- value: [0.6]
+|--- debt >  1.6
+|   |--- late <= 1.5
+|   |   |--- debt <= 3.4
+|   |   |   |--- value: [0.4]
+|   |   |--- debt >  3.4
+|   |   |   |--- value: [0.8]
+|   |--- late >  1.5
+|   |   |--- value: [0.9]
+```
+
+The text can be read by everybody. A caution is necessary: it describes the *model* with the stated fidelity. For the cases
+in the remaining part of the variance the rules are wrong, and a user should know this.
+
+## A local surrogate
+
+Near a single point even a strongly curved function is almost straight. The method **LIME** uses this [1]. It generates many
+cases around the case of interest, asks the model for their predictions, weights them by their distance, and fits a linear
+model with few features. The coefficients show in which direction the prediction changes in this neighbourhood.
+
+With the case $x$, the generated cases $z_i$ and the weights $w_i = \exp\bigl(-\|z_i - x\|^2/h^2\bigr)$ the method solves
+
+$$
+\min_{\beta}\;\sum_iw_i\bigl(f(z_i) - \beta_0 - \beta^T(z_i - x)\bigr)^2 . \tag{1}
+$$
+
+The distances are computed with standardized features. The **width** $h$ determines what "near" means.
+
+```python
+S = X[a].std(axis=0)
+def lime(f, x, h, size=4000, seed=0):
+    r = np.random.default_rng(seed); D = r.normal(size=(size, len(x))); w = np.exp(-np.sum(D**2, axis=1) / (h**2 * len(x))); A = np.column_stack([np.ones(size), D]) * np.sqrt(w)[:, None]; t = f(x + D * S)
+    beta = np.linalg.lstsq(A, t * np.sqrt(w), rcond=None)[0]; fit = np.column_stack([np.ones(size), D]) @ beta; m = np.average(t, weights=w); return beta[1:], 1 - np.average((t - fit)**2, weights=w) / np.average((t - m)**2, weights=w)
+f = lambda Z: big.predict_proba(Z)[:, 1]; x = X[c][5]; print("case:", dict(zip(names, x.round(1).tolist())), f"predicted risk {f(x[None])[0]:.2f}")
+for h in (0.3, 0.7, 2.0): be, r2 = lime(f, x, h); print(f"width {h}: change of the risk per standard deviation", dict(zip(names, be.round(2).tolist())), f" local R² {r2:.2f}")
+```
+
+```output
+case: {'income': 3.2, 'debt': 0.9, 'years': 6.0, 'age': 65.4, 'late': 1.0} predicted risk 0.17
+width 0.3: change of the risk per standard deviation {'income': -0.13, 'debt': 0.18, 'years': -0.03, 'age': 0.01, 'late': 0.1}  local R² 0.64
+width 0.7: change of the risk per standard deviation {'income': -0.08, 'debt': 0.19, 'years': -0.04, 'age': -0.0, 'late': 0.13}  local R² 0.71
+width 2.0: change of the risk per standard deviation {'income': -0.07, 'debt': 0.17, 'years': -0.04, 'age': -0.0, 'late': 0.12}  local R² 0.73
+```
+
+![A nonlinear function, two neighbourhoods and the local linear surrogates](/figures/eval-tuning/lime-widths.png)
+*Figure 1. Local linear surrogates of a curved function at the same point for two widths. With the narrow neighbourhood the slope is positive, with the wide one it is negative.*
+
+In this case the three widths agree about debts and late payments, while the effect of the income is almost halved from the
+narrow to the wide neighbourhood. There is no objectively right width, and for strongly curved functions even the sign of an
+effect depends on it, as in Figure 1. The random cases add a further uncertainty, so that two calls may give different
+explanations. Three tests belong to every use: the local $R^2$, other widths, and other random numbers.
+
+```python
+be = np.array([lime(f, x, 0.7, size=300, seed=k)[0] for k in range(50)]); print("300 cases, 50 repetitions:", {a: f"{m:+.2f} ± {d:.2f}" for a, m, d in zip(names, be.mean(axis=0), be.std(axis=0))})
+be = np.array([lime(f, x, 0.7, size=10000, seed=k)[0] for k in range(10)]); print("10,000 cases             :", {a: f"{m:+.2f} ± {d:.2f}" for a, m, d in zip(names, be.mean(axis=0), be.std(axis=0))})
+```
+
+```output
+300 cases, 50 repetitions: {'income': '-0.08 ± 0.01', 'debt': '+0.18 ± 0.01', 'years': '-0.04 ± 0.01', 'age': '-0.01 ± 0.01', 'late': '+0.12 ± 0.01'}
+10,000 cases             : {'income': '-0.08 ± 0.00', 'debt': '+0.18 ± 0.00', 'years': '-0.04 ± 0.00', 'age': '-0.00 ± 0.00', 'late': '+0.12 ± 0.00'}
+```
+
+For texts and pictures the neighbours are generated by leaving out words or regions. The coefficients then state how much a
+word or a region contributes to the prediction.
+
+## LIME and Shapley values
+
+Both methods describe one prediction by a sum. They answer different questions. LIME gives slopes: what happens near this
+case if a feature changes a little? Shapley values divide the distance from the mean prediction. For a linear model LIME
+returns the coefficients $\beta_j$ and the Shapley value is $\beta_j(x_j - \bar x_j)$. Lundberg and Lee showed that the
+Shapley values also result from a weighted regression like (1) with special weights, in which the features are switched on
+and off. This is the method called KernelSHAP.
+
+## Rules with a guarantee
+
+An alternative is a rule that holds almost always: "if the debt is above 2 and there was more than one late payment, then the
+model refuses, in 97% of the cases to which the rule applies". Such a rule is called an **anchor**. Its precision is measured
+with generated cases, and its coverage states for how many cases it holds. For many users a rule is easier to use than a list
+of coefficients, because it says clearly where it applies.
+
+```python
+def rule(cond, side): hit = cond(X[c]); return hit.mean(), np.mean((q[c][hit] > 0.5) == side)
+for text, cond in (("debt > 1.5", lambda Z: Z[:, 1] > 1.5), ("debt > 1.5 and late > 1", lambda Z: (Z[:, 1] > 1.5) & (Z[:, 4] > 1)), ("debt > 2.5 and late > 1", lambda Z: (Z[:, 1] > 2.5) & (Z[:, 4] > 1))): cov, pre = rule(cond, True); print(f"if {text:<24} then high risk: coverage {cov:.1%}, precision {pre:.0%}")
+```
+
+```output
+if debt > 1.5               then high risk: coverage 21.7%, precision 43%
+if debt > 1.5 and late > 1  then high risk: coverage 2.6%, precision 98%
+if debt > 2.5 and late > 1  then high risk: coverage 1.0%, precision 100%
+```
+
+## Is the complicated model necessary?
+
+Every explanation of a black box is an approximation and can be wrong. Rudin has therefore argued that for important
+decisions one should use models that are understandable by themselves [2]. In tables with meaningful features simple models
+are often almost as good: a small tree, a scorecard with whole points, or a generalized additive model, which is a sum of one
+curve for each feature.
+
+```python
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import KBinsDiscretizer, StandardScaler
+
+for name, m in (("logistic regression", make_pipeline(StandardScaler(), LogisticRegression())), ("one step curve per feature", make_pipeline(KBinsDiscretizer(8, quantile_method="averaged_inverted_cdf"), LogisticRegression(alpha=10.0))), ("boosting, one feature per tree", HistGradientBoostingClassifier(max_leaf_nodes=2, max_iter=300, learning_rate=0.1, random_state=0)), ("boosting, all interactions", big)):
+    print(f"{name:<32} AUC {roc_auc_score(y[c], m.fit(X[a], y[a]).predict_proba(X[c])[:, 1]):.3f}")
+```
+
+```output
+logistic regression              AUC 0.849
+one step curve per feature       AUC 0.842
+boosting, one feature per tree   AUC 0.847
+boosting, all interactions       AUC 0.844
+```
+
+On these data nothing is gained by the complicated model. This comparison should be made at the beginning of each project,
+and not after an explanation has been demanded. If the gap is small, the understandable model is the better choice. If it is
+large, as for pictures and texts, explanations of the black box remain the only way, together with careful tests.
+
+**Example 1.** An insurance company uses a forest with 800 trees for the examination of claims. A surrogate tree with twelve
+leaves has a fidelity of 0.91. The experts read the tree and find a split that treats claims from weekends as suspicious. It
+turns out that the office for weekends had entered only unclear cases in the past. The feature is removed. The surrogate was
+not exact, but it was short enough to be read by people who recognized the error.
+
+## Summary
+
+A surrogate is a simple model that imitates the predictions of a complicated one. A global surrogate describes the whole
+model and is judged by its fidelity on new cases. A local surrogate such as LIME fits a weighted linear model around one case
+and depends on the chosen width.
+
+Explanations of a black box are approximations. Before one is used, an understandable model should be tried. If its quality
+is almost the same, no surrogate is needed.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); f = lambda X: np.sin(3 * X[:, 0]) + 0.5 * X[:, 1]; x = np.array([0.0, 0.0])
+def lime(h, n=3000): D = h * rng.normal(size=(n, 2)); A = np.column_stack([np.ones(n), D]); b = np.linalg.lstsq(A, f(x + D), rcond=None)[0]; return b[1:], 1 - np.var(f(x + D) - A @ b) / np.var(f(x + D))
+print("width   slope of x1   slope of x2   R²      (true derivatives 3 and 0.5)")
+for h in (0.05, 0.2, 0.5, 1.0, 3.0): b, r = lime(h); print(f"{h:>5} {b[0]:>12.2f} {b[1]:>13.2f} {r:>6.2f}")
+```
+
+```output
+width   slope of x1   slope of x2   R²      (true derivatives 3 and 0.5)
+ 0.05         2.97          0.50   1.00
+  0.2         2.50          0.50   0.98
+  0.5         1.01          0.48   0.55
+  1.0         0.03          0.49   0.32
+  3.0        -0.00          0.50   0.82
+```
+
+At which width does the explanation lose its meaning? Would the local $R^2$ have warned a user?
+
+## Exercise
+
+### 1. Fidelity and quality
+
+A surrogate has a fidelity of 0.95, and the large model has an accuracy of 60%. What does the surrogate tell about the world?
+
+<details>
+<summary>Solution</summary>
+
+Little. It is a good description of a bad model. Fidelity measures the agreement with the model and not with the truth.
+</details>
+
+### 2. Two linear explanations
+
+For the linear model $f = 2x_1 - x_2$ and the case $(3, 1)$ with background means $(3, 0)$, give the result of LIME and the
+Shapley values.
+
+<details>
+<summary>Solution</summary>
+
+LIME: the slopes 2 and −1. Shapley: $2(3 - 3) = 0$ and $-(1 - 0) = -1$. The first feature has the larger slope and
+contributes nothing, because its value is average.
+</details>
+
+### 3. Distillation
+
+Train a small tree with 16 leaves (a) on 500 true labels, (b) on the predictions of a forest for 20,000 cases without labels,
+where the forest was trained on the same 500 labels. Compare their errors.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import roc_auc_score
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+
+rng = np.random.default_rng(0); X = rng.normal(size=(40500, 5)); y = (rng.random(40500) < 1 / (1 + np.exp(-(1.5 * X[:, 0] + X[:, 1] * X[:, 2])))).astype(int); a, u, t = slice(0, 500), slice(500, 20500), slice(20500, None)
+big = RandomForestClassifier(200, min_samples_leaf=5, random_state=0, n_jobs=3).fit(X[a], y[a]); own = DecisionTreeClassifier(max_leaf_nodes=16, random_state=0).fit(X[a], y[a]); small = DecisionTreeRegressor(max_leaf_nodes=16, random_state=0).fit(X[u], big.predict_proba(X[u])[:, 1])
+print(f"AUC: forest {roc_auc_score(y[t], big.predict_proba(X[t])[:, 1]):.3f}, tree on the labels {roc_auc_score(y[t], own.predict_proba(X[t])[:, 1]):.3f}, tree on the forest {roc_auc_score(y[t], small.predict(X[t])):.3f}")
+```
+
+```output
+AUC: forest 0.799, tree on the labels 0.761, tree on the forest 0.784
+```
+
+The forest works as a teacher that gives a smooth target for as many cases as wanted.
+</details>
+
+### 4. An attack
+
+A dishonest company wants to hide that its model uses the gender. It knows that LIME and the usual Shapley method evaluate
+generated, often impossible cases. How could the model be built?
+
+<details>
+<summary>Solution</summary>
+
+A detector decides whether a case is real or generated. For real cases the unfair rule is used, and for generated ones a
+harmless rule. The explanation then shows only the harmless rule. Explanations are therefore no replacement for a test of the
+decisions themselves on real cases (Chapter 30).
+</details>
+
+## References
+
+1. M. T. Ribeiro, S. Singh and C. Guestrin, "'Why should I trust you?' Explaining the predictions of any classifier" (2016),
+   [arXiv:1602.04938](https://arxiv.org/abs/1602.04938). The method LIME. Free.
+2. C. Rudin, "Stop explaining black box machine learning models for high stakes decisions and use interpretable models
+   instead", *Nature Machine Intelligence* 1 (2019), 206–215,
+   [doi:10.1038/s42256-019-0048-x](https://doi.org/10.1038/s42256-019-0048-x). Free version at
+   [arXiv:1811.10154](https://arxiv.org/abs/1811.10154).
+3. C. Molnar, *Interpretable Machine Learning*, [online book](https://christophm.github.io/interpretable-ml-book/). Chapters
+   on surrogates, anchors and understandable models. Free.

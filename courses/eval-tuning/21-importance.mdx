@@ -1,0 +1,292 @@
+---
+course: eval-tuning
+chapter: 21-importance
+title: "Which Features Matter?"
+order: 21
+---
+
+## Three meanings of "important"
+
+"Which feature is the most important one?" sounds like a question with a single answer. Consider three cases. In the first,
+the model uses the feature, and it would be worse without it. In the second, the feature contains information, but the model
+takes the same information from another one. In the third, the feature causes the outcome, whatever the model does. These are
+three different properties, and each has its own measure.
+
+Classical ML, Chapter 26, introduced the importance from splits and from permutation. This chapter asks more precisely what
+such numbers mean, treats the difficult case of related features, and shows how noise features are recognized.
+
+## Importance in this model
+
+The **permutation importance** mixes the values of one feature among the test cases and measures how much the error rises
+[1]. Let $e(f, X, y)$ be the error of the model $f$ on the test data, and $X^{(j)}$ the data with the mixed column $j$. Then
+
+$$
+I_j = e(f, X^{(j)}, y) - e(f, X, y) . \tag{1}
+$$
+
+The mixing keeps the distribution of the feature and destroys its relation to the target and to the other features. The model
+is not trained again. The result has the unit of the error and is averaged over several permutations. It should be computed
+on test data. On training data a feature that the model has learned by heart seems important.
+
+```python
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+
+rng = np.random.default_rng(0); names = ["size", "rooms", "age", "noise 1", "noise 2"]
+def data(n):
+    size = rng.normal(100, 30, n); rooms = size / 25 + rng.normal(0, 0.5, n); age = rng.uniform(0, 80, n)                       # rooms follows from size
+    X = np.column_stack([size, rooms, age, rng.normal(size=n), rng.normal(size=n)]); return X, 3 * size - 1.5 * age + rng.normal(0, 30, n)
+(Xa, ya), (Xb, yb) = data(1500), data(1500)
+fit = lambda c: RandomForestRegressor(100, min_samples_leaf=3, max_features=2, random_state=0, n_jobs=3).fit(Xa[:, c], ya); rmse = lambda m, X, y: np.sqrt(np.mean((m.predict(X) - y)**2))
+def permutation(m, X, y, repeats=5, seed=0):
+    r, base, out = np.random.default_rng(seed), rmse(m, X, y), []
+    for j in range(X.shape[1]):
+        v = []
+        for _ in range(repeats): Z = X.copy(); Z[:, j] = r.permutation(Z[:, j]); v.append(rmse(m, Z, y) - base)
+        out.append(np.mean(v))
+    return np.array(out)
+m = fit(slice(None)); print(f"error {rmse(m, Xb, yb):.1f}")
+for a, b, c in zip(names, permutation(m, Xa, ya), permutation(m, Xb, yb)): print(f"{a:<8} training data {a and b:>5.1f}   test data {c:>5.1f}")
+```
+
+```output
+error 33.8
+size     training data  72.0   test data  61.1
+rooms    training data  28.1   test data  19.6
+age      training data  31.3   test data  22.8
+noise 1  training data   3.4   test data   0.0
+noise 2  training data   3.7   test data  -0.1
+```
+
+The number of rooms has a clearly positive importance, although the price was generated without it. The forest uses it as a
+substitute for the size. The answer is correct as a statement about the model and wrong as a statement about the world.
+
+## Importance of the information
+
+Another question is how much worse the best possible model would be without a feature. The feature is removed, the model is
+trained anew, and the errors are compared. This is the **drop-column importance**. It is also called LOCO, for "leave one
+covariate out".
+
+```python
+full = rmse(m, Xb, yb); print("without   error   increase")
+for j, a in enumerate(names): c = [k for k in range(5) if k != j]; e = rmse(fit(c), Xb[:, c], yb); print(f"{a:<8} {e:>6.1f} {e - full:>+8.1f}")
+c = [2, 3, 4]; print(f"size and rooms together: {rmse(fit(c), Xb[:, c], yb) - full:+.1f}")
+```
+
+```output
+without   error   increase
+size       48.3    +14.6
+rooms      33.9     +0.1
+age        48.4    +14.6
+noise 1    33.1     -0.7
+noise 2    33.2     -0.6
+size and rooms together: +65.7
+```
+
+Now the rooms are worthless, since the size says everything about the price. The size itself is less important than under
+permutation, because the rooms replace a part of it. For two perfect copies of a feature both values would be zero, although
+the information is indispensable. Groups of related features should therefore be removed or mixed together.
+
+![Permutation and drop-column importance for related features](/figures/eval-tuning/importance-related.png)
+*Figure 1. Two measures of importance for the same forest. The number of rooms is used by the model but adds no information to the size. (Simulated data.)*
+
+## Impossible cases
+
+Mixing one column creates combinations that do not exist: a flat of 40 square metres with seven rooms. The model is asked
+about a region in which it has never seen any data, and its answers there are arbitrary. Hooker, Mentch and Zhou show that
+the permutation importance of related features can be far too large for this reason [2].
+
+There are three remedies. The features of a group are permuted together. Or the values are mixed only among cases with
+similar values of the other features, the **conditional permutation**. Or the model is trained anew without the feature. The
+second way can be realized by predicting the feature from the others and mixing only the residuals.
+
+```python
+def conditional(m, X, y, j, seed=0):
+    o = [k for k in range(X.shape[1]) if k != j]; g = RandomForestRegressor(60, min_samples_leaf=10, random_state=0, n_jobs=3).fit(Xa[:, o], Xa[:, j]); p = g.predict(X[:, o]); r = np.random.default_rng(seed); v = []
+    for _ in range(5): Z = X.copy(); Z[:, j] = p + r.permutation(X[:, j] - p); v.append(rmse(m, Z, y) - full)
+    return np.mean(v)
+Z = Xb.copy(); Z[:, [0, 1]] = Z[rng.permutation(len(Z))][:, [0, 1]]
+print("conditional permutation:", {names[j]: round(float(conditional(m, Xb, yb, j)), 1) for j in range(3)}); print(f"size and rooms permuted together: {rmse(m, Z, yb) - full:.1f}")
+```
+
+```output
+conditional permutation: {'size': 22.0, 'rooms': 0.3, 'age': 23.2}
+size and rooms permuted together: 91.4
+```
+
+## Separating signal and noise
+
+Every feature gets some value, and a value of 0.4 says little by itself. Two procedures provide a comparison.
+
+**A null distribution.** The target is permuted, the model is trained on it, and the importances are computed. All features
+are noise in this experiment. After many repetitions one knows which values occur by chance.
+
+**Shadow features.** For each feature a mixed copy is added to the data, and the model is trained with both. A feature whose
+importance does not exceed that of the best copy is not better than chance. The method **Boruta** repeats this many times and
+applies a binomial test to the number of successes [3]. Its aim is to find *all* relevant features, also related ones, and
+not a smallest sufficient set.
+
+```python
+from scipy.stats import binom
+
+def shadow(X, y, rounds=20, seed=0):
+    r = np.random.default_rng(seed); hits = np.zeros(X.shape[1], int)
+    for k in range(rounds):
+        S = np.column_stack([r.permutation(c) for c in X.T]); f = RandomForestRegressor(50, max_features=0.4, min_samples_leaf=3, random_state=k, n_jobs=3).fit(np.hstack([X, S]), y); v = f.feature_importances_; hits += v[:X.shape[1]] > v[X.shape[1]:].max()
+    return hits, binom.sf(hits - 1, rounds, 0.5)
+i = rng.choice(1500, 500, replace=False); hits, p = shadow(Xa[i], ya[i])
+for a, h, q in zip(names, hits, p): print(f"{a:<8} better than all copies in {h:>2} of 20 rounds, p = {q:.4f}")
+```
+
+```output
+size     better than all copies in 20 of 20 rounds, p = 0.0000
+rooms    better than all copies in 20 of 20 rounds, p = 0.0000
+age      better than all copies in 20 of 20 rounds, p = 0.0000
+noise 1  better than all copies in  3 of 20 rounds, p = 0.9998
+noise 2  better than all copies in  2 of 20 rounds, p = 1.0000
+```
+
+Size, rooms and age are confirmed, and the noise features are rejected.
+
+## Importance and cause
+
+None of these numbers is a statement about causes. An importance describes how useful a feature is for a prediction. The
+number of umbrellas in the streets is an excellent predictor of rain, and nobody would collect umbrellas in order to end a
+rain. Whoever wants to know what happens after an intervention needs an experiment or causal assumptions.
+
+The importance also depends on the quality of the model. A bad model can ignore an important feature. Importances of a model
+that predicts no better than the mean are meaningless. And finally different models of the same quality may use different
+features. Fisher, Rudin and Dominici therefore propose computing the range of the importance over all good models [1].
+
+```python
+res = []
+for s in range(12): i = rng.choice(1500, 1500); f = RandomForestRegressor(40, min_samples_leaf=3, max_features=rng.choice([0.2, 0.5, 1.0]), random_state=s, n_jobs=3).fit(Xa[i], ya[i]); res.append(np.append(permutation(f, Xb, yb, 1, s), rmse(f, Xb, yb)))
+res = np.array(res); print(f"12 forests with errors from {res[:, -1].min():.1f} to {res[:, -1].max():.1f}")
+for j, a in enumerate(names[:3]): print(f"{a:<6} importance from {res[:, j].min():.1f} to {res[:, j].max():.1f}")
+```
+
+```output
+12 forests with errors from 33.7 to 37.9
+size   importance from 52.5 to 94.2
+rooms  importance from 0.5 to 24.3
+age    importance from 17.7 to 24.9
+```
+
+Although the forests are about equally good, the importance of size and rooms differs widely. A single ranking hides this
+uncertainty.
+
+**Example 1.** A hospital trains a model for the risk of a second admission. The list of importances is led by the number of
+laboratory tests. The management considers reducing the tests. A doctor objects that tests are ordered *because* a patient is
+severely ill. The number of tests is a sign of the risk, and fewer tests would only remove the sign. The list is renamed
+"What the model uses", and a short explanation of this difference is added to every report.
+
+## Summary
+
+The permutation importance describes what a given model uses. The drop-column importance describes which information is
+missing without a feature. For related features the two differ, and groups should be treated together. Mixing single columns
+creates impossible cases, which a conditional permutation avoids.
+
+Noise is recognized by comparison with permuted targets or with shadow features. An importance is not an effect, and it
+varies between models of the same quality.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+
+rng = np.random.default_rng(0); n = 1200
+print("copies of x1   importance of each copy   all copies together   x2")
+for k in (1, 2, 4, 8):
+    x1, x2 = rng.normal(size=(2, n)); X = np.column_stack([x1[:, None] + 0.05 * rng.normal(size=(n, k)), x2]); y = 2 * x1 + x2 + 0.5 * rng.normal(size=n); a, b = slice(0, 800), slice(800, None)
+    m = RandomForestRegressor(100, max_features=0.5, random_state=0, n_jobs=3).fit(X[a], y[a]); e = lambda c: np.mean((m.predict(np.where(np.isin(np.arange(k + 1), c), X[b][rng.permutation(400)], X[b])) - y[b])**2) - np.mean((m.predict(X[b]) - y[b])**2)
+    print(f"{k:>12} {np.mean([e([j]) for j in range(k)]):>25.2f} {e(list(range(k))):>21.2f} {e([k]):>4.2f}")
+```
+
+```output
+copies of x1   importance of each copy   all copies together   x2
+           1                      6.20                  6.09 2.08
+           2                      2.31                  7.78 1.57
+           4                      0.62                  9.10 1.32
+           8                      0.17                  8.79 1.66
+```
+
+The feature `x1` is twice as influential as `x2`. At which number of copies does a list of single importances turn the order
+around?
+
+## Exercise
+
+### 1. Which measure?
+
+Which measure fits each question? "Can we save the cost of this sensor?" "Does the model use the postal code?" "Would more
+training hours improve the result?"
+
+<details>
+<summary>Solution</summary>
+
+Drop-column importance; permutation importance in this model; neither, since the question is about a cause and needs an
+experiment.
+</details>
+
+### 2. A linear model by hand
+
+For $f(x) = 3x_1 + x_2$ with independent features of variance 1 and the squared error, show that the permutation importance
+of a feature is $2\beta_j^2$.
+
+<details>
+<summary>Solution</summary>
+
+After mixing the prediction changes by $\beta_j(x_j' - x_j)$ with an independent $x_j'$. This change is unrelated to the
+residual, and its mean square is $\beta_j^2 \cdot 2\operatorname{Var}(x_j)$. The importances are 18 and 2.
+</details>
+
+### 3. A null distribution
+
+Compute for a small data set with five noise features and one real one the importances after permuting the target 30 times,
+and compare the real importances with the largest of each repetition.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+
+rng = np.random.default_rng(0); X = rng.normal(size=(150, 6)); y = 0.8 * X[:, 0] + rng.normal(size=150)
+imp = lambda t, s: RandomForestRegressor(60, min_samples_leaf=3, random_state=s, n_jobs=3).fit(X, t).feature_importances_
+real = imp(y, 0); null = np.array([imp(rng.permutation(y), s).max() for s in range(30)]); print("importances:", real.round(2)); print(f"largest value by chance: 95% quantile {np.quantile(null, 0.95):.2f}; features above it: {np.flatnonzero(real > np.quantile(null, 0.95)).tolist()}")
+```
+
+```output
+importances: [0.58 0.08 0.06 0.1  0.12 0.06]
+largest value by chance: 95% quantile 0.23; features above it: [0]
+```
+
+Comparing with the largest value of each repetition takes the number of features into account, as in multiple testing.
+</details>
+
+### 4. Training or test data
+
+Why does a noise feature with many different values obtain a positive permutation importance on the training data of a deep
+forest? What is its expected importance on test data?
+
+<details>
+<summary>Solution</summary>
+
+The trees have used random patterns of the feature in order to fit the noise of the training targets. Mixing destroys these
+patterns and increases the training error. On test data the patterns are useless. Mixing changes the predictions without
+making them worse on average, and the expected importance is about zero, sometimes slightly negative by chance.
+</details>
+
+## References
+
+1. A. Fisher, C. Rudin and F. Dominici, "All models are wrong, but many are useful: learning a variable's importance by
+   studying an entire class of prediction models simultaneously" (2018),
+   [arXiv:1801.01489](https://arxiv.org/abs/1801.01489). A precise definition of permutation importance and its range over
+   good models. Free.
+2. G. Hooker, L. Mentch and S. Zhou, "Unrestricted permutation forces extrapolation" (2019),
+   [arXiv:1905.03151](https://arxiv.org/abs/1905.03151). Why mixing single columns misleads. Free.
+3. M. B. Kursa and W. R. Rudnicki, "Feature selection with the Boruta package", *Journal of Statistical Software* 36 (2010),
+   [doi:10.18637/jss.v036.i11](https://doi.org/10.18637/jss.v036.i11). Shadow features. Free.
+4. scikit-learn, [Permutation feature importance](https://scikit-learn.org/stable/modules/permutation_importance.html). With
+   an example of related features. Free.

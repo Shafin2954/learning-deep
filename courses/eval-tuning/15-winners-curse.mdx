@@ -1,0 +1,286 @@
+---
+course: eval-tuning
+chapter: 15-winners-curse
+title: "The Winner's Curse"
+order: 15
+---
+
+## The best of a hundred
+
+A hundred people each toss a coin ten times. The best of them has nine heads. In the next round the same person has five.
+Nobody is surprised, because the person was chosen for a lucky result.
+
+The same happens whenever the best of many results is chosen: the best of a hundred models, the best of thirty ideas for a
+feature, the first place on a leaderboard. The observed advantage of the winner is on average larger than the true one. This
+is the **winner's curse**. This chapter computes the effect, shows how a test set wears out, and asks when an improvement is
+worth having.
+
+## How much of an advantage is luck?
+
+Suppose the true qualities $\theta_i$ of the candidates are scattered around their mean $\mu$ with the standard deviation
+$\tau$. Each is measured with an error of the standard deviation $s$. We observe $x_i = \theta_i + \varepsilon_i$. What is
+the best estimate of the true quality for an observed value? For normal distributions it is
+
+$$
+E[\theta_i \mid x_i] = \mu + \frac{\tau^2}{\tau^2 + s^2}\,(x_i - \mu) . \tag{1}
+$$
+
+The observed distance from the mean is multiplied by a factor below 1. If the true differences are as large as the errors,
+the factor is $\frac12$, and half of each advantage is luck. This shrinkage has appeared in several courses, for example as
+regression to the mean and as the estimate for small groups.
+
+The factor can be estimated. The variance of the observed scores is $\tau^2 + s^2$, and $s$ is known from the bootstrap or
+from the size of the test set.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); m, n = 50, 1000; theta = rng.normal(0.80, 0.008, m); x = rng.binomial(n, theta) / n          # 50 models, 1,000 test cases
+s2 = np.mean(x * (1 - x) / n); tau2 = max(x.var(ddof=1) - s2, 0); factor = tau2 / (tau2 + s2); est = x.mean() + factor * (x - x.mean()); w = x.argmax()
+print(f"spread of the scores {x.std(ddof=1):.4f}, of which error {np.sqrt(s2):.4f}; factor {factor:.2f}")
+print(f"winner: observed {x[w]:.3f}, shrunken estimate {est[w]:.3f}, true {theta[w]:.3f};  truly best model {theta.max():.3f}")
+sim = []
+for _ in range(3000):
+    th = rng.normal(0.80, 0.008, m); v = rng.binomial(n, th) / n; k = v.argmax(); t2 = max(v.var(ddof=1) - np.mean(v * (1 - v) / n), 0); sim.append((v[k], v.mean() + t2 / v.var(ddof=1) * (v[k] - v.mean()), th[k], th.max()))
+print("average of 3,000 contests: observed %.3f, estimate %.3f, true %.3f, truly best %.3f" % tuple(np.mean(sim, axis=0)))
+```
+
+```output
+spread of the scores 0.0163, of which error 0.0126; factor 0.40
+winner: observed 0.836, shrunken estimate 0.815, true 0.794;  truly best model 0.816
+average of 3,000 contests: observed 0.833, estimate 0.809, true 0.810, truly best 0.818
+```
+
+![Observed score and true quality of the winner for different sizes of the test set](/figures/eval-tuning/winners-curse.png)
+*Figure 1. Mean observed score and mean true quality of the winner among 50 models, for different sizes of the test set. The distance between both lines is the curse. (Simulated data.)*
+
+In the single contest the winner is in truth below the average of 80%, and its first place is pure luck. On the average of
+many contests the shrunken value is an accurate estimate of the winner's true quality. Choosing the winner is still right,
+because it is better than the mean in the long run. It is only worse than its score promises, and it is often not the truly
+best candidate.
+
+## The test set wears out
+
+A test set gives an honest estimate once. Every further use in which the result influences a decision spoils it a little.
+Suppose a competitor submits predictions and keeps every random change that raises the score. Without any knowledge the score
+on the test set climbs, and the true quality stays the same.
+
+```python
+n = 2000; y = rng.integers(0, 2, n); fresh = rng.integers(0, 2, 200000); kept = []; base = 0.5; trace = {}
+for step in range(1, 1001):                                                        # a submission is a random guess
+    guess = rng.integers(0, 2, n); score = np.mean(guess == y)
+    if score > 0.5: kept.append(guess)                                                # keep what seems to work
+    if step in (10, 100, 300, 1000): vote = (np.mean(kept, axis=0) > 0.5).astype(int); trace[step] = float(np.mean(vote == y))
+print("majority vote of the guesses that scored above 50%:", {k: round(v, 3) for k, v in trace.items()}); print("accuracy of the same strategy on new data: 0.5")
+```
+
+```output
+majority vote of the guesses that scored above 50%: {10: 0.51, 100: 0.54, 300: 0.59, 1000: 0.652}
+accuracy of the same strategy on new data: 0.5
+```
+
+With a thousand submissions pure guessing seems to reach an accuracy far above chance. This attack is known from
+competitions. Nobody has to do it on purpose. The daily work of a team, with many small changes and one fixed test set, has a
+similar effect over a year.
+
+Recht and others examined how strong it is in reality [1]. They collected new test pictures for the well-known collections
+CIFAR-10 and ImageNet, in the same way as the original ones. All models lost between 3 and 15 points. The order of the
+models, however, remained almost the same. The loss came mainly from a slightly different difficulty of the new pictures, and
+hardly from adaptation to the old test set.
+
+## Protecting the test set
+
+Several habits keep a test set useful.
+
+- **Separate roles.** Daily decisions use validation data or cross-validation. The test set is used for decisions at the end
+  of a phase.
+- **Few and rough answers.** The test set reports a new value only if it exceeds the old best by more than the noise. Dwork
+  and others have shown that a limited and noisy access allows many more questions with the same data [2].
+- **Counting.** The number of trials is recorded and reported together with the best score.
+- **New data.** In operation new labelled cases arrive all the time. A test set of the last month is never worn out and has
+  the advantage of being up to date.
+
+The rule of reporting only improvements can be tested at once with the attack from above.
+
+```python
+def climb(margin, steps=1000, seed=0):                                         # the same attack, but only improvements are reported
+    r = np.random.default_rng(seed); y = r.integers(0, 2, 2000); shown, kept = 0.5, []
+    for _ in range(steps):
+        g = r.integers(0, 2, 2000); sc = np.mean(g == y)
+        if sc > shown + margin: shown = sc; kept.append(g)
+    return np.mean((np.mean(kept, axis=0) > 0.5) == y), len(kept)
+for mg in (0.0, 0.01, 0.03): v = np.array([climb(mg, seed=k) for k in range(20)]).mean(axis=0); print(f"reported only if better by {mg:.2f}: score of the majority vote {v[0]:.3f}, from {v[1]:.1f} reported improvements")
+```
+
+```output
+reported only if better by 0.00: score of the majority vote 0.544, from 6.6 reported improvements
+reported only if better by 0.01: score of the majority vote 0.525, from 2.1 reported improvements
+reported only if better by 0.03: score of the majority vote 0.534, from 1.0 reported improvements
+```
+
+With full answers the thousand guesses reached 0.652. If only improvements are reported, the same attack gains only a few
+points.
+
+## An improvement that is real and useless
+
+With enough data every difference becomes significant. Significance says that the difference is not zero, and nothing about
+its size. Whether a change is worth the effort is a question with other terms.
+
+**The value.** What does one point of accuracy bring? For a cost model the answer is an amount of money (Chapter 8).
+Sometimes the measure rises while nothing changes for the users, as in the example of Chapter 6.
+
+**The price.** Training, memory, computing time in operation, additional sources of data that may fail, and the time of the
+people who maintain all this. A combination of 20 models that is better by 0.1 points is right for a competition and wrong
+for most products.
+
+**The uncertainty of the future.** Hand has pointed out that the small advantages of complicated methods are often smaller
+than the errors of the assumptions: the data change, the labels are partly wrong, the costs are only estimated [3]. The large
+gains come from the first simple model. Later refinements add less and less.
+
+A practical rule follows. Before the experiment the smallest improvement that would justify the change is written down. The
+new model is introduced if the interval of the paired difference lies above this value. Among models that do not differ by
+more than this, the simplest one is taken.
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+
+N = 24000; X = rng.normal(size=(N, 15)); q = 1 / (1 + np.exp(-(1.2 * X[:, 0] - X[:, 1] + 0.7 * X[:, 2] + 0.4 * X[:, 3] * X[:, 4] - 1))); t = (rng.random(N) < q).astype(int); a, b = slice(0, 12000), slice(12000, None)
+print("step                          AUC    gain"); last = 0.5
+for name, m, c in (("one feature", LogisticRegression(), [0]), ("three features", LogisticRegression(), [0, 1, 2]), ("all features, linear", LogisticRegression(), list(range(15))), ("boosting, 50 rounds", HistGradientBoostingClassifier(max_iter=50, max_leaf_nodes=8, random_state=0), list(range(15))), ("boosting, 300 slow rounds", HistGradientBoostingClassifier(max_iter=300, learning_rate=0.03, max_leaf_nodes=8, random_state=0), list(range(15)))):
+    v = roc_auc_score(t[b], m.fit(X[a][:, c], t[a]).predict_proba(X[b][:, c])[:, 1]); print(f"{name:<28} {v:.3f}  {v - last:+.3f}"); last = v
+print(f"best possible value           {roc_auc_score(t[b], q[b]):.3f}")
+```
+
+```output
+step                          AUC    gain
+one feature                  0.728  +0.228
+three features               0.833  +0.105
+all features, linear         0.832  -0.001
+boosting, 50 rounds          0.828  -0.004
+boosting, 300 slow rounds    0.828  +0.000
+best possible value           0.842
+```
+
+Three features in a linear model bring nearly everything that can be had. The further steps bring nothing, although the data
+contain an interaction that only the boosting model could use. Its advantage is smaller than the additional uncertainty of a
+flexible model.
+
+**Example 1.** A team tests forty ideas in a quarter and reports the sum of the observed gains, 6.2 points. The quality of
+the product rises by 2.1. Each idea was kept if it raised the score, and the observed gains contain the luck of the selected
+cases. From then on the team tests every kept idea a second time on fresh data and reports only the second result. The sum
+for the next quarter is 2.4 points, and the product improves by 2.3.
+
+## Summary
+
+The best of many measured values is on average too good. The true advantage is estimated by shrinking the observed one
+towards the mean, by a factor that depends on the ratio of the true spread to the error.
+
+A test set that is used repeatedly for decisions loses its value. Separate roles, rare use, a record of all trials and fresh
+data protect it. Besides its reality an improvement needs a sufficient size, measured by its value and its price, and the
+smallest useful size is fixed in advance.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); s = 0.010                                # error of one measurement
+print("true gains (sd)   kept ideas   observed sum   true sum   true sum after a second test")
+for tau in (0.002, 0.005, 0.010, 0.020):
+    r = []
+    for _ in range(2000): g = rng.normal(0, tau, 40); x = g + rng.normal(0, s, 40); k = x > 0; z = g + rng.normal(0, s, 40); r.append((k.sum(), x[k].sum(), g[k].sum(), g[k & (z > 0)].sum()))
+    print(f"{tau:>15.3f} {np.mean(r, axis=0)[0]:>12.0f} {np.mean(r, axis=0)[1]:>14.3f} {np.mean(r, axis=0)[2]:>10.3f} {np.mean(r, axis=0)[3]:>18.3f}")
+```
+
+```output
+true gains (sd)   kept ideas   observed sum   true sum   true sum after a second test
+          0.002           20          0.162      0.007              0.006
+          0.005           20          0.179      0.036              0.036
+          0.010           20          0.224      0.113              0.113
+          0.020           20          0.356      0.286              0.286
+```
+
+For which spread of the true gains is more than half of the observed sum an illusion? What does a higher requirement such as
+`x > 0.01` change?
+
+## Exercise
+
+### 1. By hand
+
+The scores of many models have a standard deviation of 1.5 points, and the error of a score is 1.2 points. The mean is 80%,
+and the best model has 84%. Estimate its true quality.
+
+<details>
+<summary>Solution</summary>
+
+$\tau^2 = 2.25 - 1.44 = 0.81$, and the factor is $0.81/2.25 = 0.36$. The estimate is $80 + 0.36 \cdot 4 = 81.4\%$.
+</details>
+
+### 2. Equal candidates
+
+What does formula (1) say if all candidates are equally good? What does this mean for the choice?
+
+<details>
+<summary>Solution</summary>
+
+$\tau = 0$, and the factor is 0. The best estimate for each is the mean. The choice does not matter for the quality, and one
+takes the cheapest candidate.
+</details>
+
+### 3. Two stages
+
+From 50 models the best ten by a first test with 500 cases are tested again on 500 fresh cases. Compare three rules by
+simulation: the best of the first stage, the best of the second stage alone, and the best by the mean of both stages.
+
+```
+top = np.argsort(-x1)[:10]
+choices = [x1.argmax(), top[...], top[...]]
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); out = []
+for _ in range(5000):
+    th = rng.normal(0.80, 0.01, 50); x1, x2 = rng.binomial(500, th) / 500, rng.binomial(500, th) / 500; top = np.argsort(-x1)[:10]
+    out.append([th[x1.argmax()], th[top[x2[top].argmax()]], th[top[(x1 + x2)[top].argmax()]], th.max()])
+print("first stage %.4f, second stage %.4f, mean of both %.4f, truly best %.4f" % tuple(np.mean(out, axis=0)))
+```
+
+```output
+first stage 0.8109, second stage 0.8132, mean of both 0.8138, truly best 0.8225
+```
+
+The mean of both uses all data for the choice. For an honest report of the quality, however, only the second stage may be
+used, and even this value is a maximum over ten.
+</details>
+
+### 4. The smallest useful improvement
+
+A recommendation system earns 2 million euros a year, and the income grows by about 0.5% for each point of the NDCG. A new
+model costs 30,000 euros a year more. Its NDCG is higher by 2.4 points with an interval from 0.9 to 3.9. Should it be
+introduced?
+
+<details>
+<summary>Solution</summary>
+
+One point is worth 10,000 euros. The new model must bring at least 3 points. The expected gain of 24,000 euros is below the
+costs. The improvement is real, since the interval does not contain zero, and it is not worth its price unless the costs
+fall.
+</details>
+
+## References
+
+1. B. Recht, R. Roelofs, L. Schmidt and V. Shankar, "Do ImageNet classifiers generalize to ImageNet?", *International
+   Conference on Machine Learning* (2019), [arXiv:1902.10811](https://arxiv.org/abs/1902.10811). New test sets for old
+   benchmarks. Free.
+2. C. Dwork and others, "The reusable holdout: preserving validity in adaptive data analysis", *Science* 349 (2015), 636–638,
+   [doi:10.1126/science.aaa9375](https://doi.org/10.1126/science.aaa9375).
+3. D. J. Hand, "Classifier technology and the illusion of progress", *Statistical Science* 21 (2006), 1–14,
+   [doi:10.1214/088342306000000060](https://doi.org/10.1214/088342306000000060). Why small advantages often disappear in
+   practice. A free version is on arXiv, [math/0606441](https://arxiv.org/abs/math/0606441).

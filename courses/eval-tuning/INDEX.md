@@ -1,85 +1,94 @@
 # Evaluation, Tuning & Interpretability
 
-Course 17 of 20. The course about *believing your numbers*. Everything here sits between "the
-model trained" and "we shipped it": which metric answers your question, where the threshold
-belongs, whether the probabilities mean anything, how to search hyperparameters without fooling
-yourself, what the model actually used, where it fails, and how to compare two candidates
-honestly.
+This course treats the questions that arise after a model has been trained: how good it is, how certain this is, which
+decision follows from its output, how its settings are chosen, why it predicts what it predicts, and where it fails. Each
+chapter treats one topic, builds a short version of the method in NumPy and compares it with the library. Many examples use
+simulated data, since only then the right answer is known and the reliability of a method can be checked. Every chapter ends
+with a summary, exercises with solutions, and annotated references, most of them free.
 
-**In plain words:** a trained model is only useful once you can trust its numbers. Chapters 1–2
-teach you to pick the score that matches your real question, for yes/no models, number-predicting
-models, and ranked lists. Chapters 3–4 turn scores into decisions: choosing the cutoff from the
-cost of each mistake, and making sure a "30%" from the model really means 30%. Chapters 5–7 make
-testing and tuning honest: cross-validation that imitates launch day, and grid, random, Bayesian,
-and Optuna searches that do not fool you. Chapters 8–11 open the model up — what it relies on,
-why it scored one person the way it did, what shape it learned, and where it fails most — and
-chapter 12 records everything so a result can be repeated and two models compared fairly, before
-the capstone (ch. 13) puts it all into one shippable report.
+The course assumes the basic models of Classical Machine Learning, in particular logistic regression and boosting, and the
+notions of a standard error and an interval from Probability & Statistics.
+
+---
 
 ## Chapters
 
-1. Classification metrics: precision, recall, F1, ROC vs PR
-2. Regression and ranking metrics
-3. Threshold selection and cost-sensitive decisions
-4. Probability calibration (Platt, isotonic)
-5. Cross-validation pitfalls in practice
-6. Hyperparameter search: grid, random, Bayesian
-7. Optuna: samplers, pruners, multi-objective
-8. Feature importance: permutation, gain, drop-column
-9. SHAP: theory and reading the plots
-10. Partial dependence, ICE, and surrogate models
-11. Error analysis as a discipline
-12. Experiment tracking: what to log and why (+ Under the Trench)
-13. Capstone: evaluation and tuning harness
+**Part 1: Measures**
 
-## What each chapter builds
+1. The confusion matrix
+2. ROC curves
+3. Precision–recall curves
+4. Measures for several classes
+5. Measures for regression
+6. Measures for rankings
+7. How certain is a score?
 
-| Chapter | You build |
-|---|---|
-| 1 | a confusion matrix from scratch, a threshold sweep, and a bootstrap CI on any metric |
-| 2 | MAE/RMSE/RMSLE/pinball loss, and P@k, AP, NDCG, MRR from their definitions |
-| 3 | the analytic cost-optimal threshold, a constrained variant, and three-way triage |
-| 4 | reliability curves, ECE and Brier, Platt scaling, and isotonic regression via PAVA |
-| 5 | leak, group, time and tuning-bias demonstrations, plus a grouped-temporal splitter |
-| 6 | a random-search budget calculator, a Gaussian process with expected improvement, successive halving |
-| 7 | an Optuna study with a conditional space, a median pruner, and an NSGA-II Pareto front |
-| 8 | permutation, grouped-permutation and drop-column importance, and a shadow-feature selector |
-| 9 | exact Shapley values by brute force, checked against TreeSHAP, and reason codes that reconcile |
-| 10 | partial dependence, ICE, centred ICE, ALE, and a surrogate with a fidelity gate |
-| 11 | an automatic slice finder ranked by headroom, with a computed cause and an action per slice |
-| 12 | a run store with fingerprints, and a corrected paired test that vetoes on slice regressions |
+**Part 2: Decisions**
 
-## How to study this course
+8. Thresholds from costs
+9. Limited capacity and several actions
+10. Can the probabilities be trusted?
+11. Resampling and changed base rates
 
-Every chapter runs, and most of them are built around a demonstration that goes *against*
-intuition: a model that scores above chance on pure noise, a discount whose effect is zero on
-average and large for everyone, twenty identical models with a clear leaderboard winner. Read the
-output before the prose that follows it and try to predict what happened.
+**Part 3: Validation**
 
-Three habits the course is built around:
+12. Leaks in the validation
+13. Nested cross-validation
+14. Comparing two models
+15. The winner's curse
 
-- **A number without its uncertainty is not a result.** Fold spreads, bootstrap intervals, and
-  the corrected paired test all exist to answer one question: is this difference real?
-- **Aggregate metrics hide the thing you need to know.** Slice, bin, group by segment, and plot
-  the individual curves before you trust the average of anything.
-- **Say which question you are answering.** Gain, permutation, drop-column, SHAP, PDP and ALE
-  give different answers because they are different questions — and each one is right for its own.
+**Part 4: Tuning**
 
-## Prerequisites
+16. Grid search and random search
+17. Bayesian optimization
+18. Searching with Optuna
+19. Stopping bad trials early
+20. Several objectives at once
 
-You should be comfortable training a scikit-learn model and reading Python. Chapter 4 leans on
-the probability material from course 3, and chapter 6's Bayesian-optimization section uses the
-linear-algebra and Gaussian machinery from course 2, but both are derived here from scratch.
+**Part 5: Explaining a model**
 
-## Environment note
+21. Which features matter?
+22. Partial dependence and individual curves
+23. Accumulated local effects
+24. Shapley values
+25. SHAP in practice
+26. Simple models of complex models
+27. What would have to be different?
 
-Chapters 7 and 9 use `optuna` and `shap`, both in `environment/requirements.txt`. Every study is
-seeded and every SHAP explainer is given an explicit background sample, so the outputs on this
-page are reproducible rather than merely plausible.
+**Part 6: After the training**
 
-## Reference
+28. Error analysis
+29. Wrong labels
+30. Fairness between groups
+31. Keeping track of experiments (ends with an "Under the Trench" section on rarer topics)
 
-Provost and Fawcett, *Data Science for Business*, for the cost-sensitive framing; Molnar,
-*Interpretable Machine Learning*, for the attribution methods; Nadeau and Bengio (2003) for the
-corrected resampled t-test; Bergstra and Bengio (2012) for random search; Lundberg and Lee (2017)
-for SHAP.
+**Capstone**
+
+32. An evaluation and tuning system
+
+---
+
+## Study notes
+
+- **The shortest useful path** is 1 to 3, 5, 7, 8, 10, 12, 14, 16, 18, 21, 22, 25, 28 and 31.
+- Part 1 can be read in any order after Chapter 1. Chapter 6 is needed only for search and recommendation.
+- Chapters 13 to 15 belong together. They answer the question of how much of a good score is luck.
+- Chapter 17 explains the theory behind Chapter 18 and may be read after it.
+- Chapter 24 is the basis of Chapter 25. Whoever only wants to read SHAP plots should still read its first half.
+- Chapter 28 has the best ratio of use to effort in the whole course.
+
+## Environment
+
+`numpy`, `pandas`, `scipy`, `scikit-learn`, `lightgbm`, `optuna` and `shap`. All data are simulated or come with
+scikit-learn, so nothing has to be downloaded. `docker compose up` starts the kernel on port 8000. Most examples finish within
+seconds, and the longest, in Chapter 19, takes about twenty seconds.
+
+## Reference anchors
+
+Each chapter lists its own references. The following sources accompany the whole course.
+
+- C. Molnar, [*Interpretable Machine Learning*](https://christophm.github.io/interpretable-ml-book/). The methods of Part 5
+  with their strengths and weaknesses. Free online.
+- scikit-learn, [Model selection and evaluation](https://scikit-learn.org/stable/model_selection.html). Free.
+- Optuna, [documentation](https://optuna.readthedocs.io/en/stable/). Free.
+- S. Barocas, M. Hardt and A. Narayanan, [*Fairness and Machine Learning*](https://fairmlbook.org/). Free online.

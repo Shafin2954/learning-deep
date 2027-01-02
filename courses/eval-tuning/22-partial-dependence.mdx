@@ -1,0 +1,294 @@
+---
+course: eval-tuning
+chapter: 22-partial-dependence
+title: "Partial Dependence and Individual Curves"
+order: 22
+---
+
+## The shape of an effect
+
+An importance says that the age of a house matters. It does not say how. Does the price fall with every year? Is there a
+lowest point after which old houses become valuable again? For a linear model the answer is a coefficient. For a forest or a
+network we have to ask the model.
+
+The obvious experiment is to take one house, change its age on paper, and observe the prediction. If this is done for many
+houses, the curves and their mean show the shape of the effect inside the model.
+
+## Curves for single cases
+
+Let $x_i$ be a case and $j$ the feature of interest. All other values are kept, and the feature is set to a series of values
+$v$. The curve
+
+$$
+c_i(v) = f(x_{i1}, \dots, v, \dots, x_{ip}) \tag{1}
+$$
+
+with $v$ in the place $j$ is called the **individual conditional expectation**, ICE [1]. It answers the question of what the
+model would predict for this case if only this feature were different.
+
+The mean of the curves over all cases is the **partial dependence** [2],
+
+$$
+\bar c(v) = \frac1n\sum_{i=1}^nc_i(v) . \tag{2}
+$$
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+rng = np.random.default_rng(0); n = 4000; age, size, north = rng.uniform(0, 100, n), rng.uniform(40, 200, n), rng.integers(0, 2, n)
+price = 3 * size + 0.05 * (age - 55)**2 + 60 * north + rng.normal(0, 25, n); X = np.column_stack([age, size, north])
+m = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.06, random_state=0).fit(X, price)
+def ice(m, X, j, grid): return np.column_stack([m.predict(np.where(np.arange(X.shape[1]) == j, v, X)) for v in grid])
+grid = np.linspace(5, 95, 7); C = ice(m, X[:500], 0, grid); print("age               ", grid.astype(int)); print("partial dependence", C.mean(axis=0).round().astype(int)); print("true effect       ", (0.05 * (grid - 55)**2 + 3 * X[:500, 1].mean() + 60 * X[:500, 2].mean()).round().astype(int))
+```
+
+```output
+age                [ 5 20 35 50 65 80 95]
+partial dependence [515 453 413 396 397 420 481]
+true effect        [518 454 413 394 398 424 473]
+```
+
+The model has found the curved effect of the age with its minimum at about 55 years.
+
+## What the mean hides
+
+If the curves of all cases have the same shape, their mean describes them well. If the effect depends on other features, the
+mean can be misleading. Suppose a medicine lowers the blood pressure of one half of the patients and raises it for the other
+half. The mean curve is flat, and the conclusion "no effect" would be wrong for everybody.
+
+```python
+dose, kind = rng.uniform(0, 10, n), rng.integers(0, 2, n); y = np.where(kind == 1, -2, 2) * dose + rng.normal(0, 3, n); D = np.column_stack([dose, kind, rng.normal(size=n)])
+g = HistGradientBoostingRegressor(max_iter=150, learning_rate=0.08, random_state=0).fit(D, y); grid = np.array([1, 3, 5, 7, 9.0]); C = ice(g, D[:400], 0, grid)
+print("partial dependence of the dose", C.mean(axis=0).round(1)); print("type 0", C[D[:400, 1] == 0].mean(axis=0).round(1)); print("type 1", C[D[:400, 1] == 1].mean(axis=0).round(1))
+```
+
+```output
+partial dependence of the dose [ 0.4  0.6 -0.8 -0.3 -0.5]
+type 0 [ 2.8  6.6  9.1 13.9 17.5]
+type 1 [ -2.1  -5.3 -10.7 -14.5 -18.5]
+```
+
+![Individual curves and their mean for an effect that depends on the type](/figures/eval-tuning/ice-curves.png)
+*Figure 1. Predicted effect of a dose for forty patients. The mean curve is flat, while the curves of single patients rise or fall. (Simulated data.)*
+
+The individual curves should therefore always be drawn together with the mean. If they start at very different heights, the
+shapes are hard to compare. In this case each curve is shifted so that it begins at zero, the **centred** ICE curve. Curves
+that then spread like a fan are a sign of an interaction.
+
+## Two features together
+
+The partial dependence can be computed for two features at once. The result is a surface, drawn as a map of colours or as
+contour lines. It shows how two features work together.
+
+A number for the strength of an interaction compares the surface with the sum of the two single curves. Let $\bar c_{jk}$,
+$\bar c_j$ and $\bar c_k$ be the centred partial dependences. The **H statistic** of Friedman is the share
+
+$$
+H^2 = \frac{\sum_i\bigl(\bar c_{jk}(x_{ij}, x_{ik}) - \bar c_j(x_{ij}) - \bar c_k(x_{ik})\bigr)^2}{\sum_i\bar c_{jk}(x_{ij}, x_{ik})^2} . \tag{3}
+$$
+
+It is 0 if both effects add up, and near 1 if there is only a joint effect.
+
+```python
+def partial(m, X, cols, points):
+    out = []
+    for p in points: Z = X.copy(); Z[:, cols] = p; out.append(m.predict(Z).mean())
+    return np.array(out) - np.mean(out)
+def h2(m, X, j, k): a = partial(m, X, [j, k], X[:, [j, k]]); return np.sum((a - partial(m, X, [j], X[:, [j]]) - partial(m, X, [k], X[:, [k]]))**2) / np.sum(a**2)
+print(f"dose and type: H² = {h2(g, D[:120], 0, 1):.2f};  dose and noise: {h2(g, D[:120], 0, 2):.2f};  age and size of the houses: {h2(m, X[:120], 0, 1):.2f}")
+```
+
+```output
+dose and type: H² = 0.20;  dose and noise: 0.52;  age and size of the houses: 0.00
+```
+
+The dose and the type interact: about a fifth of the variation of their joint effect cannot be explained by adding two single
+curves. The rest is the effect of the type itself, which shifts the mean by about 20 units. Age and size of the houses add
+up, as they should. The value for dose and noise deserves caution. The denominator is almost zero if the two features have
+hardly any joint effect, and the ratio is then meaningless. The absolute size of the numerator should be examined as well.
+
+## The assumption of independence
+
+The partial dependence sets the age of every house to 5 years, also of houses with medieval walls. If the features are
+related, impossible cases arise, as with the permutation importance. The model answers for them, and the answers enter the
+mean with the same weight as the others.
+
+```python
+x1 = rng.uniform(0, 1, n); x2 = x1 + rng.normal(0, 0.05, n); t = x1**2 + rng.normal(0, 0.05, n); Q = np.column_stack([x1, x2])                   # the target depends on x1 only
+from sklearn.ensemble import RandomForestRegressor
+f = RandomForestRegressor(100, min_samples_leaf=5, max_features=1, random_state=0, n_jobs=3).fit(Q, t); grid = np.array([0.1, 0.3, 0.5, 0.7, 0.9]); k = 600
+print("true effect of x1     ", (grid**2).round(2)); print("partial dependence x1 ", ice(f, Q[:k], 0, grid).mean(axis=0).round(2)); print("partial dependence x2 ", ice(f, Q[:k], 1, grid).mean(axis=0).round(2))
+print(f"share of the evaluated pairs that lie outside the data: {np.mean([np.abs(Q[:k, 1] - v) > 0.2 for v in grid]):.0%}")
+```
+
+```output
+true effect of x1      [0.01 0.09 0.25 0.49 0.81]
+partial dependence x1  [0.15 0.18 0.28 0.44 0.62]
+partial dependence x2  [0.23 0.24 0.3  0.42 0.52]
+share of the evaluated pairs that lie outside the data: 64%
+```
+
+The effect is divided between both features, and both curves are too flat. Most of the evaluated pairs do not exist in the
+data. Small marks on the axis at the observed values, and a scatter plot of the two features, show where the curve can be
+trusted. The next chapter presents a method that avoids the impossible cases.
+
+## Reading the curves
+
+A curve shows the behaviour of the *model*. Whether it shows a property of the world depends on the quality of the model, on
+missing features and on the relations between the features. The sentence "the price falls with the age" should be read as
+"the model predicts lower prices for older houses, if everything else stays as it is".
+
+Three practical points follow.
+
+- *Smoothness.* Steps in the curves of trees are artefacts of the splits. A curve with many small steps should be averaged
+  over several models.
+- *Range.* At the ends of the range there are few data. The curve should be drawn only between the 5% and the 95% quantile.
+- *Uncertainty.* Models trained on bootstrap samples give a band around the curve.
+
+```python
+def refit(s): i = np.random.default_rng(s).integers(0, n, 800); return HistGradientBoostingRegressor(max_iter=80, learning_rate=0.08, random_state=0).fit(X[i], price[i])
+grid = np.linspace(5, 95, 7); B = np.array([(c := ice(refit(s), X[:200], 0, grid).mean(axis=0)) - c.mean() for s in range(12)]); print("age   centred effect ± fluctuation between models"); [print(f"{int(v):>3} {a:>12.0f} ± {b:.0f}") for v, a, b in zip(grid, B.mean(axis=0), B.std(axis=0))];
+```
+
+```output
+age   centred effect ± fluctuation between models
+  5           75 ± 5
+ 20           12 ± 5
+ 35          -27 ± 4
+ 50          -41 ± 3
+ 65          -39 ± 3
+ 80          -15 ± 5
+ 95           35 ± 5
+```
+
+**Example 1.** An energy supplier examines its model for the consumption of households. The partial dependence on the outdoor
+temperature falls until 18 degrees and then stays flat. The individual curves show two groups. For one of them the
+consumption rises above 24 degrees. These are the households with air conditioning, a feature that the data do not contain.
+The supplier adds a question about it to the registration form. The mean curve alone would not have shown the group.
+
+## Summary
+
+Individual curves show how the prediction for one case changes with one feature, and the partial dependence is their mean.
+The mean describes the cases only if the curves have a similar shape. Different shapes reveal interactions, whose strength
+the H statistic measures.
+
+Both methods set a feature to values that may not fit the other features of a case. For related features the curves rest on
+impossible cases and divide the effect. They always describe the model and not directly the world.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+rng = np.random.default_rng(0); n = 3000; X = rng.uniform(-1, 1, (n, 3))
+def curves(m, j, grid, k=300): Z = np.repeat(X[:k, None], len(grid), axis=1); Z[:, :, j] = grid; return m.predict(Z.reshape(-1, 3)).reshape(k, -1)
+grid = np.linspace(-0.9, 0.9, 5)
+for name, y in (("additive: x1² + x2", X[:, 0]**2 + X[:, 1]), ("product: 3 x1 x2", 3 * X[:, 0] * X[:, 1])):
+    C = curves(HistGradientBoostingRegressor(random_state=0).fit(X, y + 0.1 * rng.normal(size=n)), 0, grid); D = C - C[:, [0]]
+    print(f"{name:<20} mean {D.mean(axis=0).round(2)}, spread of the centred curves {D.std(axis=0).round(2)}")
+```
+
+```output
+additive: x1² + x2   mean [ 0.   -0.6  -0.79 -0.61  0.  ], spread of the centred curves [0.   0.05 0.05 0.04 0.06]
+product: 3 x1 x2     mean [0.   0.13 0.22 0.31 0.43], spread of the centred curves [0.   0.7  1.47 2.23 2.94]
+```
+
+In which case is the mean curve a good summary? Colour the curves of the product by the sign of `x2` and describe what you
+see.
+
+## Exercise
+
+### 1. By hand
+
+A model is $f(x_1, x_2) = 2x_1 + x_1x_2$. The data contain $x_2 = -1, 0, 4$. Give the three individual curves for $x_1$ and
+the partial dependence.
+
+<details>
+<summary>Solution</summary>
+
+$x_1$, $2x_1$ and $6x_1$. The mean is $3x_1$.
+</details>
+
+### 2. Linear models
+
+Show that for a linear model without interactions all individual curves are parallel and that the slope of the partial
+dependence equals the coefficient.
+
+<details>
+<summary>Solution</summary>
+
+$c_i(v) = \beta_jv + \sum_{k \ne j}\beta_kx_{ik} + \beta_0$. Only the constant depends on $i$, and the mean has the slope
+$\beta_j$.
+</details>
+
+### 3. Weighted tree method
+
+For a single tree the partial dependence can be computed without the data. One passes the tree from the top. At a split by
+the feature of interest one follows the branch of $v$. At other splits both branches are followed with weights equal to the
+shares of the training cases. Complete the function for the trees of scikit-learn.
+
+```
+def tree_pd(tree, j, v, node=0):
+    if tree.children_left[node] < 0: return tree.value[node][0][0]
+    l, r = tree.children_left[node], tree.children_right[node]
+    if tree.feature[node] == j: return ...
+    w = tree.n_node_samples[l] / tree.n_node_samples[node]
+    return ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.tree import DecisionTreeRegressor
+
+def tree_pd(t, j, v, node=0):
+    l, r = t.children_left[node], t.children_right[node]
+    if l < 0: return t.value[node][0][0]
+    if t.feature[node] == j: return tree_pd(t, j, v, l if v <= t.threshold[node] else r)
+    w = t.n_node_samples[l] / t.n_node_samples[node]; return w * tree_pd(t, j, v, l) + (1 - w) * tree_pd(t, j, v, r)
+
+rng = np.random.default_rng(0); X = rng.uniform(0, 1, (5000, 3)); m = DecisionTreeRegressor(max_depth=5, random_state=0).fit(X, X[:, 0] + X[:, 1] * X[:, 2])
+for v in (0.2, 0.5, 0.8): Z = X.copy(); Z[:, 1] = v; print(f"x2 = {v}: by the tree {tree_pd(m.tree_, 1, v):.3f}, by the data {m.predict(Z).mean():.3f}")
+```
+
+```output
+x2 = 0.2: by the tree 0.591, by the data 0.591
+x2 = 0.5: by the tree 0.788, by the data 0.790
+x2 = 0.8: by the tree 0.883, by the data 0.885
+```
+
+For independent features both agree approximately. For related ones they differ, since the weights follow the cases that
+really reached a node.
+</details>
+
+### 4. A flat curve
+
+The partial dependence of a feature is flat, but its permutation importance is large. Give two possible explanations and a
+plot that decides between them.
+
+<details>
+<summary>Solution</summary>
+
+Opposite effects in different groups, which cancel in the mean, as in Figure 1. Or the permutation importance is inflated by
+impossible cases of related features. The individual curves decide: if they are not flat, the first explanation holds. A
+scatter plot of the feature against the others examines the second.
+</details>
+
+## References
+
+1. A. Goldstein, A. Kapelner, J. Bleich and E. Pitkin, "Peeking inside the black box: visualizing statistical learning with
+   plots of individual conditional expectation", *Journal of Computational and Graphical Statistics* 24 (2015), 44–65,
+   [doi:10.1080/10618600.2014.907095](https://doi.org/10.1080/10618600.2014.907095). Free version at
+   [arXiv:1309.6392](https://arxiv.org/abs/1309.6392).
+2. J. H. Friedman, "Greedy function approximation: a gradient boosting machine", *Annals of Statistics* 29 (2001), 1189–1232,
+   [doi:10.1214/aos/1013203451](https://doi.org/10.1214/aos/1013203451). Introduces the partial dependence in its section on
+   interpretation. Free.
+3. scikit-learn,
+   [Partial dependence and individual conditional expectation plots](https://scikit-learn.org/stable/modules/partial_dependence.html).
+   Free.
+4. C. Molnar, *Interpretable Machine Learning*, [online book](https://christophm.github.io/interpretable-ml-book/). Chapters
+   on both plots and on the H statistic, with their limits. Free.

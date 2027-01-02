@@ -1,0 +1,260 @@
+---
+course: eval-tuning
+chapter: 23-accumulated-effects
+title: "Accumulated Local Effects"
+order: 23
+---
+
+## Small steps among real cases
+
+The partial dependence asks what a flat of 40 square metres would cost if it had seven rooms. Such a flat does not exist, and
+the answer of the model is a guess. A more reasonable question is: what changes for flats with about two rooms if they have
+slightly more or fewer rooms? For this question there are real cases.
+
+If such small changes are computed in every region of the feature and then added up, a curve results that describes the
+effect without any impossible cases. This is the idea of the **accumulated local effects**, ALE, by Apley and Zhu [1].
+
+## The construction
+
+The range of the feature $j$ is divided into intervals with the borders $z_0 < z_1 < \dots < z_K$, usually at quantiles, so
+that each contains the same number of cases. For each interval $k$ we take the cases whose value $x_{ij}$ lies in it. For
+each of them the model is evaluated twice, with the feature set to the upper and to the lower border. All other features keep
+their real values. The mean difference is the local effect of this interval,
+
+$$
+\Delta_k = \frac1{n_k}\sum_{i:\,x_{ij} \in (z_{k-1}, z_k]}\bigl[f(z_k, x_{i,-j}) - f(z_{k-1}, x_{i,-j})\bigr] , \tag{1}
+$$
+
+where $x_{i,-j}$ denotes all other features of the case. The effect at a border is the sum of the local effects up to there,
+
+$$
+\text{ALE}(z_k) = \sum_{m=1}^k\Delta_m - \text{constant} . \tag{2}
+$$
+
+The constant is chosen so that the mean effect over all cases is zero. The value at a point is therefore read as the
+difference from the average prediction that is due to this feature.
+
+Two properties explain the success. The changed cases are only shifted within a narrow interval and remain realistic. And the
+difference in (1) contains only the effect of the feature itself. If rooms and size rise together, the influence of the size
+is not counted, because the size of each case stays the same in both evaluations.
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+
+def ale(predict, X, j, K=20):
+    z = np.unique(np.quantile(X[:, j], np.linspace(0, 1, K + 1))); k = np.clip(np.searchsorted(z, X[:, j], side="left") - 1, 0, len(z) - 2); lo, hi = X.copy(), X.copy(); lo[:, j], hi[:, j] = z[k], z[k + 1]
+    d = predict(hi) - predict(lo); cnt = np.bincount(k, minlength=len(z) - 1); step = np.bincount(k, d, len(z) - 1) / np.maximum(cnt, 1); c = np.r_[0, step.cumsum()]; return z, c - np.sum((c[1:] + c[:-1]) / 2 * cnt) / cnt.sum()
+def pd_curve(predict, X, j, grid): return np.array([predict(np.where(np.arange(X.shape[1]) == j, v, X)).mean() for v in grid])
+
+rng = np.random.default_rng(0); n = 4000; x1 = rng.uniform(0, 1, n); x2 = x1 + rng.normal(0, 0.05, n); t = x1**2 + rng.normal(0, 0.05, n); Q = np.column_stack([x1, x2])                       # only x1 has an effect
+m = RandomForestRegressor(100, min_samples_leaf=5, max_features=1, random_state=0, n_jobs=3).fit(Q, t); z = np.array([0.1, 0.3, 0.5, 0.7, 0.9]); c = lambda v: (v - v.mean()).round(2)
+at = lambda j: np.interp(z, *ale(m.predict, Q, j)); print("true effect, centred", c(z**2))
+for j in (0, 1): print(f"x{j + 1}: partial dependence {c(pd_curve(m.predict, Q[:800], j, z))}, ALE {c(at(j))}")
+```
+
+```output
+true effect, centred [-0.32 -0.24 -0.08  0.16  0.48]
+x1: partial dependence [-0.19 -0.15 -0.07  0.12  0.28], ALE [-0.3  -0.22 -0.07  0.14  0.44]
+x2: partial dependence [-0.11 -0.1  -0.03  0.07  0.17], ALE [-0.01 -0.03 -0.01  0.02  0.03]
+```
+
+Both methods describe the same forest. The partial dependence divides the effect between the two features, and both of its
+curves are too flat. The ALE assigns nearly the whole effect to $x_1$, as the truth demands. Within a narrow strip of real
+cases the forest follows $x_1$. Only for impossible pairs, which the ALE never evaluates, does it lean on both features.
+
+## A model that is wrong outside the data
+
+The difference becomes larger if the model behaves strangely where it has no data. Flexible models do so regularly. We
+imitate this with a function that is correct along the data and arbitrary elsewhere.
+
+```python
+strange = lambda X: X[:, 0]**2 + X[:, 1] + 8 * np.maximum(np.abs(X[:, 0] - X[:, 1]) - 0.2, 0) * np.sign(X[:, 0] - X[:, 1])          # correct wherever |x1 - x2| < 0.2
+print("true effect of x1  ", c(z**2)); print("partial dependence ", c(pd_curve(strange, Q, 0, z))); print("ALE                ", c(np.interp(z, *ale(strange, Q, 0, 40))))
+```
+
+```output
+true effect of x1   [-0.32 -0.24 -0.08  0.16  0.48]
+partial dependence  [-2.29 -1.2  -0.08  1.12  2.45]
+ALE                 [-0.32 -0.24 -0.08  0.16  0.48]
+```
+
+![Partial dependence and accumulated local effects for two strongly related features](/figures/eval-tuning/ale-vs-pd.png)
+*Figure 1. Left: the data, and the points at which the partial dependence evaluates the model for one value. Right: effect of $x_1$ for the function that is arbitrary outside the data, according to both methods, and the truth. (Simulated data.)*
+
+On all real cases the function agrees with $x_1^2 + x_2$. The partial dependence nevertheless shows an effect that is several
+times too large. The ALE is not influenced by the strange region.
+
+## A different question
+
+It would be wrong to call one method right and the other wrong. They answer different questions.
+
+*Partial dependence:* what does the model predict on average if the feature is set to a value, regardless of everything else?
+This corresponds to an intervention, and it is the right question if the features could really be changed independently.
+
+*ALE:* how does the prediction change locally for the cases that have about this value? This corresponds to the data as they
+are.
+
+There is a third curve that should be avoided. The mean prediction of the cases near a value, without any change of the
+feature, mixes the effects of all related features. Flats with many rooms are expensive because they are large. This curve
+would show an effect of the rooms even if the model did not use them at all.
+
+```python
+f = lambda X: 3 * X[:, 1]                                                # the model uses x2 only
+near = np.array([f(Q[np.abs(Q[:, 0] - v) < 0.03]).mean() for v in z]); print("model without x1:  mean prediction near the value", c(near), " partial dependence", c(pd_curve(f, Q, 0, z)), " ALE", c(np.interp(z, *ale(f, Q, 0))))
+```
+
+```output
+model without x1:  mean prediction near the value [-1.2  -0.59  0.    0.6   1.19]  partial dependence [0. 0. 0. 0. 0.]  ALE [0. 0. 0. 0. 0.]
+```
+
+## Two features
+
+The same construction exists for two features at once. The plane is divided into rectangles, and in each one the second
+difference is computed: the change of the change. The result shows the pure interaction, *without* the two single effects. A
+surface that is flat everywhere means that both effects add up. This differs from the two-dimensional partial dependence,
+which contains the single effects.
+
+## Choosing the intervals
+
+The number of intervals $K$ is a compromise. With few intervals the curve is coarse, and the shifts are large. With many
+there are few cases in each, and the curve becomes noisy. Values between 20 and 50 are common for some thousand cases.
+
+Two weaknesses should be known. The effects of an interval are estimated from the cases in it, and the accumulation connects
+regions that contain completely different cases. The curve must not be read as the change of a *single* case that moves along
+the whole range. In addition ALE needs ordered values. For categories an order must be defined, for instance by the
+similarity of the other features.
+
+```python
+g = HistGradientBoostingRegressor(random_state=0).fit(Q[:1000], t[:1000]); fine = np.linspace(0.02, 0.98, 200); print("distance of the curve from the true effect for different numbers of intervals")
+for K in (1, 3, 10, 30, 100, 500): v = np.interp(fine, *ale(g.predict, Q[:1000], 0, K)); print(f"{K:>4} intervals: {np.std(v - fine**2):.4f}")
+```
+
+```output
+distance of the curve from the true effect for different numbers of intervals
+   1 intervals: 0.0725
+   3 intervals: 0.0232
+  10 intervals: 0.0148
+  30 intervals: 0.0107
+ 100 intervals: 0.0159
+ 500 intervals: 0.0205
+```
+
+In this example about 30 intervals are best for 1,000 cases. Without the truth this comparison is not possible, but the
+curves of models trained on bootstrap samples show the uncertainty, as for the partial dependence.
+
+**Example 1.** A rental company models the number of hired bicycles with the temperature, the humidity and the season. The
+partial dependence on the temperature predicts many bicycles for 30 degrees even in winter, and averages this with the other
+seasons. The curve rises up to the end. The ALE curve rises up to 26 degrees and then falls, since it compares hot summer
+days only with slightly cooler summer days. The company plans its maintenance for the hottest days, when the demand really is
+lower.
+
+## Summary
+
+Accumulated local effects compute the mean change of the prediction within small intervals, for the cases that are really
+there, and add these changes up. No impossible combinations arise, and the influence of related features is not mixed in.
+
+The partial dependence answers a question about interventions and is reliable for independent features. The ALE describes the
+model along the data. The mean prediction of cases with a certain value is not a suitable description of an effect.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+def ale(f, X, j, K=30):
+    z = np.quantile(X[:, j], np.linspace(0, 1, K + 1)); k = np.clip(np.searchsorted(z, X[:, j]) - 1, 0, K - 1); lo, hi = X.copy(), X.copy(); lo[:, j], hi[:, j] = z[k], z[k + 1]; s = np.bincount(k, f(hi) - f(lo), K) / np.bincount(k, minlength=K); c = np.r_[0, s.cumsum()]; return z, c - c.mean()
+rng = np.random.default_rng(0); grid = np.array([-1.0, 0.0, 1.0])
+f = lambda X: X[:, 0] * X[:, 1]                                          # an interaction, and nothing else
+for r in (0.0, 0.5, 0.9): X = rng.multivariate_normal([0, 0], [[1, r], [r, 1]], 20000); z, v = ale(f, X, 0); pd = np.array([(g * X[:, 1]).mean() for g in grid]); print(f"correlation {r}: partial dependence {(pd - pd[1]).round(2)}, ALE {(np.interp(grid, z, v) - np.interp(0, z, v)).round(2)}")
+```
+
+```output
+correlation 0.0: partial dependence [ 0.  0. -0.], ALE [-0.  0. -0.]
+correlation 0.5: partial dependence [ 0.01  0.   -0.01], ALE [0.26 0.   0.26]
+correlation 0.9: partial dependence [-0.  0.  0.], ALE [0.46 0.   0.46]
+```
+
+For related features the ALE shows a parabola, although the function contains only a product. Explain this with the value of
+`x2` that belongs to each `x1`.
+
+## Exercise
+
+### 1. By hand
+
+For the function $f = x_1 + 2x_2$ and the cases $(0.2, 1)$, $(0.4, 3)$, $(0.7, 5)$, $(0.9, 8)$ compute the ALE of $x_1$ with
+the borders 0, 0.5 and 1, without the constant.
+
+<details>
+<summary>Solution</summary>
+
+In both intervals each difference is 0.5, since $x_2$ cancels. The values are 0, 0.5 and 1. This is exactly the effect of
+$x_1$.
+</details>
+
+### 2. The constant
+
+Show that for an additive function $f = g(x_1) + h(x_2)$ the ALE of $x_1$ is $g$ minus its mean, whatever the relation
+between $x_1$ and $x_2$.
+
+<details>
+<summary>Solution</summary>
+
+In each interval $h(x_2)$ cancels, and $\Delta_k = g(z_k) - g(z_{k-1})$. The sum is $g(z_k) - g(z_0)$, and the centring
+replaces $g(z_0)$ by the mean.
+</details>
+
+### 3. ALE for categories
+
+Write a function for an ordered category with the levels $0, \dots, L - 1$. For the step from $l$ to $l + 1$ use the cases of
+both levels.
+
+```
+for l in range(L - 1):
+    S = X[np.isin(X[:, j], [l, l + 1])]
+    step[l] = ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def ale_cat(f, X, j, L):
+    step = np.zeros(L)
+    for l in range(L - 1): S = X[np.isin(X[:, j], [l, l + 1])]; up, lo = S.copy(), S.copy(); up[:, j], lo[:, j] = l + 1, l; step[l + 1] = np.mean(f(up) - f(lo))
+    c = step.cumsum(); return c - np.sum(c * np.bincount(X[:, j].astype(int), minlength=L)) / len(X)
+
+rng = np.random.default_rng(0); lev = rng.integers(0, 4, 5000); X = np.column_stack([lev, lev + rng.normal(size=5000)]); effect = np.array([0, 2, 1, 5.0])
+v = ale_cat(lambda X: effect[X[:, 0].astype(int)] + 3 * X[:, 1], X, 0, 4); print("ALE minus its first value:", (v - v[0]).round(2), " true effect:", effect)
+```
+
+```output
+ALE minus its first value: [0. 2. 1. 5.]  true effect: [0. 2. 1. 5.]
+```
+
+</details>
+
+### 4. Which curve?
+
+Choose between partial dependence, ALE and the individual curves: the effect of a discount that the shop can set freely; the
+effect of the income in data in which income and education are strongly related; the explanation for a single customer.
+
+<details>
+<summary>Solution</summary>
+
+Partial dependence for the discount, since it is changed by an intervention, provided that the discounts in the data were not
+chosen for particular customers. ALE for the income. The individual curve for the customer, restricted to realistic values.
+</details>
+
+## References
+
+1. D. W. Apley and J. Zhu, "Visualizing the effects of predictor variables in black box supervised learning models", *Journal
+   of the Royal Statistical Society B* 82 (2020), 1059–1086, [doi:10.1111/rssb.12377](https://doi.org/10.1111/rssb.12377).
+   Free version at [arXiv:1612.08468](https://arxiv.org/abs/1612.08468).
+2. C. Molnar, *Interpretable Machine Learning*, chapter on
+   [accumulated local effects](https://christophm.github.io/interpretable-ml-book/ale.html). Explains the method with
+   examples and lists advantages and weaknesses. Free.
+3. G. Hooker, L. Mentch and S. Zhou, "Unrestricted permutation forces extrapolation" (2019),
+   [arXiv:1905.03151](https://arxiv.org/abs/1905.03151). What models do outside their data. Free.

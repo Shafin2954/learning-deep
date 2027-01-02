@@ -1,0 +1,279 @@
+---
+course: eval-tuning
+chapter: 29-label-errors
+title: "Wrong Labels"
+order: 29
+---
+
+## A lion called a monkey
+
+The training data of a picture classifier contain a lion with the label "monkey". The model says "lion" with great certainty,
+and the evaluation counts this as an error. The model is right, and the data are wrong.
+
+Such cases are not rare. Northcutt and others examined ten well-known test sets and estimated that 3.3% of the labels are
+wrong on average, and 6% in the test set of ImageNet [1]. This chapter shows what wrong labels do to the training and the
+evaluation, how they can be found with the help of a model, and how the labels of several people are combined.
+
+## What wrong labels do
+
+In the **training** random errors act as noise. Many models cope well with some per cent, because the correct cases prevail
+in every region. Flexible models that learn each case by heart suffer more.
+
+In the **evaluation** the effect is different and is often overlooked. Suppose a share $r$ of the test labels is flipped at
+random in a problem with two classes, and the true accuracy is $a$. The measured one is
+
+$$
+a' = a(1 - r) + (1 - a)\,r . \tag{1}
+$$
+
+A perfect model reaches only $1 - r$. For $a = 0.95$ and $r = 0.05$ one measures 90.5%. The distance between two models
+shrinks by the factor $1 - 2r$. Errors that are not random are worse. If the annotators prefer a class in doubtful cases, a
+model that copies this habit is rated better than one that is right.
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(0)
+def data(n): X = rng.normal(size=(n, 10)); return X, (X[:, 0] + 0.8 * X[:, 1] - 0.6 * X[:, 2] + 0.3 * rng.normal(size=n) > 0).astype(int)
+flip = lambda y, r: np.where(rng.random(len(y)) < r, 1 - y, y)
+(Xa, ya), (Xb, yb) = data(1000), data(20000); print("wrong training labels   accuracy on true labels: logistic, boosting   measured with the same share in the test")
+for r in (0, 0.05, 0.1, 0.2, 0.3): t = flip(ya, r); p = [m.fit(Xa, t).predict(Xb) for m in (LogisticRegression(), HistGradientBoostingClassifier(random_state=0))]; yt = flip(yb, r); print(f"{r:>20.0%} {np.mean(p[0] == yb):>28.3f} {np.mean(p[1] == yb):>9.3f} {np.mean(p[0] == yt):>22.3f} {np.mean(p[1] == yt):>9.3f}")
+```
+
+```output
+wrong training labels   accuracy on true labels: logistic, boosting   measured with the same share in the test
+                  0%                        0.931     0.905                  0.931     0.905
+                  5%                        0.923     0.886                  0.880     0.848
+                 10%                        0.927     0.879                  0.844     0.804
+                 20%                        0.917     0.849                  0.751     0.711
+                 30%                        0.887     0.769                  0.654     0.606
+```
+
+Logistic regression hardly suffers, as its few parameters average over many cases. Boosting loses clearly. The values
+measured with wrong test labels are much too low for both.
+
+## Finding suspicious labels
+
+A model that was not trained with a case gives an independent opinion on its label. We therefore compute **out-of-fold**
+predictions by cross-validation. For each case there is then the probability $\hat p_i$ that the model assigns to the given
+label. Cases with a very small value are suspicious.
+
+It is important that the predictions come from other folds. A flexible model that has seen the case may have learned the
+wrong label by heart.
+
+```python
+from sklearn.model_selection import cross_val_predict
+
+X, true = data(3000); given = flip(true, 0.06); bad = given != true
+for name, P in (("out of fold", cross_val_predict(LogisticRegression(), X, given, cv=5, method="predict_proba")), ("same data, boosting", HistGradientBoostingClassifier(random_state=0).fit(X, given).predict_proba(X)), ("out of fold, boosting", cross_val_predict(HistGradientBoostingClassifier(random_state=0), X, given, cv=5, method="predict_proba"))):
+    self = P[np.arange(len(X)), given]; o = np.argsort(self); print(f"{name:<22} wrong labels among the 50, 100 and 200 most suspicious cases: {[int(bad[o[:k]].sum()) for k in (50, 100, 200)]} of {bad.sum()}")
+```
+
+```output
+out of fold            wrong labels among the 50, 100 and 200 most suspicious cases: [50, 100, 157] of 191
+same data, boosting    wrong labels among the 50, 100 and 200 most suspicious cases: [44, 81, 129] of 191
+out of fold, boosting  wrong labels among the 50, 100 and 200 most suspicious cases: [47, 86, 142] of 191
+```
+
+![Probability of the given label for correct and wrong labels](/figures/eval-tuning/label-suspicion.png)
+*Figure 1. Out-of-fold probability of the given label. Wrong labels concentrate near zero, and correct ones near one. In between lie the difficult cases. (Simulated data.)*
+
+Among the first fifty cases almost all labels are wrong. Checking 200 cases instead of 3,000 finds most of the errors.
+
+## Confident learning
+
+How far down the list should one go? The method of **confident learning** sets the limit from the data [2]. For each class
+$c$ a threshold $t_c$ is computed, the mean probability that the model gives to the class among the cases labelled $c$. A
+case with the label $a$ is counted as probably belonging to the class $c$ if its probability for $c$ is above $t_c$. The
+counts form a table of given against probable true labels. The entries outside the diagonal are the suspected errors and
+estimate how often which class is confused with which.
+
+The thresholds take into account that a model may be generally more certain for one class than for another.
+
+```python
+def confident(P, given):
+    K = P.shape[1]; t = np.array([P[given == c, c].mean() for c in range(K)]); ok = P >= t; best = np.where(ok, P, -1).argmax(axis=1); has = ok.any(axis=1); J = np.zeros((K, K), int); np.add.at(J, (given[has], best[has]), 1); return J, has & (best != given)
+
+def three(n): X = rng.normal(size=(n, 4)); c = np.array([[2.2, 0, 0, 0], [0, 2.2, 0, 0], [0, 0, 2.2, 0]]); k = rng.integers(0, 3, n); return X + c[k], k
+X, true = three(3000); given = true.copy(); s = (true == 2) & (rng.random(3000) < 0.15); given[s] = 1                                     # 15% of class 2 are called class 1
+P = cross_val_predict(LogisticRegression(), X, given, cv=5, method="predict_proba"); J, sus = confident(P, given)
+print("rows: given label, columns: probable true label"); print(J); print(f"{sus.sum()} suspicious cases, of which {np.mean(given[sus] != true[sus]):.0%} are really wrong; {sus[given != true].mean():.0%} of the {np.sum(given != true)} errors found")
+```
+
+```output
+rows: given label, columns: probable true label
+[[711  16   9]
+ [ 11 795  97]
+ [  7  25 493]]
+165 suspicious cases, of which 58% are really wrong; 63% of the 152 errors found
+```
+
+The large entry in the row of class 1 and the column of class 2 shows the kind of the error. This is more valuable than the
+list of cases, because it can lead to a correction of the instructions for the annotators.
+
+## What to do with the list
+
+Three ways are possible.
+
+**Examine by hand.** This is the safest way. The suspicious cases are shown to a person, together with the model's
+suggestion, or better without it at first, in order to avoid influence. In test data this is the only acceptable way.
+
+**Remove.** Suspicious training cases are left out. This is quick, but difficult correct cases are lost as well, and with
+them valuable information about the border between the classes.
+
+**Reduce the weight.** Cases with a small probability of their label receive less weight in the training.
+
+```python
+X, true = data(4000); given = flip(true, 0.2); P = cross_val_predict(LogisticRegression(), X, given, cv=5, method="predict_proba"); _, sus = confident(P, given); boost = lambda: HistGradientBoostingClassifier(random_state=0); acc = lambda m: np.mean(m.predict(Xb) == yb)
+fixed = np.where(sus, 1 - given, given); print(f"20% wrong labels: as they are {acc(boost().fit(X, given)):.3f}, suspicious removed {acc(boost().fit(X[~sus], given[~sus])):.3f}, suspicious corrected by the model {acc(boost().fit(X, fixed)):.3f}, all labels right {acc(boost().fit(X, true)):.3f}")
+```
+
+```output
+20% wrong labels: as they are 0.877, suspicious removed 0.911, suspicious corrected by the model 0.913, all labels right 0.921
+```
+
+The automatic correction works well here because a simple model describes the truth correctly. In general a model that
+corrects its own labels can only confirm what it already believes. Systematic errors, which the model has learned together
+with the correct cases, are not found in this way.
+
+## Several annotators
+
+If several people label the same cases, their agreement can be measured. The share of equal answers is misleading when one
+class dominates. **Cohen's kappa** compares it with the share $p_e$ that would arise by chance,
+
+$$
+\kappa = \frac{p_o - p_e}{1 - p_e} , \tag{2}
+$$
+
+where $p_o$ is the observed share (Chapter 4). The agreement of people is also a limit for models. If two experts agree in
+88% of the cases, a model with an agreement of 95% with one of them has probably learned this person's habits.
+
+Three answers are usually combined by the majority. If the annotators differ in quality, a weighted vote is better. The
+weights can be estimated without knowing the truth: whoever often agrees with the others is probably reliable. The following
+program repeats two steps, like the EM algorithm of earlier courses. It estimates the truth from the weighted votes, and then
+the reliability of each person from the estimated truth.
+
+```python
+n = 2000; truth = rng.integers(0, 2, n); skill = np.array([0.95, 0.9, 0.65, 0.6, 0.55]); A = np.array([np.where(rng.random(n) < q, truth, 1 - truth) for q in skill]); q = np.full(5, 0.7)
+for _ in range(50): w = np.log(q / (1 - q)); post = 1 / (1 + np.exp(-(w[:, None] * (2 * A - 1)).sum(axis=0))); q = np.clip((A * post + (1 - A) * (1 - post)).mean(axis=1), 0.01, 0.99)
+print(f"accuracy: majority {np.mean((A.mean(axis=0) > 0.5) == truth):.3f}, weighted {np.mean((post > 0.5) == truth):.3f}"); print("true reliability     ", skill); print("estimated reliability", q.round(2))
+```
+
+```output
+accuracy: majority 0.895, weighted 0.947
+true reliability      [0.95 0.9  0.65 0.6  0.55]
+estimated reliability [0.93 0.93 0.65 0.59 0.55]
+```
+
+**Example 1.** A hospital trains a model to recognize fractures in X-ray pictures. The accuracy stays at 91%, whatever is
+tried. Two experienced doctors examine the 300 most suspicious of 9,000 test pictures again. In 140 of them the original
+label was wrong, mostly very fine fractures that had been overlooked. Measured with the corrected labels the accuracy is 92.5%,
+and the order of two candidate models changes. The list of the overlooked fractures becomes teaching material for young
+doctors.
+
+## Summary
+
+Wrong labels disturb the training of flexible models and distort every evaluation. With a share $r$ of random errors in the
+test data even a perfect model cannot exceed $1 - r$.
+
+Out-of-fold predictions show which labels are improbable. Confident learning sets thresholds for each class and estimates
+which classes are confused. Test labels must be examined by people. With several annotators one measures the agreement beyond
+chance and can estimate the reliability of each person.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); a1, a2 = 0.95, 0.93                       # true accuracies of two models
+print("wrong test labels   measured   difference   test cases for a reliable comparison")
+for r in (0, 0.02, 0.05, 0.1, 0.2):
+    m1, m2 = a1 * (1 - r) + (1 - a1) * r, a2 * (1 - r) + (1 - a2) * r; d = m1 - m2; print(f"{r:>17.0%} {m1:>7.3f} {m2:.3f} {d:>9.4f} {8 * (m1 * (1 - m1) + m2 * (1 - m2)) / d**2:>14,.0f}")
+```
+
+```output
+wrong test labels   measured   difference   test cases for a reliable comparison
+               0%   0.950 0.930    0.0200          2,252
+               2%   0.932 0.913    0.0192          3,103
+               5%   0.905 0.887    0.0180          4,598
+              10%   0.860 0.844    0.0160          7,877
+              20%   0.770 0.758    0.0120         20,030
+```
+
+The last column assumes independent test sets. By which factor does the necessary number grow with 10% wrong labels, and why
+is a correction of labels often cheaper than the collection of new cases?
+
+## Exercise
+
+### 1. By hand
+
+The measured accuracy is 88%, and 4% of the test labels are flipped at random. Compute the true accuracy.
+
+<details>
+<summary>Solution</summary>
+
+From (1): $a = (a' - r)/(1 - 2r) = 0.84/0.92 = 91.3\%$.
+</details>
+
+### 2. Kappa
+
+Two annotators agree in 92% of the cases. Both call 90% of the cases "normal". Compute $\kappa$.
+
+<details>
+<summary>Solution</summary>
+
+$p_e = 0.9^2 + 0.1^2 = 0.82$, and $\kappa = 0.10/0.18 = 0.56$. The agreement is much weaker than the 92% suggest.
+</details>
+
+### 3. Systematic errors
+
+Flip the labels of all cases with $x_4 > 1$ instead of random ones and apply the search of the chapter with boosting. How
+many of the wrong labels are among the 200 most suspicious?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import cross_val_predict
+
+rng = np.random.default_rng(0); X = rng.normal(size=(3000, 6)); true = (X[:, 0] + X[:, 1] + 0.3 * rng.normal(size=3000) > 0).astype(int)
+for name, bad in (("random errors", rng.random(3000) < 0.16), ("all cases with x4 > 1", X[:, 3] > 1)):
+    given = np.where(bad, 1 - true, true); P = cross_val_predict(HistGradientBoostingClassifier(random_state=0), X, given, cv=5, method="predict_proba"); o = P[np.arange(3000), given].argsort()[:200]; print(f"{name:<22} {bad.sum()} wrong labels, {bad[o].sum()} among the 200 most suspicious")
+```
+
+```output
+random errors          483 wrong labels, 179 among the 200 most suspicious
+all cases with x4 > 1  476 wrong labels, 33 among the 200 most suspicious
+```
+
+The model learns the systematic error as a rule and finds nothing suspicious in it. Only people or a second source can
+discover such errors.
+</details>
+
+### 4. An honest test set
+
+Somebody corrects only those test labels for which the favourite model disagrees with the label. Why is the evaluation then
+biased in favour of this model, and how is the bias avoided?
+
+<details>
+<summary>Solution</summary>
+
+Errors of the labels that agree with the model's own errors are never examined. They remain counted as correct for this model
+and as wrong for its competitors. One examines also a random sample of the cases in which the model agrees, and takes the
+suspicious cases of all compared models.
+</details>
+
+## References
+
+1. C. G. Northcutt, A. Athalye and J. Mueller, "Pervasive label errors in test sets destabilize machine learning benchmarks"
+   (2021), [arXiv:2103.14749](https://arxiv.org/abs/2103.14749). Wrong labels in ten famous test sets. Free.
+2. C. G. Northcutt, L. Jiang and I. L. Chuang, "Confident learning: estimating uncertainty in dataset labels" (2019),
+   [arXiv:1911.00068](https://arxiv.org/abs/1911.00068). The method with thresholds for each class. Free.
+3. J. Cohen, "A coefficient of agreement for nominal scales", *Educational and Psychological Measurement* 20 (1960), 37–46,
+   [doi:10.1177/001316446002000104](https://doi.org/10.1177/001316446002000104). The origin of kappa.
+4. T. Gebru and others, "Datasheets for datasets" (2018), [arXiv:1803.09010](https://arxiv.org/abs/1803.09010). Questions
+   about the origin of data and labels. Free.

@@ -1,0 +1,330 @@
+---
+course: eval-tuning
+chapter: 18-tpe-optuna
+title: "Searching With Optuna"
+order: 18
+---
+
+## Good trials and bad trials
+
+After 50 trials of a search we put the ten best on one pile and the other forty on a second. In the first pile most learning
+rates lie between 0.05 and 0.2. In the second they are spread over the whole range. The next trial should have a learning
+rate that is frequent in the first pile and rare in the second. For this rule no model of the error is needed, only a
+comparison of two distributions.
+
+This is the idea of the **Tree-structured Parzen Estimator**, TPE, the standard method of the library Optuna. It copes with
+many settings, with categories and with settings that exist only under a condition. This chapter explains the rule and then
+shows the work with the library.
+
+## The rule of TPE
+
+Let $y^*$ be the error that separates the best share $\gamma$ of the trials from the rest. Two densities are estimated from
+the trials,
+
+$$
+\ell(\lambda) = p(\lambda \mid y < y^*), \qquad g(\lambda) = p(\lambda \mid y \ge y^*) . \tag{1}
+$$
+
+The next trial is made where the ratio $\ell(\lambda)/g(\lambda)$ is largest. This is not only plausible. It can be derived
+from the expected improvement of the last chapter [1]. By Bayes' rule the probability that a point belongs to the good group
+is
+
+$$
+\begin{aligned}
+P(y < y^* \mid \lambda) &= \frac{\gamma\,\ell(\lambda)}{\gamma\,\ell(\lambda) + (1 - \gamma)\,g(\lambda)} \\[4pt]
+&= \Bigl(1 + \frac{1 - \gamma}\gamma\cdot\frac{g(\lambda)}{\ell(\lambda)}\Bigr)^{-1} ,
+\end{aligned} \tag{2}
+$$
+
+and it grows with $\ell/g$. Under the assumptions of the method the expected improvement is proportional to the same
+expression.
+
+The densities are sums of small bells around the trials. They are called Parzen estimators, or kernel density estimates. In
+order to choose the next point, the program draws some candidates from $\ell$ and takes the one with the largest ratio. Since
+drawing from $\ell$ already prefers good regions, 24 candidates are enough.
+
+```python
+import numpy as np
+
+def density(points, z, h, low=0.0, high=1.0):                                    # mixture of bells plus one flat component
+    k = np.exp(-0.5 * ((z[:, None] - points[None]) / h)**2) / (h * np.sqrt(2 * np.pi)); return (k.sum(axis=1) + 1 / (high - low)) / (len(points) + 1)
+
+def tpe(f, d, trials, rng, start=10, gamma=0.15):
+    X = rng.random((start, d)); y = f(X)
+    while len(X) < trials:
+        k, h, new = max(2, int(np.ceil(gamma * len(X)))), max(0.35 * len(X)**-0.5, 0.02), np.empty(d); o = y.argsort()
+        for j in range(d):                                                       # each setting on its own
+            good, bad = X[o[:k], j], X[o[k:], j]; c = np.where(rng.random(24) < 1 / (k + 1), rng.random(24), rng.choice(good, 24) + h * rng.normal(size=24)).clip(0, 1)
+            new[j] = c[(density(good, c, h) / density(bad, c, h)).argmax()]
+        X = np.vstack([X, new]); y = np.append(y, f(new[None]))
+    return y
+
+f = lambda X: np.sum([1, 0.5, 0.1, 0.01] * (X - [0.72, 0.2, 0.5, 0.9])**2, axis=1); rng = np.random.default_rng(0)      # four settings of different importance
+for n in (10, 20, 40, 80): print(f"{n} trials: mean best error, random {np.mean([f(rng.random((n, 4))).min() for _ in range(500)]):.4f}, TPE {np.mean([tpe(f, 4, n, rng).min() for _ in range(80)]):.4f}")
+```
+
+```output
+10 trials: mean best error, random 0.0322, TPE 0.0316
+20 trials: mean best error, random 0.0198, TPE 0.0143
+40 trials: mean best error, random 0.0137, TPE 0.0100
+80 trials: mean best error, random 0.0088, TPE 0.0063
+```
+
+
+![Densities of good and bad trials and their ratio](/figures/eval-tuning/tpe-densities.png)
+*Figure 1. Thirty trials of a search for one setting. Above: the good trials, the other trials, and their densities. Below: the ratio of the densities. The next trial is made where the ratio is large.*
+
+## The objective function
+
+In Optuna a search is called a **study**. The user writes a function that receives a `trial`, asks it for values, and returns
+the error. The ranges are declared at the place where the values are used. Three methods cover most cases: `suggest_float`,
+`suggest_int` and `suggest_categorical`. With `log=True` the scale is logarithmic.
+
+```python
+import optuna
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+optuna.logging.set_verbosity(optuna.logging.ERROR)
+
+rng = np.random.default_rng(0)
+def data(n): X = rng.normal(size=(n, 10)); q = 1 / (1 + np.exp(-(X[:, 0] * X[:, 1] + np.sin(2 * X[:, 2]) + 0.5 * X[:, 3]))); return X, (rng.random(n) < q).astype(int)
+(Xa, ya), (Xv, yv), (Xt, yt) = data(1500), data(1500), data(10000)
+
+def build(trial):
+    if trial.suggest_categorical("model", ["linear", "boosting"]) == "linear":
+        return make_pipeline(StandardScaler(), LogisticRegression(alpha=trial.suggest_float("penalty", 1e-3, 1e3, log=True)))
+    return HistGradientBoostingClassifier(max_iter=60, random_state=0, learning_rate=trial.suggest_float("learning_rate", 0.01, 1, log=True), max_leaf_nodes=trial.suggest_int("max_leaf_nodes", 3, 63, log=True),
+        min_samples_leaf=trial.suggest_int("min_samples_leaf", 2, 100), max_features=trial.suggest_float("max_features", 0.3, 1.0))
+def objective(trial): return log_loss(yv, build(trial).fit(Xa, ya).predict_proba(Xv)[:, 1])
+
+study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=0)); study.optimize(objective, n_trials=60)
+print(f"best error {study.best_value:.4f}"); print({k: v if isinstance(v, str) else round(v, 3) for k, v in study.best_params.items()})
+kind = [t.params["model"] for t in study.trials]; print("linear models among the trials 1–20, 21–40, 41–60:", [kind[i:i + 20].count("linear") for i in (0, 20, 40)])
+```
+
+```output
+best error 0.6016
+{'model': 'boosting', 'learning_rate': 0.291, 'max_leaf_nodes': 3, 'min_samples_leaf': 77, 'max_features': 0.424}
+linear models among the trials 1–20, 21–40, 41–60: [5, 2, 2]
+```
+
+
+The program contains an ordinary `if`. The penalty exists only for the linear model and the other settings only for boosting.
+Optuna learns from the trials that the linear model is worse and tries it less and less often. In this way not only settings
+but whole pipelines can be searched.
+
+The best settings are used for a new model. Here the function `build` can be called again with `study.best_trial`, which
+returns the stored values instead of new ones.
+
+```python
+final = build(study.best_trial).fit(Xa, ya); plain = HistGradientBoostingClassifier(random_state=0).fit(Xa, ya)
+print(f"on the test data: default settings {log_loss(yt, plain.predict_proba(Xt)[:, 1]):.4f}, after the search {log_loss(yt, final.predict_proba(Xt)[:, 1]):.4f}")
+```
+
+```output
+on the test data: default settings 0.6889, after the search 0.6082
+```
+
+
+## The study as a source of information
+
+All trials are stored with their settings, values and times. Three questions should be asked after each search.
+
+*Has the search converged?* The curve of the best value so far shows whether the last third of the trials has still brought
+an improvement.
+
+*Do the best trials lie at a border?* If yes, the range is extended.
+
+*Which settings matter?* Optuna estimates the share of the variance of the error that each setting explains, by a random
+forest on the trials.
+
+```python
+done = [t for t in study.trials if t.params["model"] == "boosting"]; v = np.array([t.value for t in study.trials])
+print("best value after 10, 20, 40 and 60 trials:", np.minimum.accumulate(v)[[9, 19, 39, 59]].round(4).tolist())
+sub = optuna.create_study(); sub.add_trials([optuna.trial.create_trial(params={k: x for k, x in t.params.items() if k != "model"}, distributions={k: d for k, d in t.distributions.items() if k != "model"}, value=t.value) for t in done])
+print("importance within boosting:", {k: round(float(x), 2) for k, x in optuna.importance.get_param_importances(sub, evaluator=optuna.importance.FanovaImportanceEvaluator(seed=0)).items()})
+```
+
+```output
+best value after 10, 20, 40 and 60 trials: [0.6131, 0.6032, 0.6032, 0.6016]
+importance within boosting: {'learning_rate': 0.93, 'max_leaf_nodes': 0.04, 'max_features': 0.02, 'min_samples_leaf': 0.01}
+```
+
+
+The last 20 trials brought only a tiny improvement, and the learning rate explains nearly all differences among the boosting
+models. These shares hold for the chosen ranges only. A setting whose range is very narrow seems unimportant, whatever its
+influence may be elsewhere.
+
+## Known good settings
+
+A search need not begin at zero. Settings that are known to be good, such as the defaults or the winners of a similar task,
+are entered with `enqueue_trial` and are evaluated first. TPE then has a good point from the beginning, and on the validation
+data the result can never be worse than these settings. We pretend that new data arrive in the next month, and that the
+winner of the first study is tried first.
+
+```python
+(Xa, ya), (Xv, yv) = data(1500), data(1500)                                      # the next month
+def run(known, n, seed):
+    s = optuna.create_study(sampler=optuna.samplers.TPESampler(seed=seed)); [s.enqueue_trial(k) for k in known]; s.optimize(objective, n_trials=n); return s.best_value
+print("best error after 12 trials, mean of 5 runs: without a known point %.4f, with one %.4f" % tuple(np.mean([run(k, 12, s) for s in range(5)]) for k in ([], [study.best_params])))
+```
+
+```output
+best error after 12 trials, mean of 5 runs: without a known point 0.6251, with one 0.6145
+```
+
+
+## Storing and sharing
+
+With the argument `storage="sqlite:///study.db"` and a name the study is kept in a file. An interrupted search is continued
+with `load_if_exists=True`. Several processes that use the same storage work on the same study, and every process sees the
+results of the others. This is the simplest way to use many processor cores or machines.
+
+Two details deserve attention. With parallel workers the results depend on the order in which the trials finish, and a fixed
+seed no longer guarantees the same result. In addition each worker chooses its point without knowing the results of the
+running trials. The TPE of Optuna therefore treats running trials as bad ones, so that not all workers try the same region.
+This is controlled by the argument `constant_liar`.
+
+## TPE or a Gaussian process?
+
+A Gaussian process models the error itself and uses the relations between the settings. It needs fewer trials for a few
+continuous settings. The original TPE treats each setting separately and can miss combinations, such as a small learning rate
+together with many rounds. The multivariate version, which recent versions of Optuna use for a single objective, estimates
+the density of whole combinations and reduces this weakness. TPE is fast, robust and copes with every kind of setting.
+Watanabe has examined its parameters in detail [2]. With fewer than about ten trials neither has an advantage over random
+search, because both begin with random points.
+
+**Example 1.** A team gives all ranges of a study by feeling and lets it run for 500 trials over the weekend. On Monday the
+best learning rate is 0.0999 with an upper limit of 0.1, and the best penalty 0.001 with the same lower limit. The study was
+held back by its borders. With wider ranges 80 trials are enough for a better result. The importance analysis shows that two
+of the seven settings explain 91% of the variance, and the team fixes the other five for future searches.
+
+## Summary
+
+TPE divides the trials into good and bad ones, estimates the density of both groups, and tries the next point where the ratio
+of the densities is large. This corresponds to a form of expected improvement and works for categories and conditional
+settings.
+
+In Optuna an objective function asks a trial for values and returns the error. After a study one examines convergence,
+borders and importance. Known settings are entered at the beginning, and a storage allows interruption and parallel work.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import optuna
+optuna.logging.set_verbosity(optuna.logging.ERROR)
+
+def objective(t):                                                        # settings that work together
+    a, b = t.suggest_float("a", 0, 1), t.suggest_float("b", 0, 1); [t.suggest_float(f"idle{i}", 0, 1) for i in range(3)]
+    return 20 * (a - b)**2 + (a + b - 1.2)**2
+samplers = {"random": lambda s: optuna.samplers.RandomSampler(seed=s), "TPE, separate": lambda s: optuna.samplers.TPESampler(seed=s, multivariate=False), "TPE, multivariate": lambda s: optuna.samplers.TPESampler(seed=s, multivariate=True, warn_independent_sampling=False)}
+import warnings; warnings.filterwarnings("ignore")
+for name, make in samplers.items():
+    r = []
+    for s in range(8): st = optuna.create_study(sampler=make(s)); st.optimize(objective, n_trials=60); r.append(st.best_value)
+    print(f"{name:<18} best error after 60 trials: mean {np.mean(r):.4f}, worst run {max(r):.4f}")
+```
+
+```output
+random             best error after 60 trials: mean 0.0376, worst run 0.0833
+TPE, separate      best error after 60 trials: mean 0.0064, worst run 0.0337
+TPE, multivariate  best error after 60 trials: mean 0.0067, worst run 0.0198
+```
+
+
+Increase the number of idle settings to 10. Which method suffers most?
+
+## Exercise
+
+### 1. The ratio by hand
+
+Among the good trials 60% have the optimizer A, among the others 20%. The share of good trials is $\gamma = 0.2$. What is the
+probability that a trial with A is good, and what is it for the other optimizers?
+
+<details>
+<summary>Solution</summary>
+
+With A: $0.2 \cdot 0.6/(0.2 \cdot 0.6 + 0.8 \cdot 0.2) = 0.43$. Others:
+$0.2 \cdot 0.4/(0.2 \cdot 0.4 + 0.8 \cdot 0.8) = 0.11$.
+</details>
+
+### 2. Correct ranges
+
+Write the calls of `suggest_…` for: a dropout between 0 and 0.6; a weight decay between $10^{-6}$ and $10^{-1}$; the number
+of units 32, 64, 128 or 256; the number of layers 1 to 4, each with its own width.
+
+<details>
+<summary>Solution</summary>
+
+`suggest_float("dropout", 0, 0.6)`; `suggest_float("decay", 1e-6, 1e-1, log=True)`;
+`suggest_categorical("units", [32, 64, 128, 256])`, or better the exponent as `2 ** suggest_int("log_units", 5, 8)`, which
+preserves the order of the values; `n = suggest_int("layers", 1, 4)` and a loop with
+`suggest_int(f"width_{i}", 16, 256, log=True)`.
+</details>
+
+### 3. Is the search better than chance?
+
+Modify the program of the chapter so that the objective returns pure noise. How does the best value develop, and what does
+the importance analysis show? What do you conclude for real studies?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import optuna
+optuna.logging.set_verbosity(optuna.logging.ERROR)
+
+rng = np.random.default_rng(0)
+def noise(t): t.suggest_float("a", 0, 1); t.suggest_float("b", 0, 1); return rng.normal(0.30, 0.01)
+s = optuna.create_study(sampler=optuna.samplers.TPESampler(seed=0)); s.optimize(noise, n_trials=100); v = np.minimum.accumulate([t.value for t in s.trials])
+print("best value after 10, 30, 100 trials:", v[[9, 29, 99]].round(4).tolist()); print("importance:", {k: round(float(x), 2) for k, x in optuna.importance.get_param_importances(s, evaluator=optuna.importance.FanovaImportanceEvaluator(seed=0)).items()})
+```
+
+```output
+best value after 10, 30, 100 trials: [0.2873, 0.2767, 0.2767]
+importance: {'b': 0.6, 'a': 0.4}
+```
+
+
+The best value falls although nothing can be improved, and the importances add up to 1 in any case. The result of a study
+should be confirmed with other divisions or seeds.
+</details>
+
+### 4. Continue a study
+
+Create a study with a storage in a temporary file, run 10 trials, load it again and run 10 more. Print the number of trials.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import os, tempfile, optuna
+optuna.logging.set_verbosity(optuna.logging.ERROR)
+
+path = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "study.db"); f = lambda t: (t.suggest_float("x", -5, 5) - 1)**2
+for _ in range(2): s = optuna.create_study(study_name="demo", storage=path, load_if_exists=True, sampler=optuna.samplers.TPESampler(seed=0)); s.optimize(f, n_trials=10); print(len(s.trials), "trials, best value", round(s.best_value, 4))
+```
+
+```output
+10 trials, best value 0.0008
+20 trials, best value 0.0008
+```
+
+</details>
+
+## References
+
+1. J. Bergstra, R. Bardenet, Y. Bengio and B. Kégl, "Algorithms for hyper-parameter optimization", *Advances in Neural
+   Information Processing Systems* 24 (2011),
+   [free PDF](https://papers.nips.cc/paper/2011/hash/86e8f7ab32cfd12577bc2619bc635690-Abstract.html). The origin of TPE and
+   the derivation from the expected improvement.
+2. S. Watanabe, "Tree-structured Parzen estimator: understanding its algorithm components and their roles for better
+   empirical performance" (2023), [arXiv:2304.11127](https://arxiv.org/abs/2304.11127). A detailed explanation. Free.
+3. T. Akiba, S. Sano, T. Yanase, T. Ohta and M. Koyama, "Optuna: a next-generation hyperparameter optimization framework"
+   (2019), [arXiv:1907.10902](https://arxiv.org/abs/1907.10902). The design of the library. Free.
+4. Optuna, [documentation](https://optuna.readthedocs.io/en/stable/). Tutorials and the list of samplers. Free.

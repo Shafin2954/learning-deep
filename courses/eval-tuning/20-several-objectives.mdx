@@ -1,0 +1,287 @@
+---
+course: eval-tuning
+chapter: 20-several-objectives
+title: "Several Objectives at Once"
+order: 20
+---
+
+## Better and slower
+
+Model A recognizes 94.1% of the pictures and needs 80 milliseconds. Model B recognizes 93.6% and needs 6. Which one is
+better? Neither beats the other in both respects. A model C with 93.0% and 15 milliseconds, however, can be discarded at
+once, since B is both more accurate and faster.
+
+Real models are judged by several measures: accuracy, computing time, memory, calibration, fairness. This chapter shows how a
+search can treat several objectives without deciding beforehand how they are weighed.
+
+## Dominance and the Pareto front
+
+Let all objectives be errors or costs, so that smaller is better. A solution $a$ **dominates** a solution $b$ if it is at
+least as good in every objective and better in at least one. Solutions that are not dominated by any other form the **Pareto
+front**. On the front an improvement in one objective always costs something in another.
+
+```python
+import numpy as np
+
+def front(F): return np.array([not np.any(np.all(F <= f, axis=1) & np.any(F < f, axis=1)) for f in F])
+
+names = ["A", "B", "C", "D", "E"]; F = np.array([[5.9, 80], [6.4, 6], [7.0, 15], [6.1, 30], [9.0, 2]])      # error in %, milliseconds
+print("not dominated:", [n for n, k in zip(names, front(F)) if k])
+```
+
+```output
+not dominated: ['A', 'B', 'D', 'E']
+```
+
+The front contains all reasonable candidates. Which of them is taken is a decision that the calculation cannot make. It can
+only show the prices: from D to A 0.2 points less error cost 50 milliseconds.
+
+## Weighted sums
+
+The simplest way to one number is a weighted sum, $w_1f_1 + w_2f_2$. It is suitable if the weights are known, for example
+because both objectives can be expressed in money. Otherwise it has two disadvantages.
+
+The weights are hard to interpret when the units differ. And some points of the front cannot be reached by any weights.
+Geometrically a weighted sum looks for the first point of the front that is touched by a line with a given slope. A point in
+a dent of the front is never touched first.
+
+```python
+t = np.linspace(0, 1, 201); G = np.column_stack([t, 1 - t**2])                                       # a front that bends outwards
+hit = {int((w * G[:, 0] + (1 - w) * G[:, 1]).argmin()) for w in np.linspace(0.001, 0.999, 999)}; print(f"curved outwards: {len(hit)} of 201 points are reached by 999 different weights, namely {[tuple(float(v) for v in G[i]) for i in sorted(hit)]}")
+G = np.column_stack([t, (1 - t)**2]); hit = {int((w * G[:, 0] + (1 - w) * G[:, 1]).argmin()) for w in np.linspace(0.001, 0.999, 999)}; print(f"curved inwards:  {len(hit)} of 201 points")
+```
+
+```output
+curved outwards: 2 of 201 points are reached by 999 different weights, namely [(0.0, 1.0), (1.0, 0.0)]
+curved inwards:  201 of 201 points
+```
+
+![Two Pareto fronts and the points that a weighted sum can reach](/figures/eval-tuning/pareto-weights.png)
+*Figure 1. Left: the front bends towards the origin, and each weight finds another point. Right: the front bends outwards, and only its two ends are found by weighted sums.*
+
+Another possibility is a limit. One objective is minimized, and the others must stay below given values: the smallest error
+with at most 20 milliseconds. Limits are often easier to state than weights, because they correspond to real requirements.
+
+## A search with two objectives
+
+If neither weights nor limits are known, the search should deliver the whole front. The best-known method is **NSGA-II**, a
+genetic algorithm [1]. It keeps a population of settings. New settings are created by mixing two good ones and by small
+random changes. Then parents and children are ranked together, and the better half survives.
+
+The ranking has two steps. First the front of all solutions gets the rank 1. It is removed, and the front of the rest gets
+the rank 2, and so on. Among solutions with the same rank those with a large distance to their neighbours are preferred. This
+distance keeps the population spread over the whole front.
+
+```python
+def ranks(F):
+    r, left, k = np.zeros(len(F), int), np.arange(len(F)), 1
+    while len(left): m = front(F[left]); r[left[m]] = k; left = left[~m]; k += 1
+    return r
+def crowding(F):
+    d = np.zeros(len(F))
+    for j in range(F.shape[1]): o = F[:, j].argsort(); span = np.ptp(F[:, j]) + 1e-12; d[o[[0, -1]]] = np.inf; d[o[1:-1]] += (F[o[2:], j] - F[o[:-2], j]) / span
+    return d
+
+def nsga2(f, d, size=40, generations=40, seed=0):
+    rng = np.random.default_rng(seed); P = rng.random((size, d)); F = f(P)
+    for _ in range(generations):
+        a, b = P[rng.integers(0, size, size)], P[rng.integers(0, size, size)]; mix = rng.random((size, d)); Q = np.clip(mix * a + (1 - mix) * b + (rng.random((size, d)) < 0.3) * rng.normal(0, 0.1, (size, d)), 0, 1)
+        P, F = np.vstack([P, Q]), np.vstack([F, f(Q)]); r, c = ranks(F), np.zeros(len(F))
+        for k in np.unique(r): c[r == k] = crowding(F[r == k])
+        keep = np.lexsort((-c, r))[:size]; P, F = P[keep], F[keep]
+    return P, F
+
+zdt = lambda X: (lambda g: np.column_stack([X[:, 0], g * (1 - np.sqrt(X[:, 0] / g))]))(1 + 9 * X[:, 1:].mean(axis=1))    # known front: f2 = 1 - sqrt(f1)
+P, F = nsga2(zdt, 6); err = F[:, 1] - (1 - np.sqrt(F[:, 0])); X = np.random.default_rng(1).random((40 * 41, 6)); R = zdt(X); R = R[front(R)]
+print(f"NSGA-II: {len(F)} solutions, mean distance to the true front {err.mean():.3f}, range of the first objective {F[:, 0].min():.2f} to {F[:, 0].max():.2f}")
+print(f"random search with the same number of trials: {len(R)} solutions on its front, mean distance {np.mean(R[:, 1] - 1 + np.sqrt(R[:, 0])):.3f}")
+```
+
+```output
+NSGA-II: 40 solutions, mean distance to the true front 0.015, range of the first objective 0.00 to 0.65
+random search with the same number of trials: 18 solutions on its front, mean distance 2.586
+```
+
+## Comparing fronts
+
+Two searches give two fronts. Which is better? The usual measure is the **hypervolume**: the area between the front and a
+fixed reference point that is worse than all solutions. It grows if the front moves towards the origin and if gaps are
+filled. For two objectives it is a sum of rectangles.
+
+```python
+def hypervolume(F, ref): F = F[front(F)]; F = F[(F < ref).all(axis=1)]; F = F[F[:, 0].argsort()]; x = np.append(F[1:, 0], ref[0]); return float(np.sum((x - F[:, 0]) * (ref[1] - F[:, 1])))
+ref = np.array([1.1, 5.0]); grid = np.linspace(0, 1, 2000); print(f"hypervolume: NSGA-II {hypervolume(F, ref):.3f}, random search {hypervolume(R, ref):.3f}, true front {hypervolume(np.column_stack([grid, 1 - np.sqrt(grid)]), ref):.3f}")
+```
+
+```output
+hypervolume: NSGA-II 5.087, random search 3.924, true front 5.166
+```
+
+## With Optuna
+
+An objective function may return several values. The study is created with a list of directions. The result is not a single
+best trial but the list `best_trials`, the front. For two or three objectives the default sampler is again a version of TPE,
+and NSGA-II is available as well.
+
+The following study looks for a boosting model with a small error and few leaves in total. The number of leaves determines
+the memory and the time of a prediction.
+
+```python
+import optuna
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import log_loss
+optuna.logging.set_verbosity(optuna.logging.ERROR)
+
+rng = np.random.default_rng(0)
+def data(n): X = rng.normal(size=(n, 8)); q = 1 / (1 + np.exp(-(X[:, 0] * X[:, 1] + np.sin(2 * X[:, 2]) + 0.5 * X[:, 3]))); return X, (rng.random(n) < q).astype(int)
+(Xa, ya), (Xv, yv) = data(3000), data(3000)
+def objective(t):
+    m = HistGradientBoostingClassifier(max_iter=t.suggest_int("rounds", 3, 150, log=True), max_leaf_nodes=t.suggest_int("leaves", 3, 31, log=True), learning_rate=t.suggest_float("rate", 0.03, 0.8, log=True), early_stopping=False, random_state=0).fit(Xa, ya)
+    return log_loss(yv, m.predict_proba(Xv)[:, 1]), m.get_params()["max_iter"] * m.get_params()["max_leaf_nodes"]
+s = optuna.create_study(directions=["minimize", "minimize"], sampler=optuna.samplers.TPESampler(seed=0)); s.optimize(objective, n_trials=70)
+best = sorted(s.best_trials, key=lambda t: t.values[1]); print(f"{len(best)} of 70 trials are on the front")
+for t in best[::max(1, len(best) // 7)]: print(f"total leaves {t.values[1]:>5.0f}, error {t.values[0]:.3f}, {t.params['rounds']} rounds with {t.params['leaves']} leaves, rate {t.params['rate']:.2f}")
+```
+
+```output
+10 of 70 trials are on the front
+total leaves     9, error 0.656, 3 rounds with 3 leaves, rate 0.52
+total leaves    12, error 0.649, 4 rounds with 3 leaves, rate 0.70
+total leaves    15, error 0.643, 3 rounds with 5 leaves, rate 0.60
+total leaves    18, error 0.643, 6 rounds with 3 leaves, rate 0.63
+total leaves    30, error 0.624, 6 rounds with 5 leaves, rate 0.55
+total leaves    80, error 0.602, 16 rounds with 5 leaves, rate 0.54
+total leaves    95, error 0.600, 19 rounds with 5 leaves, rate 0.57
+total leaves   150, error 0.597, 30 rounds with 5 leaves, rate 0.53
+total leaves   165, error 0.597, 33 rounds with 5 leaves, rate 0.53
+total leaves   592, error 0.590, 148 rounds with 4 leaves, rate 0.18
+```
+
+## Choosing a point on the front
+
+The list shows the price of each improvement. At the beginning a few more leaves reduce the error a lot, and later many more
+bring little. The place where the front bends most strongly is called the **knee**. It is often a good choice if no other
+information exists. The position of the knee depends on the units and on the chosen section of the front, however, so that it
+should be regarded only as a suggestion.
+
+Better is a discussion with the people who will use the model, with the front on the table. A choice between three concrete
+models is easier to make than a choice of abstract weights.
+
+Two points need care. The values on the front are measured on validation data and contain noise. A front of the best of many
+noisy trials looks too good, and the winner's curse of Chapter 15 applies to each of its points. In addition more than three
+objectives lead to fronts that contain almost all trials, since hardly any solution is worse in every respect. Objectives
+should then be replaced by limits.
+
+**Example 1.** A bank needs a model for loans with a high AUC and a small difference of the approval rates between two
+regions. At first a weighted sum with equal weights is used, and nobody can say what the sum means. The front shows that the
+difference can be halved for a loss of 0.004 in the AUC, and that a further reduction becomes expensive. The committee
+chooses the point at which the difference is 3%, and documents the reason. Without the front it would not have known how
+cheap the first half was.
+
+## Summary
+
+With several objectives solutions are compared by dominance, and the undominated ones form the Pareto front. A weighted sum
+needs known weights and cannot reach all points of a front. Limits are often a clearer way of expressing requirements.
+
+NSGA-II searches the whole front with a population that is ranked by fronts and by distance. The hypervolume compares two
+fronts. The choice of a point on the front remains a decision of people, for whom the front shows the prices.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+def front(F): return np.array([not np.any(np.all(F <= f, axis=1) & np.any(F < f, axis=1)) for f in F])
+print("share of undominated points among 200 random solutions")
+for d in (1, 2, 3, 5, 8, 12): print(f"{d:>2} objectives: {np.mean([front(rng.random((200, d))).mean() for _ in range(5)]):.0%}")
+```
+
+```output
+share of undominated points among 200 random solutions
+ 1 objectives: 0%
+ 2 objectives: 3%
+ 3 objectives: 11%
+ 5 objectives: 36%
+ 8 objectives: 74%
+12 objectives: 97%
+```
+
+Explain the growth. What happens if the objectives are strongly related instead of independent?
+
+## Exercise
+
+### 1. By hand
+
+Five models have the pairs (error, memory): (10, 4), (8, 9), (12, 3), (9, 9), (8, 12). Which are on the front?
+
+<details>
+<summary>Solution</summary>
+
+(10, 4), (8, 9) and (12, 3). The pair (9, 9) is dominated by (8, 9), and (8, 12) as well.
+</details>
+
+### 2. Limits
+
+Take the front of the chapter's first example. Which model is best with at most 40 milliseconds, and which with an error of
+at most 6.5%?
+
+<details>
+<summary>Solution</summary>
+
+D with an error of 6.1% for the first limit. B with 6 milliseconds for the second.
+</details>
+
+### 3. Hypervolume
+
+Compute by hand the hypervolume of the points (1, 3) and (2, 1) with the reference point (4, 4), and check it with the
+function of the chapter.
+
+<details>
+<summary>Solution</summary>
+
+Between 1 and 2 the height is $4 - 3 = 1$, and between 2 and 4 it is $4 - 1 = 3$. The area is $1 \cdot 1 + 2 \cdot 3 = 7$.
+
+```python
+import numpy as np
+
+def hypervolume(F, ref): F = F[F[:, 0].argsort()]; x = np.append(F[1:, 0], ref[0]); return float(np.sum((x - F[:, 0]) * (ref[1] - F[:, 1])))
+print(hypervolume(np.array([[1, 3], [2, 1]]), np.array([4, 4])))
+```
+
+```output
+7.0
+```
+</details>
+
+### 4. An augmented limit
+
+The **weighted maximum** $\max_j w_j(f_j - z_j)$ with an ideal point $z$ can reach all points of a front, also in a dent.
+Check this for the outward curved front of the chapter with $z = (0, 0)$.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+t = np.linspace(0, 1, 201); G = np.column_stack([t, 1 - t**2]); hit = {int(np.maximum(w * G[:, 0], (1 - w) * G[:, 1]).argmin()) for w in np.linspace(0.0005, 0.9995, 4000)}
+print(f"reached points: {len(hit)} of 201")
+```
+
+```output
+reached points: 201 of 201
+```
+
+The curves of equal value are right angles and not lines. Their corner can enter a dent.
+</details>
+
+## References
+
+1. K. Deb, A. Pratap, S. Agarwal and T. Meyarivan, "A fast and elitist multiobjective genetic algorithm: NSGA-II", *IEEE
+   Transactions on Evolutionary Computation* 6 (2002), 182–197,
+   [doi:10.1109/4235.996017](https://doi.org/10.1109/4235.996017).
+2. Optuna, [documentation](https://optuna.readthedocs.io/en/stable/). The tutorial on optimization with several objectives.
+   Free.
+3. M. Mitchell and others, "Model cards for model reporting" (2018), [arXiv:1810.03993](https://arxiv.org/abs/1810.03993).
+   Why several measures, also for groups, should be reported together. Free.

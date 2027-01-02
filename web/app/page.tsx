@@ -106,9 +106,9 @@ const HOME_COURSES: Record<string, { tagline: string; chapters: number; badge: s
     badge: 'Ch 1 – 14',
   },
   'eval-tuning': {
-    tagline: '12 chapters: metrics that answer your question, cost-optimal thresholds, calibration, CV pitfalls, Optuna, permutation importance and SHAP, PDP/ICE/ALE, error analysis, and honest model comparison.',
-    chapters: 13,
-    badge: 'Ch 1 – 13',
+    tagline: '31 short chapters: measures and their uncertainty, thresholds from costs, calibration, nested validation, Bayesian optimization and Optuna, SHAP and partial dependence, error analysis, fairness, and experiment tracking.',
+    chapters: 32,
+    badge: 'Ch 1 – 32',
   },
   'competition-ml': {
     tagline: '13 chapters: metric and leak audits, CV that matches the leaderboard, feature blocks, target encoding, anonymized-column archaeology, blending, stacking, hill climbing, pseudo-labeling, adversarial validation, and submission hygiene.',
