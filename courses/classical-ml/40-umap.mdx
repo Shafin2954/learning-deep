@@ -1,0 +1,388 @@
+---
+course: classical-ml
+chapter: 40-umap
+title: "UMAP"
+order: 40
+---
+
+## A network drawn on a plane
+
+The stations of an underground railway are often drawn on a schematic map. The connections are correct, and the distances are
+adapted to the space on the sheet. **UMAP** (uniform manifold approximation and projection) proceeds in a similar way [1]. It
+first builds a network in which every point is connected with its nearest neighbours, and then draws this network so that
+connected points are close and others are apart.
+
+The aim is the same as that of t-SNE, and the pictures look alike. UMAP is faster for large data, can draw in more than two
+dimensions, and can add new points to an existing map. This chapter describes the steps, compares both methods, and ends the
+course with a survey of related tools.
+
+## The weighted network
+
+For each point $i$ the $k$ nearest neighbours are found. Let $\rho_i$ be the distance to the nearest one. The weight of the
+connection from $i$ to its neighbour $j$ is
+
+$$
+w_{i \to j} = \exp\!\left(-\frac{\max\bigl(0,\; d(x_i, x_j) - \rho_i\bigr)}{\sigma_i}\right) . \tag{1}
+$$
+
+The nearest neighbour always has the weight 1. The width $\sigma_i$ is chosen so that the weights of each point add up to
+$\log_2 k$. As in t-SNE, dense and thin regions are thereby treated alike. A weight can be read as the probability that the
+connection exists.
+
+The weights in the two directions are different. They are combined by the probability that at least one of two independent
+connections exists,
+
+$$
+w_{ij} = w_{i\to j} + w_{j\to i} - w_{i\to j}\,w_{j\to i} . \tag{2}
+$$
+
+```python
+import numpy as np
+
+def fuzzy_graph(X, k=15):
+    n = len(X)
+    D = np.sqrt(np.maximum(0, (X**2).sum(axis=1)[:, None] - 2 * X @ X.T + (X**2).sum(axis=1)))
+    np.fill_diagonal(D, np.inf)
+    W = np.zeros((n, n))
+    for i in range(n):
+        near = np.argsort(D[i])[:k]
+        d = np.maximum(0, D[i, near] - D[i, near[0]])
+        lo, hi = 1e-6, 1e3
+        for _ in range(60):                            # find sigma by bisection
+            s = (lo + hi) / 2
+            lo, hi = (lo, s) if np.exp(-d / s).sum() > np.log2(k) else (s, hi)
+        W[i, near] = np.exp(-d / s)
+    return W + W.T - W * W.T
+
+from sklearn.datasets import load_digits
+A, a = load_digits(return_X_y=True); A, a = A[:600], a[:600]
+W = fuzzy_graph(A)
+i, j = np.nonzero(np.triu(W))
+print("connections:", len(i), "of", 600 * 599 // 2, "pairs")
+print(f"weight that joins the same digit: {W[i, j][a[i] == a[j]].sum() / W[i, j].sum():.1%}")
+```
+
+```output
+connections: 5738 of 179700 pairs
+weight that joins the same digit: 93.7%
+```
+
+Less than four percent of all pairs are connected, and most of the connections lie within one digit. This sparse network
+contains all the information that is used further on.
+
+## Attraction and repulsion
+
+On the plane the similarity of two positions is
+
+$$
+v_{ij} = \frac{1}{1 + a\,\lVert y_i - y_j\rVert^{2b}} , \tag{3}
+$$
+
+with two numbers $a$ and $b$ that result from the parameter `min_dist`, the smallest distance at which points are drawn. For
+`min_dist` = 0.1 they are about $a = 1.58$ and $b = 0.90$. For $a = b = 1$ this is the Student distribution of t-SNE, without
+the division by the sum.
+
+The positions minimize the **cross-entropy** between the weights of both networks,
+
+$$
+C = -\sum_{i<j}\Bigl[\,w_{ij}\ln v_{ij} + (1 - w_{ij})\ln(1 - v_{ij})\Bigr] . \tag{4}
+$$
+
+The first term pulls connected points together, and the second pushes the others apart. This is the log loss of logistic
+regression, in which each pair of points is an example with the target "connected".
+
+The second term concerns almost all pairs, and its complete calculation would be expensive. It is replaced by a sample. For
+every connection a few random points are drawn and repelled. This **negative sampling** makes the time nearly proportional to
+the number of connections.
+
+```python
+def umap_layout(W, epochs=200, negatives=5, seed=0, p=1.58, q=0.90):
+    r = np.random.default_rng(seed); n = len(W)
+    s = 1 / np.sqrt(W.sum(axis=1)); L = np.eye(n) - s[:, None] * W * s
+    Y = np.linalg.eigh(L)[1][:, 1:3]; Y = 10 * (Y - Y.min(axis=0)) / (Y.max(axis=0) - Y.min(axis=0)) # spectral start
+    i, j = np.nonzero(W)
+    for t in range(epochs):
+        rate = 1 - t / epochs
+        use = r.random(len(i)) < W[i, j]                                # a connection is used with its probability
+        h, c = i[use], j[use]
+        d = Y[h] - Y[c]; u = (d**2).sum(axis=1, keepdims=True) + 1e-3
+        pull = -2 * p * q * u**(q - 1) / (1 + p * u**q) * d              # towards the neighbour
+        move = np.zeros_like(Y)
+        np.add.at(move, h, np.clip(pull, -4, 4))
+        for _ in range(negatives):
+            k = r.integers(0, n, len(h)); d = Y[h] - Y[k]; u = (d**2).sum(axis=1, keepdims=True) + 1e-3
+            push = 2 * q / (u * (1 + p * u**q)) * d                       # away from a random point
+            np.add.at(move, h, np.clip(push, -4, 4) * (k != h)[:, None])
+        Y += rate * np.clip(move, -4, 4) / 4
+    return Y
+
+def kept(X, Y, k=10):
+    N = lambda Z: np.argsort(((Z[:, None] - Z)**2).sum(axis=2) + np.diag(np.full(len(Z), np.inf)), axis=1)[:, :k]
+    return np.mean([len(np.intersect1d(p, q)) / k for p, q in zip(N(X), N(Y))])
+
+from sklearn.model_selection import cross_val_score
+from sklearn.neighbors import KNeighborsClassifier
+Y = umap_layout(W)
+print(f"own version: neighbours kept {kept(A, Y):.0%}, accuracy of 5 neighbours on the map {cross_val_score(KNeighborsClassifier(5), Y, a, cv=5).mean():.3f}")
+```
+
+```output
+own version: neighbours kept 66%, accuracy of 5 neighbours on the map 0.942
+```
+
+The layout starts with the eigenvectors of the graph Laplacian from Chapter 37. This start already places the large groups
+sensibly, and it is an important reason for the good global arrangement of many UMAP pictures. With the same start t-SNE
+reaches similar results [2].
+
+## The library
+
+The complete method is contained in the package `umap-learn`. Since version 0.6 it offers a second procedure for the layout
+in addition. The argument `compatibility_layout=True` selects the original one, which this chapter describes.
+
+```python
+import umap
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE
+
+old = dict(random_state=0, n_jobs=1, compatibility_layout=True)    # reproducible, and the procedure described here
+u = umap.UMAP(n_neighbors=15, min_dist=0.1, **old).fit(A)
+maps = {"principal components": PCA(2).fit_transform(A), "t-SNE": TSNE(init="pca", random_state=0).fit_transform(A), "UMAP": u.embedding_}
+for name, Y in maps.items():
+    print(f"{name:<21} neighbours kept {kept(A, Y):.0%}   accuracy of 5 neighbours on the map {cross_val_score(KNeighborsClassifier(5), Y, a, cv=5).mean():.3f}")
+```
+
+```output
+principal components  neighbours kept 25%   accuracy of 5 neighbours on the map 0.577
+t-SNE                 neighbours kept 70%   accuracy of 5 neighbours on the map 0.942
+UMAP                  neighbours kept 64%   accuracy of 5 neighbours on the map 0.942
+```
+
+![The digits drawn by UMAP with three settings](/figures/classical-ml/umap-settings.png)
+*Figure 1. The digits drawn by UMAP with different numbers of neighbours and different smallest distances. The islands are the same, and their form and arrangement change.*
+
+Two parameters matter. The number of neighbours, `n_neighbors`, has the role of the perplexity. Small values show fine
+details and large ones the coarse structure. Usual values lie between 5 and 100. The parameter `min_dist` determines how
+densely the points are packed. It changes only the appearance. A value near 0 gives compact islands, and 0.5 a looser
+picture.
+
+## New points and more dimensions
+
+UMAP keeps the network of the training data. For a new point the nearest training points are found, and it is placed near
+them with the same rules. This permits its use inside a pipeline, and the quality of the map can be tested on new data.
+
+```python
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+
+D, d = load_digits(return_X_y=True)
+b, c, e, f = train_test_split(D, d, test_size=0.3, stratify=d, random_state=0)
+print("accuracy of 5 neighbours on new digits")
+for name, step in (("all 64 pixels", "passthrough"), ("2 principal components", PCA(2)), ("2 UMAP coordinates", umap.UMAP(**old)),
+                   ("10 principal components", PCA(10)), ("10 UMAP coordinates", umap.UMAP(n_components=10, **old))):
+    print(f"{name:<24} {make_pipeline(step, KNeighborsClassifier(5)).fit(b, e).score(c, f):.3f}")
+```
+
+```output
+accuracy of 5 neighbours on new digits
+all 64 pixels            0.980
+2 principal components   0.606
+2 UMAP coordinates       0.974
+10 principal components  0.969
+10 UMAP coordinates      0.978
+```
+
+With two coordinates UMAP is far better than PCA. This does not make it a generally useful preparation for a classifier. The
+original pixels are at least as good, and the calculation is much simpler.
+
+In some projects the data are reduced to 5 to 10 dimensions by UMAP with `min_dist=0`, and HDBSCAN is applied afterwards.
+This is a frequent procedure for texts. It finds groups that are invisible to HDBSCAN in the original space. But UMAP can
+tear continuous data into pieces, and clusters found in this way have to be checked with the original data, for example by
+their stability and by reading examples.
+
+## The same warnings
+
+Everything that was said about t-SNE maps in the last chapter applies here. Distances between islands, their areas and their
+densities have no reliable meaning. Random data can show structure when the number of neighbours is small. Two runs with
+different random numbers give different pictures.
+
+```python
+g = np.random.default_rng(0)
+B = np.vstack([g.normal(0, 0.5, (150, 5)), g.normal(0, 4.0, (150, 5)) + [20, 0, 0, 0, 0]]); k = np.repeat([0, 1], 150)
+Y = umap.UMAP(**old).fit_transform(B)
+width = lambda Z, i: np.sqrt(((Z[k == i] - Z[k == i].mean(axis=0))**2).sum(axis=1).mean())
+print(f"scatter of group 2 / scatter of group 1: data {width(B, 1) / width(B, 0):.1f}   map {width(Y, 1) / width(Y, 0):.1f}")
+```
+
+```output
+scatter of group 2 / scatter of group 1: data 7.9   map 1.0
+```
+
+**Example 1.** A support department has 40,000 messages from customers, each represented by 384 numbers from a language
+model. UMAP with cosine distances draws them on a plane. An employee moves over the map and reads messages from each island.
+Some islands are about passwords, others about invoices. One small island far from the rest contains messages in another
+language, and its large distance says nothing about the content. The map is used for browsing. The statistics in the report
+come from a classifier that was trained on 2,000 messages read by people.
+
+## Which tool for which question
+
+| Question | Method |
+|---|---|
+| Which features vary together? | principal components |
+| Is there a main direction, and how large is the noise? | principal components |
+| Which points are near each other? | t-SNE, UMAP |
+| How many groups are there, and who belongs to them? | clustering of the original data |
+| Which features separate known groups? | LDA, forests, importance |
+| Fewer features for a model | principal components, selection, penalties |
+
+A good order is to begin with principal components. They are fast, unique and interpretable. If groups overlap there, a map
+of neighbourhoods can show more.
+
+## Summary
+
+UMAP connects every point with its nearest neighbours by weights between 0 and 1 and draws the network on the plane. The
+positions minimize the cross-entropy between both networks, with attraction along the connections and repulsion of random
+points. The start uses the eigenvectors of the network.
+
+The number of neighbours determines whether details or the coarse structure appear, and the smallest distance determines only
+the look. New points can be added. The maps are suited for exploring and not for proving. Statements about groups, distances
+and densities need the original data.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import umap
+from sklearn.datasets import load_wine
+from sklearn.model_selection import cross_val_score
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.preprocessing import StandardScaler
+
+W, grower = load_wine(return_X_y=True)
+S = StandardScaler().fit_transform(W)
+old = dict(random_state=0, n_jobs=1, compatibility_layout=True)
+for k in (3, 15, 60):
+    Y = umap.UMAP(n_neighbors=k, **old).fit_transform(S)
+    print(f"{k:>2} neighbours: accuracy of the 5 nearest on the map {cross_val_score(KNeighborsClassifier(5), Y, grower, cv=5).mean():.3f}")
+```
+
+```output
+ 3 neighbours: accuracy of the 5 nearest on the map 0.922
+15 neighbours: accuracy of the 5 nearest on the map 0.933
+60 neighbours: accuracy of the 5 nearest on the map 0.955
+```
+
+Draw the three maps with `plt.scatter(*Y.T, c=grower)`. Then change `random_state` and describe what stays the same.
+
+## Exercise
+
+### 1. Weights by hand
+
+A point has neighbours at the distances 2, 3 and 5, and $\sigma = 1$. Compute the weights (1).
+
+<details>
+<summary>Solution</summary>
+
+$\rho = 2$, so the weights are $e^0 = 1$, $e^{-1} \approx 0.37$ and $e^{-3} \approx 0.05$.
+</details>
+
+### 2. The union
+
+Two points see each other with the weights 0.6 and 0.1. Compute the combined weight (2). Why is the mean not used?
+
+<details>
+<summary>Solution</summary>
+
+$0.6 + 0.1 - 0.06 = 0.64$. A point at the edge of a dense group may be far from the group by its standards, while for the
+single point the group contains its nearest neighbours. The union keeps the connection almost completely if one side
+considers it strong.
+</details>
+
+### 3. The best position for a pair
+
+For a single pair with the weight $w$ the loss is $-w\ln v - (1 - w)\ln(1 - v)$. Which $v$ is the best, and what distance
+belongs to it for $a = b = 1$? Compute it for $w = 1$, $0.5$ and $0.1$.
+
+<details>
+<summary>Solution</summary>
+
+The derivative $-w/v + (1 - w)/(1 - v)$ vanishes for $v = w$. From $v = 1/(1 + d^2)$ follows $d = \sqrt{1/w - 1}$, that is 0,
+1 and 3. Strong connections are drawn short, and weak ones are allowed to be long.
+</details>
+
+### 4. Stability of a map
+
+Draw the digits with five values of `random_state`. Measure for pairs of maps how well the 10 nearest neighbours agree, and
+how strongly the distances between the centres of the ten digits are correlated. Complete the program.
+
+```
+maps = [umap.UMAP(random_state=s).fit_transform(X) for s in range(5)]
+centres = [np.array([Y[y == k].mean(axis=0) for k in range(10)]) for Y in maps]
+same_neighbours = np.mean([kept(maps[i], maps[j]) for ...])
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import umap
+from itertools import combinations
+from scipy.spatial.distance import pdist
+from sklearn.datasets import load_digits
+from sklearn.neighbors import NearestNeighbors
+
+X, y = load_digits(return_X_y=True); X, y = X[:800], y[:800]
+maps = [umap.UMAP(random_state=s, n_jobs=1, compatibility_layout=True).fit_transform(X) for s in range(5)]
+near = [NearestNeighbors(n_neighbors=10).fit(Y).kneighbors(return_distance=False) for Y in maps]
+centres = [pdist(np.array([Y[y == k].mean(axis=0) for k in range(10)])) for Y in maps]
+pairs = list(combinations(range(5), 2))
+print("neighbours that agree:", np.mean([[len(np.intersect1d(p, q)) / 10 for p, q in zip(near[i], near[j])] for i, j in pairs]).round(2))
+r = [np.corrcoef(centres[i], centres[j])[0, 1] for i, j in pairs]
+print("correlation of the distances between the digits: from", np.min(r).round(2), "to", np.max(r).round(2))
+```
+
+```output
+neighbours that agree: 0.78
+correlation of the distances between the digits: from 0.82 to 0.97
+```
+
+The single neighbours agree only in part, since the order within an island is largely arbitrary. The arrangement of the
+islands is similar in most runs, because all start with the same eigenvectors.
+</details>
+
+## Under the Trench
+
+Rare and advanced topics you should at least know the name of. You won't need them daily, but you'll stop being surprised
+when you meet them.
+
+- **Kernel smoothing and LOESS** — fit a small weighted regression around every point; excellent for drawing a trend, too
+  slow for large data.
+- **Isotonic regression** — the best step function that never falls; used for calibrating scores.
+- **Quantile regression** — predicts a quantile instead of the mean by means of an asymmetric absolute loss.
+- **Gaussian processes** — a distribution over functions, defined by a kernel, that gives every prediction its uncertainty.
+- **Independent component analysis (ICA)** — separates mixed signals, such as voices recorded by several microphones, by
+  looking for independent sources.
+- **Isomap and locally linear embedding (LLE)** — older methods that unroll curved surfaces with the help of a network of
+  neighbours.
+- **Association rules (Apriori, FP-growth)** — find products that are often bought together, described by support, confidence
+  and lift.
+- **One-class SVM and isolation forest** — detect anomalies by enclosing the normal data, or by how few random cuts isolate a
+  point.
+- **Multi-label and multi-output learning** — several targets for each example, which may depend on each other.
+- **Ordinal regression** — for classes with an order, such as small, medium and large, by a model of cumulative
+  probabilities.
+- **Conformal prediction** — turns any model into one that gives intervals or sets with a guaranteed coverage, under the sole
+  assumption that the examples are exchangeable.
+
+## References
+
+1. L. McInnes, J. Healy and J. Melville, "UMAP: uniform manifold approximation and projection for dimension reduction",
+   [arXiv:1802.03426](https://arxiv.org/abs/1802.03426) (2018). The method with its mathematical foundation; Section 3
+   describes the algorithm without it. Free.
+2. D. Kobak and G. C. Linderman, "Initialization is critical for preserving global data structure in both t-SNE and UMAP",
+   *Nature Biotechnology* 39 (2021), 156–157, [doi:10.1038/s41587-020-00809-z](https://doi.org/10.1038/s41587-020-00809-z).
+   The role of the start.
+3. A. Coenen and A. Pearce, [*Understanding UMAP*](https://pair-code.github.io/understanding-umap/). Interactive pictures
+   that show the influence of the parameters. Free online.
+4. UMAP documentation, [How UMAP works](https://umap-learn.readthedocs.io/en/latest/how_umap_works.html) and
+   [Using UMAP for clustering](https://umap-learn.readthedocs.io/en/latest/clustering.html). Free.

@@ -46,9 +46,9 @@ const HOME_COURSES: Record<string, { tagline: string; chapters: number; badge: s
     badge: 'Ch 1 – 33',
   },
   'classical-ml': {
-    tagline: '16 chapters: every algorithm from linear regression through XGBoost, clustering, and UMAP — with math.',
-    chapters: 17,
-    badge: 'Ch 1 – 17',
+    tagline: '40 short chapters: regression, classification, kernels, trees, boosting, clustering, and maps, each derived, built in NumPy, and compared with the library.',
+    chapters: 41,
+    badge: 'Ch 1 – 41',
   },
   'time-series-forecasting': {
     tagline: '12 chapters: stationarity, ARIMA, backtesting, ML forecasting, GARCH, prediction intervals, deep models.',

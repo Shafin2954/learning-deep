@@ -61,7 +61,7 @@ backtester, LightGBM baseline, calibrated prediction intervals, and a written co
 ## Prerequisites
 
 - **Python for Data Work ch. 21–22** — dates, resampling and moving windows in pandas
-- **Classical ML ch. 2** — linear regression (you will use it as a TS baseline)
+- **Classical ML ch. 4** — linear regression (you will use it as a TS baseline)
 - Basic probability: mean, variance, covariance
 
 ---

@@ -497,6 +497,71 @@ def k_distance():
     r = np.random.default_rng(0); M, _ = make_moons(400, noise=.07, random_state=0); X = np.vstack([M, r.uniform([-1.5, -1], [2.5, 1.5], (40, 2))]); d = np.sort(np.sort(np.sqrt(((X[:, None] - X)**2).sum(2)), 1)[:, 5]); fig, ax = plt.subplots(figsize=(7, 3.2)); ax.plot(d, color=BLUE, lw=2.4); ax.axhline(.15, color=INK, lw=1.3, ls=(0, (4, 3))); ax.text(5, .165, "$\\varepsilon$ = 0.15"); ax.set_ylim(0, .7); ax.set_xlabel("points in ascending order"); ax.set_ylabel("distance to neighbour 6"); return fig
 
 
+@figure
+def dendrogram():
+    from scipy.cluster.hierarchy import dendrogram as dg, linkage
+    r = np.random.default_rng(4); X = np.vstack([r.normal(m, .55, (k, 2)) for m, k in (((0, 0), 4), ((3.6, .4), 3), ((1.6, 3.4), 3))]); Z = linkage(X, "average"); fig, (a, b) = plt.subplots(1, 2, figsize=(9, 3.7)); a.scatter(*X.T, color=BLUE, s=34, zorder=3)
+    for i, p in enumerate(X): a.annotate(str(i + 1), p, xytext=(6, -11 if i == 0 else 4), textcoords="offset points")
+    a.set_aspect("equal"); a.margins(.12); a.set_xlabel("$x_1$"); a.set_ylabel("$x_2$"); dg(Z, labels=[str(i + 1) for i in range(10)], ax=b, color_threshold=0, above_threshold_color=BLUE); h = (Z[-3, 2] + Z[-2, 2]) / 2; b.axhline(h, color=INK, ls=(0, (4, 3)), lw=1.4); b.set_ylabel("height"); b.set_xlabel("point"); b.grid(axis="x", visible=False); return fig
+
+
+@figure
+def spirals_embedding():
+    from scipy.linalg import eigh
+    from sklearn.cluster import KMeans
+    r = np.random.default_rng(0); t = np.sqrt(r.uniform(.06, 1, 400)) * 2 * np.pi; y = np.arange(400) % 2; X = np.c_[t * np.cos(t + np.pi * y), t * np.sin(t + np.pi * y)] + r.normal(0, .4, (400, 2)); D = ((X[:, None] - X)**2).sum(2); np.fill_diagonal(D, np.inf); W = np.zeros_like(D); W[np.arange(400)[:, None], np.argsort(D, 1)[:, :10]] = 1; W = np.maximum(W, W.T); s = 1 / np.sqrt(W.sum(1)); U = eigh(np.eye(400) - s[:, None] * W * s, subset_by_index=[0, 2])[1]; V = U[:, :2] / np.linalg.norm(U[:, :2], axis=1, keepdims=True); c = KMeans(2, n_init=10, random_state=0).fit_predict(V); C = [BLUE if k else ORANGE for k in c]; fig, (a, b) = plt.subplots(1, 2, figsize=(9, 4)); a.scatter(*X.T, c=C, s=12); a.set_aspect("equal"); a.set_xlabel("$x_1$"); a.set_ylabel("$x_2$"); b.scatter(s * U[:, 1], s * U[:, 2], c=C, s=12); b.set_xlabel("second eigenvector"); b.set_ylabel("third eigenvector"); b.locator_params(nbins=5); return fig
+
+
+@figure
+def digits_pca():
+    from sklearn.datasets import load_digits
+    X = load_digits().data; m = X.mean(0); _, s, V = np.linalg.svd(X - m, full_matrices=False); q = np.cumsum(s**2) / (s**2).sum(); fig = plt.figure(figsize=(9.2, 3.1)); g = fig.add_gridspec(1, 6, width_ratios=[3.1, 1, 1, 1, 1, 1]); a = fig.add_subplot(g[0]); a.plot(range(1, 65), q, color=BLUE, lw=2.3); k = int(np.searchsorted(q, .9)) + 1; a.plot([k, k], [0, q[k - 1]], color=INK, ls=(0, (4, 3)), lw=1.2); a.text(k + 1.5, .1, f"90% with {k}"); a.set_ylim(0, 1.03); a.set_xlim(0, 65); a.set_xlabel("components"); a.set_ylabel("share of the variance")
+    for i, k in enumerate((2, 10, 20, 40, 64)): b = fig.add_subplot(g[i + 1]); z = m + (X[5] - m) @ V[:k].T @ V[:k]; b.imshow(z.reshape(8, 8), cmap="gray_r", vmin=0, vmax=16); b.set_xticks([]); b.set_yticks([]); b.grid(False); b.set_title(str(k) if k < 64 else "original")
+    return fig
+
+
+@figure
+def pca_nmf_parts():
+    from sklearn.datasets import load_digits
+    from sklearn.decomposition import NMF
+    from matplotlib.colors import LinearSegmentedColormap as L
+    X = load_digits().data; V = np.linalg.svd(X - X.mean(0), full_matrices=False)[2][:8]; H = NMF(8, init="nndsvda", max_iter=1000, random_state=0).fit(X).components_; fig, ax = plt.subplots(2, 8, figsize=(9.2, 2.7)); cm = L.from_list("d", [BLUE, "white", ORANGE])
+    for j in range(8): ax[0, j].imshow(V[j].reshape(8, 8), cmap=cm, vmin=-.4, vmax=.4); ax[1, j].imshow(H[j].reshape(8, 8), cmap="gray_r")
+    for q in ax.ravel(): q.set_xticks([]); q.set_yticks([]); q.grid(False)
+    ax[0, 0].set_ylabel("PCA"); ax[1, 0].set_ylabel("NMF"); return fig
+
+
+@figure
+def digits_maps():
+    from sklearn.datasets import load_digits
+    from sklearn.decomposition import PCA
+    from sklearn.manifold import TSNE
+    X, y = load_digits(return_X_y=True); fig, axes = plt.subplots(1, 2, figsize=(9.2, 4.6)); cm = plt.get_cmap("tab10")
+    for ax, Y, t in zip(axes, (PCA(2).fit_transform(X), TSNE(init="pca", random_state=0, n_jobs=2).fit_transform(X)), ("principal components", "t-SNE")):
+        ax.scatter(*Y.T, c=cm(y), s=5, alpha=.6); ax.set_title(t); ax.axis("off")
+        for k in range(10): label(ax, np.median(Y[y == k], 0), str(k), ha="center", va="center", fontsize=13, fontweight="bold")
+    return fig
+
+
+@figure
+def perplexity_noise():
+    from sklearn.manifold import TSNE
+    X = np.random.default_rng(0).normal(size=(300, 20)); fig, axes = plt.subplots(1, 3, figsize=(9.2, 3.1))
+    for ax, p in zip(axes, (3, 30, 100)): ax.scatter(*TSNE(perplexity=p, init="pca", random_state=0, n_jobs=2).fit_transform(X).T, color=BLUE, s=10); ax.set_title(f"perplexity {p}"); ax.set_xticks([]); ax.set_yticks([]); ax.grid(False)
+    return fig
+
+
+@figure
+def umap_settings():
+    import umap
+    from sklearn.datasets import load_digits
+    X, y = load_digits(return_X_y=True); fig, axes = plt.subplots(1, 3, figsize=(9.4, 3.5)); cm = plt.get_cmap("tab10")
+    for ax, (k, d) in zip(axes, ((5, .1), (15, .1), (50, .6))):
+        Y = umap.UMAP(n_neighbors=k, min_dist=d, random_state=0, n_jobs=1, compatibility_layout=True).fit_transform(X); ax.scatter(*Y.T, c=cm(y), s=4, alpha=.6); ax.set_title(f"{k} neighbours, min_dist {d}"); ax.axis("off")
+        for q in range(10): ax.annotate(str(q), np.median(Y[y == q], 0), xytext=(13, 9), textcoords="offset points", ha="center", va="center", fontsize=11, fontweight="bold")
+    return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:

@@ -1,83 +1,110 @@
-# Classical Machine Learning
+# Classical ML
 
-The ESL core — every model with its math and a runnable example. Every algorithm is derived
-from first principles (loss, gradient, geometry), implemented in NumPy, and verified against
-sklearn. No black-box APIs without knowing what's inside.
+This course treats the methods that learn from tables: weighted sums, neighbours, probabilities, trees and boosting for data
+with a target, and clustering and maps for data without one. Most of them are still the best choice for data of this kind,
+and their ideas return in every later course. Each chapter treats one method. It derives the method, builds a short version
+in NumPy, compares it with the library, and states when the method fails. Every chapter ends with a summary, exercises with
+solutions, and annotated references, most of them free.
 
-Pitched at: solid Python + linear algebra, wants to understand what sklearn is doing and why.
-The tabular-kaggle fast-track covers many of these topics at competition depth; this course
-covers the theory and derivations underneath.
-
-**In plain words:** this course teaches the standard machine-learning models by building each
-one yourself and checking it against the library version. Chapters 1–5 set up the rules of the
-game — what a loss is, why training error lies, and how linear, logistic, and other generalized
-linear models fit a weighted sum of features. Chapters 6–9 cover models that classify by
-similarity or probability (k-NN, Naive Bayes, LDA/QDA) and by the widest margin (SVMs and
-kernels). Chapters 10–13 grow decision trees and combine many of them into random forests and
-boosted ensembles, ending with XGBoost, LightGBM, and CatBoost. Chapters 14–16 drop the labels
-entirely: clustering with k-Means, mixtures, density, hierarchies, and graphs, then squeezing
-data into fewer dimensions with PCA, t-SNE, and UMAP; the capstone (ch. 17) has you rebuild the
-key algorithms from scratch.
+The course assumes NumPy, the basic notions of probability, and least squares. Derivatives and eigenvectors appear in some
+chapters, with a reference to the place where they are explained.
 
 ---
 
 ## Chapters
 
-**Part 1 — Setup & Linear Models**
-1. The supervised learning setup: loss, risk, generalization ●
-2. Linear regression: normal equations & gradient descent ●
-3. Regularization: Ridge, Lasso, Elastic Net (geometry) ●
-4. Logistic regression: sigmoid/softmax, cross-entropy, gradient ●
-5. Generalized linear models: exponential family & link functions
+**Part 1: Learning and judging**
 
-**Part 2 — Similarity & Probabilistic Models**
-6. k-Nearest Neighbors & the curse of dimensionality ●
-7. Naive Bayes: Gaussian, Multinomial, Bernoulli ●
-8. Linear & Quadratic Discriminant Analysis ●
+1. Learning from examples
+2. Losses and risk
+3. Model complexity
 
-**Part 3 — Margin & Tree Models**
-9. SVMs & the kernel trick ●
-10. Decision trees: impurity, splits, pruning, CART ●
-11. Bagging & Random Forests ●
-12. Boosting: AdaBoost → gradient boosting (functional gradient) ●
-13. XGBoost / LightGBM / CatBoost deeply ●
+**Part 2: Weighted sums**
 
-**Part 4 — Unsupervised & Representation**
-14. Unsupervised: k-Means, GMM/EM, DBSCAN/HDBSCAN ●
-15. Hierarchical & spectral clustering ●
-16. Dimensionality reduction: PCA, t-SNE, UMAP ●
+4. Linear regression
+5. Checking a regression
+6. Ridge regression
+7. The lasso and the elastic net
+8. Logistic regression
+9. Judging a classifier
+10. More than two classes
+11. Poisson regression
+12. Generalized linear models
+13. Splines and additive models
 
-**Capstone** — Gradient boosting from scratch to match LightGBM; k-Means and GMM from
-scratch with PCA applied to real data.
+**Part 3: Similarity and probability**
 
-`●` = ships runnable code with output.
+14. Nearest neighbours
+15. The curse of dimensionality
+16. Naive Bayes
+17. Naive Bayes for text
+18. Linear discriminant analysis
+19. Quadratic boundaries and Fisher's projection
 
----
+**Part 4: Margins and kernels**
 
-## Prerequisites
+20. Support vector machines
+21. Kernels
 
-- Python for Data Work (ch. 1–7): NumPy arrays, vectorization, fancy indexing.
-- Linear algebra: matrix multiply, eigendecomposition, SVD (or comfort with ch. 2–6 of
-  Math & Optimization when available).
-- Probability: expectation, Bayes' rule, Gaussian distribution.
+**Part 5: Trees and ensembles**
+
+22. Decision trees
+23. The size of a tree
+24. Bagging
+25. Random forests
+26. Which features matter
+27. AdaBoost
+28. Gradient boosting
+29. Regularized boosting: XGBoost
+30. LightGBM and CatBoost
+31. Tuning boosted trees
+
+**Part 6: Groups without names**
+
+32. K-means
+33. How many clusters
+34. Gaussian mixtures and the EM algorithm
+35. Clusters as dense regions
+36. Hierarchical clustering
+37. Spectral clustering
+
+**Part 7: Fewer dimensions**
+
+38. Principal components in practice
+39. Maps of high-dimensional data: t-SNE
+40. UMAP (ends with an "Under the Trench" section on rarer topics)
+
+**Capstone**
+
+41. Boosting and clustering from scratch
 
 ---
 
 ## Study notes
 
-- Ch. 1–4 are load-bearing for everything. Do not skip the math in ch. 2 and 4.
-- Ch. 9 (SVMs) is mathematically dense; work through the dual derivation once carefully.
-- Ch. 10–12 build on each other — tree → bagging → boosting is a clean progression.
-- Ch. 13 is the most practically important chapter. Read it carefully even if you already
-  use XGBoost; the hyperparameter semantics are often misunderstood.
-- Ch. 14–16 share a theme: finding structure without labels. PCA in ch. 16 connects
-  back to the eigendecomposition in Math & Optimization (ch. 9–13).
+- **The shortest useful path** is 1 to 4, 6, 8, 9, 22, 25, 28, 31, 32, 33 and 38. It is enough to follow the courses on
+  evaluation, time series and deep learning.
+- Chapters 2, 4, 8 and 10 contain what the deep learning courses assume: losses, weighted sums, the sigmoid and the softmax.
+- Chapters 22, 24, 25, 28 and 29 build on each other and should be read in this order.
+- Chapters 11 and 12 matter for counts and amounts of money. They may be skipped at first, as may 19, 27 and 37.
+- Chapter 21 uses the dual form of ridge regression from Chapter 6, Exercise 4.
+- Chapters 39 and 40 show how maps are made and how they mislead. Read both before you put such a picture into a report.
 
----
+## Environment
+
+`numpy`, `pandas`, `scipy`, `scikit-learn`, `statsmodels`, `xgboost`, `lightgbm`, `catboost` and `umap-learn`. The datasets
+come with `scikit-learn` or are simulated, so nothing has to be downloaded. `docker compose up` starts the kernel on port
+8000. Chapters 8 to 18 use the parameter `alpha` of `LogisticRegression`, which newer versions of scikit-learn offer in place
+of `C`, with `alpha` equal to one divided by `C`.
 
 ## Reference anchors
 
-- *Introduction to Statistical Learning* (ISLR, James/Witten/Hastie/Tibshirani) — ch. 2–9.
-- *Elements of Statistical Learning* (ESL, Hastie/Tibshirani/Friedman) — the rigorous version.
-- sklearn documentation — implementation details and parameter semantics.
-- XGBoost/LightGBM/CatBoost official docs — authoritative on hyperparameters.
+Each chapter lists its own references. The following books and guides accompany the whole course.
+
+- G. James, D. Witten, T. Hastie and R. Tibshirani,
+  [*An Introduction to Statistical Learning*](https://www.statlearning.com). The best companion to this course. Free PDF.
+- T. Hastie, R. Tibshirani and J. Friedman,
+  [*The Elements of Statistical Learning*](https://hastie.su.domains/ElemStatLearn/), 2nd ed. The same topics with more
+  mathematics. Free PDF.
+- K. P. Murphy, [*Probabilistic Machine Learning: An Introduction*](https://probml.github.io/pml-book/book1.html). Free PDF.
+- scikit-learn, [User Guide](https://scikit-learn.org/stable/user_guide.html). Free.

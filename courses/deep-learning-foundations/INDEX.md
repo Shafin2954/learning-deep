@@ -62,7 +62,7 @@ engine and an MLP from scratch and match PyTorch.
 ## Prerequisites
 
 - **Math & Optimization** ch. 1–24 — vectors, matrix calculus, gradient descent, Adam
-- **Classical ML** ch. 2–4 — loss functions, logistic regression, gradient basics
+- **Classical ML** ch. 2, 4, 8 and 10 — loss functions, linear and logistic regression, softmax
 
 ## Environment
 

@@ -1,0 +1,371 @@
+---
+course: classical-ml
+chapter: 39-t-sne
+title: "Maps of High-Dimensional Data: t-SNE"
+order: 39
+---
+
+## A map of the neighbourhoods
+
+A map of the earth on a flat sheet cannot be correct everywhere. Some maps preserve angles, others areas, and every one
+distorts something. The same is true if data with 64 features are drawn on a plane. Principal components preserve large
+distances, and points that are far apart in the data often remain so. Fine groups overlap in the drawing. The method
+**t-SNE** takes the opposite decision. It tries to keep the *neighbours* of each point, and it gives up the large distances.
+
+![The digits drawn with two principal components and with t-SNE](/figures/classical-ml/digits-maps.png)
+*Figure 1. The 1,797 pictures of digits in two dimensions, by principal components and by t-SNE. The colours and numbers show the digit, which was not used for either drawing.*
+
+In the right half of Figure 1 each digit forms an island, although the method does not know the labels. Such pictures are
+impressive, and they are easily misread. For this reason the second half of the chapter is about what they do not show.
+
+## Neighbours as probabilities
+
+For each point $i$ the method defines how likely it would be to choose $j$ as a neighbour [1]. With a normal distribution
+around $x_i$,
+
+$$
+p_{j\mid i} = \frac{\exp\bigl(-\lVert x_i - x_j\rVert^2/2\sigma_i^2\bigr)}{\sum_{k\ne i}\exp\bigl(-\lVert x_i - x_k\rVert^2/2\sigma_i^2\bigr)}, \qquad p_{ij} = \frac{p_{j\mid i} + p_{i\mid j}}{2n} . \tag{1}
+$$
+
+The width $\sigma_i$ is different for each point, small in dense and large in thin regions. It is determined by the
+requirement that each point has about the same effective number of neighbours. This number is the **perplexity**, defined as
+$2^{H_i}$ with the entropy $H_i = -\sum_j p_{j\mid i}\log_2 p_{j\mid i}$. If $m$ neighbours have the same probability, the
+perplexity is exactly $m$. Values between 5 and 50 are common, and the default is 30.
+
+```python
+import numpy as np
+
+def affinities(X, perplexity):
+    D = ((X[:, None] - X)**2).sum(axis=2); n = len(X)
+    P = np.zeros((n, n))
+    for i in range(n):
+        d = np.delete(D[i], i); lo, hi = 0.0, np.inf; b = 1 / d.mean()
+        for _ in range(60):                            # find b = 1 / (2 sigma^2) by bisection
+            p = np.exp(-b * (d - d.min())); p /= p.sum()
+            H = -np.sum(p * np.log2(p + 1e-300))
+            if H > np.log2(perplexity): lo, b = b, (2 * b if np.isinf(hi) else (b + hi) / 2)
+            else: hi, b = b, (lo + b) / 2
+        P[i, np.arange(n) != i] = p
+    return P
+
+rng = np.random.default_rng(0)
+X = np.vstack([rng.normal(0, 0.3, (50, 10)), rng.normal(3, 2.0, (50, 10))])           # a dense and a thin group
+P = affinities(X, 15)
+near = lambda i: np.sum(np.cumsum(np.sort(P[i])[::-1]) < 0.9)
+print("number of neighbours with 90% of the probability: dense group", near(3), "  thin group", near(70))
+D = np.sqrt(((X[:, None] - X)**2).sum(axis=2))
+print("their mean distance: dense group", np.sort(D[3])[1:16].mean().round(1), "  thin group", np.sort(D[70])[1:16].mean().round(1))
+```
+
+```output
+number of neighbours with 90% of the probability: dense group 13   thin group 14
+their mean distance: dense group 0.9   thin group 6.3
+```
+
+The number of neighbours is similar in both groups, although the distances differ by a large factor. The drawing will
+therefore not show that one group is denser.
+
+## Heavy tails in the map
+
+On the plane every point receives a position $y_i$. The similarity of two positions is measured with a Student distribution
+with one degree of freedom, which gives the method its name,
+
+$$
+q_{ij} = \frac{(1 + \lVert y_i - y_j\rVert^2)^{-1}}{\sum_{k \ne l}(1 + \lVert y_k - y_l\rVert^2)^{-1}} . \tag{2}
+$$
+
+This choice has a reason. In ten dimensions a point can have many neighbours at the same distance, which are all far from
+each other. On a plane there is no room for them. If the distances were to be preserved, all groups would be crushed together
+in the middle. The Student distribution falls slowly. Points with a moderate similarity may be placed far apart, and gaps
+arise between the groups.
+
+The positions are chosen so that the $q_{ij}$ resemble the $p_{ij}$. The difference is measured by the Kullback–Leibler
+divergence
+
+$$
+C = \sum_{i \ne j} p_{ij}\ln\frac{p_{ij}}{q_{ij}} . \tag{3}
+$$
+
+It becomes large if $p_{ij}$ is large and $q_{ij}$ small, that is, if near neighbours are torn apart. The opposite error,
+drawing distant points close together, costs little. This asymmetry explains the behaviour of the method. Its gradient is
+
+$$
+\frac{\partial C}{\partial y_i} = 4\sum_{j}(p_{ij} - q_{ij})\,\frac{y_i - y_j}{1 + \lVert y_i - y_j\rVert^2} . \tag{4}
+$$
+
+It can be read as a system of springs. Pairs with $p_{ij} > q_{ij}$ attract each other, and the others repel.
+
+```python
+def tsne(X, perplexity=30, steps=500, rate=None, seed=0):
+    n = len(X); P = affinities(X, perplexity); P = np.maximum((P + P.T) / (2 * n), 1e-12)
+    U, s, _ = np.linalg.svd(X - X.mean(axis=0), full_matrices=False)
+    Y = U[:, :2] * s[:2]; Y *= 1e-4 / Y[:, 0].std()                                  # start with principal components
+    rate = rate or max(n / 12 / 4, 50); V = np.zeros_like(Y)
+    for t in range(steps):
+        early = t < 200
+        diff = Y[:, None] - Y; w = 1 / (1 + (diff**2).sum(axis=2)); np.fill_diagonal(w, 0)
+        Q = np.maximum(w / w.sum(), 1e-12)
+        G = 4 * (((12 if early else 1) * P - Q) * w)[:, :, None] * diff
+        V = (0.5 if early else 0.8) * V - rate * G.sum(axis=1)
+        Y = Y + V
+    return Y, np.sum(P * np.log(P / Q))
+
+from sklearn.datasets import load_digits
+from sklearn.manifold import TSNE
+
+A, a = load_digits(return_X_y=True); A, a = A[:400], a[:400]
+Y, C = tsne(A)
+m = TSNE(perplexity=30, init="pca", random_state=0).fit(A)
+def kept(X, Y, k=10):
+    """Share of the k nearest neighbours that are kept in the map."""
+    N = lambda Z: np.argsort(((Z[:, None] - Z)**2).sum(axis=2) + np.diag(np.full(len(Z), np.inf)), axis=1)[:, :k]
+    return np.mean([len(np.intersect1d(p, q)) / k for p, q in zip(N(X), N(Y))])
+U = (A - A.mean(axis=0)) @ np.linalg.svd(A - A.mean(axis=0), full_matrices=False)[2][:2].T
+print(f"divergence: own {C:.2f}, scikit-learn {m.kl_divergence_:.2f}")
+print(f"kept neighbours: principal components {kept(A, U):.0%}, own t-SNE {kept(A, Y):.0%}, scikit-learn {kept(A, m.embedding_):.0%}")
+```
+
+```output
+divergence: own 0.46, scikit-learn 0.35
+kept neighbours: principal components 34%, own t-SNE 73%, scikit-learn 75%
+```
+
+The short version ends with a somewhat larger divergence than the library and keeps almost as many neighbours. In the first
+phase all $p_{ij}$ are multiplied by 12, which is called **early exaggeration**. Groups then contract and move as a whole,
+before the details are arranged.
+
+The direct calculation costs $n^2$ operations per step. The usual programs approximate the repulsion of distant points and
+need a time proportional to $n\ln n$, or to $n$.
+
+## What the map does not show
+
+The distances between the islands say little. Two groups that are very far apart in the data may be drawn side by side. The
+sizes of the islands say nothing about the scatter, as the widths $\sigma_i$ compensate for it. And with a small perplexity
+islands appear in data that contain no groups at all.
+
+```python
+r = np.random.default_rng(1)
+B = np.vstack([r.normal(0, 0.5, (100, 5)), r.normal(0, 4.0, (100, 5)) + [20, 0, 0, 0, 0], r.normal(0, 0.5, (100, 5)) + [100, 0, 0, 0, 0]])
+Y = TSNE(perplexity=30, init="pca", random_state=0).fit_transform(B)
+g = np.repeat([0, 1, 2], 100)
+spread = lambda Z, k: np.sqrt(((Z[g == k] - Z[g == k].mean(axis=0))**2).sum(axis=1).mean())
+gap = lambda Z, i, j: np.linalg.norm(Z[g == i].mean(axis=0) - Z[g == j].mean(axis=0))
+print(f"scatter of group 2 / scatter of group 1:     data {spread(B, 1) / spread(B, 0):.1f}   map {spread(Y, 1) / spread(Y, 0):.1f}")
+print(f"distance of groups 1 and 3 / groups 1 and 2: data {gap(B, 0, 2) / gap(B, 0, 1):.1f}   map {gap(Y, 0, 2) / gap(Y, 0, 1):.1f}")
+```
+
+```output
+scatter of group 2 / scatter of group 1:     data 9.3   map 1.0
+distance of groups 1 and 3 / groups 1 and 2: data 5.1   map 2.0
+```
+
+In the data the second group is about nine times as wide as the first, and on the map about equally wide. The ratio of the
+distances shrinks in the same way.
+
+![One normally distributed cloud drawn by t-SNE with three perplexities](/figures/classical-ml/perplexity-noise.png)
+*Figure 2. The same 300 points from a single normal distribution in 20 dimensions, drawn with the perplexities 3, 30 and 100. With a small perplexity groups seem to exist. (Simulated data.)*
+
+## Rules for the use
+
+1. Draw maps with several perplexities, and believe only what appears in all of them. For large data a perplexity of about
+   one percent of the number of points is useful in addition to 30 [2].
+2. Start with principal components (`init="pca"`). With a random start the arrangement of the islands is arbitrary, and it
+   changes from run to run.
+3. With many features reduce to about 50 principal components first. This removes noise and saves time. Scale the features if
+   their units differ.
+4. Do not cluster the points of the map and report the clusters as a result. Cluster the original data, and use the map for
+   the display.
+5. New points cannot be added, because there is no function from the features to the map. The method is therefore no step for
+   the preparation of features for a model.
+
+**Example 1.** A laboratory measures the activity of 2,000 genes in 20,000 cells. The t-SNE map shows about fifteen islands.
+The cells are clustered in the space of 50 principal components, and the clusters are drawn as colours on the map. For each
+island known marker genes are examined, and twelve islands can be identified as types of cells. Two of the rest turn out to
+be damaged cells, and one is an artefact of the measuring day. The map was the starting point of these questions and the
+answers came from elsewhere.
+
+## Checking a map
+
+A simple measure of quality is the share of the nearest neighbours that remain neighbours on the map, as computed above. The
+preservation of the large structure can be measured by the correlation between the original distances and those on the map.
+Both numbers belong to an honest report.
+
+```python
+from scipy.stats import spearmanr
+
+i, j = np.triu_indices(400, 1)
+dist = lambda Z: np.sqrt(((Z[i] - Z[j])**2).sum(axis=1))
+print("method                 neighbours kept   rank correlation of the distances")
+for name, Z in (("principal components", U), ("t-SNE, perplexity 5", TSNE(perplexity=5, init="pca", random_state=0).fit_transform(A)),
+                ("t-SNE, perplexity 30", m.embedding_), ("t-SNE, perplexity 100", TSNE(perplexity=100, init="pca", random_state=0).fit_transform(A))):
+    print(f"{name:<22} {kept(A, Z):>15.0%}   {spearmanr(dist(A), dist(Z))[0]:.2f}")
+```
+
+```output
+method                 neighbours kept   rank correlation of the distances
+principal components               34%   0.66
+t-SNE, perplexity 5                69%   0.44
+t-SNE, perplexity 30               75%   0.54
+t-SNE, perplexity 100              74%   0.61
+```
+
+## Summary
+
+The method t-SNE draws data on a plane so that neighbours remain neighbours. Similarities in the data are described by normal
+distributions with individual widths, those on the map by a Student distribution, and the positions are found by gradient
+descent on the divergence between both.
+
+The map shows which points are near each other. It does not show distances between groups, their density or their extent, and
+with a small perplexity it can show groups that do not exist. Several settings should be compared, and every conclusion must
+be confirmed with the original data.
+
+## Try it Yourself
+
+```python
+import matplotlib.pyplot as plt
+import numpy as np
+from sklearn.datasets import load_wine
+from sklearn.manifold import TSNE
+from sklearn.preprocessing import StandardScaler
+
+W, grower = load_wine(return_X_y=True)
+S = StandardScaler().fit_transform(W)
+fig, axes = plt.subplots(1, 3, figsize=(10, 3.2))
+for ax, perplexity in zip(axes, (5, 30, 60)):
+    m = TSNE(perplexity=perplexity, init="pca", random_state=0).fit(S)
+    ax.scatter(*m.embedding_.T, c=grower, s=12); ax.set_title(f"perplexity {perplexity}")
+    print(f"perplexity {perplexity:>2}: divergence {m.kl_divergence_:.2f}")
+```
+
+```output
+perplexity  5: divergence 0.62
+perplexity 30: divergence 0.37
+perplexity 60: divergence 0.20
+```
+
+The divergence falls with a larger perplexity and cannot be used to choose it. Explain why. Then replace `S` by the unscaled
+data.
+
+## Exercise
+
+### 1. Perplexity
+
+A point has four possible neighbours with the probabilities $0.5, 0.25, 0.125, 0.125$. Compute the entropy and the
+perplexity.
+
+<details>
+<summary>Solution</summary>
+
+$H = 0.5 \cdot 1 + 0.25 \cdot 2 + 2 \cdot 0.125 \cdot 3 = 1.75$ bits, and the perplexity is $2^{1.75} \approx 3.36$.
+</details>
+
+### 2. The asymmetry
+
+Compare the contributions $p\ln(p/q)$ for a pair with $p = 0.01$, $q = 0.0001$ and for a pair with $p = 0.0001$, $q = 0.01$.
+Which error does the method avoid?
+
+<details>
+<summary>Solution</summary>
+
+$0.01\ln 100 \approx 0.046$ and $0.0001\ln 0.01 \approx -0.0005$. Tearing neighbours apart is expensive, and bringing
+strangers together costs almost nothing directly. It is punished only indirectly, as the $q_{ij}$ add up to 1 and the value
+is then missing elsewhere.
+</details>
+
+### 3. Checking the gradient
+
+Compare formula (4) for a small example with a numerical derivative. Complete the program.
+
+```
+def cost(Y):
+    w = 1 / (1 + ((Y[:, None] - Y)**2).sum(axis=2)); np.fill_diagonal(w, 0)
+    Q = w / w.sum(); i = ~np.eye(len(Y), dtype=bool)
+    return np.sum(P[i] * np.log(P[i] / Q[i])), w, Q
+def gradient(Y):
+    _, w, Q = cost(Y)
+    return 4 * (...[:, :, None] * (Y[:, None] - Y)).sum(axis=1)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+P = rng.random((6, 6)); P = P + P.T; np.fill_diagonal(P, 0); P /= P.sum()
+Y = rng.normal(size=(6, 2))
+
+def cost(Y):
+    w = 1 / (1 + ((Y[:, None] - Y)**2).sum(axis=2)); np.fill_diagonal(w, 0)
+    Q = w / w.sum(); i = ~np.eye(len(Y), dtype=bool)
+    return np.sum(P[i] * np.log(P[i] / Q[i])), w, Q
+
+def gradient(Y):
+    _, w, Q = cost(Y)
+    return 4 * (((P - Q) * w)[:, :, None] * (Y[:, None] - Y)).sum(axis=1)
+
+num = np.zeros_like(Y); h = 1e-6
+for i in range(6):
+    for j in range(2):
+        E = np.zeros_like(Y); E[i, j] = h
+        num[i, j] = (cost(Y + E)[0] - cost(Y - E)[0]) / (2 * h)
+print("largest difference:", f"{np.abs(num - gradient(Y)).max():.1e}")
+```
+
+```output
+largest difference: 1.4e-10
+```
+
+</details>
+
+### 4. Groups that are not there
+
+For points scattered at random over an area $A$ with $n$ points the mean distance to the nearest neighbour is about
+$0.5\sqrt{A/n}$. The ratio of the real mean distance to this value is the index of Clark and Evans. It is about 1 for random
+points and below 1 for points in groups. Compute it for t-SNE maps of one normally distributed cloud in 20 dimensions with
+the perplexities 3, 10 and 50.
+
+*Hint.* The area can be taken from `scipy.spatial.ConvexHull(Y).volume`, which is the area in two dimensions.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from scipy.spatial import ConvexHull, cKDTree
+from sklearn.manifold import TSNE
+
+def clark_evans(Y):
+    nearest = cKDTree(Y).query(Y, k=2)[0][:, 1].mean()
+    return nearest / (0.5 * np.sqrt(ConvexHull(Y).volume / len(Y)))
+
+rng = np.random.default_rng(0); X = rng.normal(size=(300, 20))
+print(f"random points in a square: {clark_evans(rng.uniform(size=(300, 2))):.2f}")
+for p in (3, 10, 50):
+    print(f"map with perplexity {p:>2}: {clark_evans(TSNE(perplexity=p, init='pca', random_state=0).fit_transform(X)):.2f}")
+```
+
+```output
+random points in a square: 1.05
+map with perplexity  3: 0.65
+map with perplexity 10: 0.98
+map with perplexity 50: 1.08
+```
+
+With a small perplexity the points of the map are more clustered than random ones, although the data contain no groups. With
+a large one they are spaced more evenly than random points, since the repulsion keeps them apart. Neither pattern belongs to
+the data.
+</details>
+
+## References
+
+1. L. van der Maaten and G. Hinton, "Visualizing data using t-SNE",
+   [*Journal of Machine Learning Research* 9](https://jmlr.org/papers/v9/vandermaaten08a.html) (2008), 2579–2605. The
+   original paper, readable and with examples. Free.
+2. D. Kobak and P. Berens, "The art of using t-SNE for single-cell transcriptomics", *Nature Communications* 10 (2019), 5416,
+   [doi:10.1038/s41467-019-13056-x](https://doi.org/10.1038/s41467-019-13056-x). The start with principal components and the
+   choice of the perplexity. Free.
+3. M. Wattenberg, F. Viégas and I. Johnson, [*How to use t-SNE effectively*](https://distill.pub/2016/misread-tsne/), Distill
+   (2016). Interactive examples of misleading maps. Free online.
+4. scikit-learn, [Manifold learning](https://scikit-learn.org/stable/modules/manifold.html). Free.

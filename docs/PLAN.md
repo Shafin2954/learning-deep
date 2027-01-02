@@ -205,41 +205,37 @@ beforehand, and a test set that is opened once. The validated result must agree 
 ---
 
 ### 5. Classical Machine Learning
-*The ESL core — every model with its math and a runnable example.*
-1. Supervised setup: loss, risk, generalization
-2. Linear regression: closed form & gradient ●
-3. Regularization: Ridge, Lasso, Elastic Net (geometry) ●
-4. Logistic regression; sigmoid/softmax; cross-entropy ●
-5. Generalized linear models
-6. k-Nearest Neighbors & curse of dimensionality
-7. Naive Bayes (Gaussian/Multinomial/Bernoulli)
-8. Linear & quadratic discriminant analysis
-9. SVMs & the kernel trick ●
-10. Decision trees: impurity, splits, pruning ●
-11. Bagging & Random Forests ●
-12. Boosting intuition: AdaBoost → gradient boosting ●
-13. **XGBoost / LightGBM / CatBoost** deeply ● (objectives, leaf-wise vs level-wise, categorical handling, key params)
-14. Unsupervised: k-Means, GMM/EM, DBSCAN/HDBSCAN ●
-15. Hierarchical & spectral clustering
-16. Dimensionality reduction: PCA, t-SNE, UMAP ●
+Written in the book style of CLAUDE.md rule 13, one topic per chapter.
+
+*Learning and judging:* 1. Learning from examples · 2. Losses and risk · 3. Model complexity
+*Weighted sums:* 4. Linear regression · 5. Checking a regression · 6. Ridge · 7. Lasso and elastic net · 8. Logistic
+regression · 9. Judging a classifier · 10. More than two classes · 11. Poisson regression · 12. Generalized linear models ·
+13. Splines and additive models
+*Similarity and probability:* 14. Nearest neighbours · 15. Curse of dimensionality · 16. Naive Bayes · 17. Naive Bayes for
+text · 18. LDA · 19. QDA and Fisher's projection
+*Margins and kernels:* 20. Support vector machines · 21. Kernels
+*Trees and ensembles:* 22. Decision trees · 23. Size of a tree · 24. Bagging · 25. Random forests · 26. Feature importance ·
+27. AdaBoost · 28. Gradient boosting · 29. XGBoost · 30. LightGBM and CatBoost · 31. Tuning
+*Groups:* 32. K-means · 33. Number of clusters · 34. Gaussian mixtures and EM · 35. Density clustering · 36. Hierarchical
+clustering · 37. Spectral clustering
+*Fewer dimensions:* 38. Principal components · 39. t-SNE · 40. UMAP
 
 **Under the Trench**
-- *Splines & GAMs* — flexible nonlinearity you can still interpret.
-- *Kernel smoothing / local regression (LOESS)* — fit curves without a model form.
-- *Isotonic & quantile regression* — monotone fits / predict intervals not means.
-- *Gaussian processes (preview)* — full Bayesian regression with uncertainty.
-- *ICA & NMF* — source separation / parts-based factorization.
-- *Manifold methods (Isomap, LLE, spectral embedding)* — nonlinear structure.
-- *Association rules (Apriori/FP-growth)* — market-basket "X→Y" patterns.
-- *One-class SVM & isolation forest* — anomaly detection.
-- *Multi-output / multi-label / ordinal classification* — beyond single-label.
-- *Conformal prediction* — distribution-free prediction sets with coverage guarantees.
+- *Kernel smoothing and LOESS* — fit a small weighted regression around every point; excellent for drawing a trend, too slow for large data.
+- *Isotonic regression* — the best step function that never falls; used for calibrating scores.
+- *Quantile regression* — predicts a quantile instead of the mean by means of an asymmetric absolute loss.
+- *Gaussian processes* — a distribution over functions, defined by a kernel, that gives every prediction its uncertainty.
+- *Independent component analysis (ICA)* — separates mixed signals, such as voices recorded by several microphones, by looking for independent sources.
+- *Isomap and locally linear embedding (LLE)* — older methods that unroll curved surfaces with the help of a network of neighbours.
+- *Association rules (Apriori, FP-growth)* — find products that are often bought together, described by support, confidence and lift.
+- *One-class SVM and isolation forest* — detect anomalies by enclosing the normal data, or by how few random cuts isolate a point.
+- *Multi-label and multi-output learning* — several targets for each example, which may depend on each other.
+- *Ordinal regression* — for classes with an order, such as small, medium and large, by a model of cumulative probabilities.
+- *Conformal prediction* — turns any model into one that gives intervals or sets with a guaranteed coverage, under the sole assumption that the examples are exchangeable.
 
-**Capstone — Boosting + clustering from scratch.** Implement a decision-tree
-regressor and gradient boosting (shrinkage, subsampling, early stopping) and match
-LightGBM within tolerance on a tabular set; then implement k-Means, GMM(EM), and
-PCA from scratch and cluster a dataset with a chosen-k justification. **No sklearn
-estimators for the core algorithms.** *Uses:* ch. 1–16.
+**Capstone — Boosting and clustering from scratch.** A regression tree and gradient boosting (shrinkage, samples, early
+stopping) within 5% of LightGBM's RMSE, then k-means, a Gaussian mixture with EM and PCA on a dataset with a justified number
+of groups. **No ready-made models for the core.** *Uses:* ch. 1–40.
 
 ---
 
