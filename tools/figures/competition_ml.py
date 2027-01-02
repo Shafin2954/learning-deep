@@ -253,6 +253,51 @@ def climbing_steps():
     fig, ax = plt.subplots(figsize=(7.2, 3.6)); x = np.arange(1, 31); ax.plot(x, v, "-o", color=BLUE, ms=4); ax.plot(x, w, "-o", color=ORANGE, ms=4); ax.text(30.6, v[-1], "validation", va="center"); ax.text(30.6, w[-1], "test", va="center"); ax.set_xlim(0, 35.5); ax.set_xticks([1, 5, 10, 15, 20, 25, 30]); ax.set_xlabel("step"); ax.set_ylabel("AUC of the blend"); return fig
 
 
+@figure
+def pseudo_border():
+    from sklearn.linear_model import LogisticRegression as L
+    r = np.random.default_rng(386); mk = lambda n: (lambda y: (np.column_stack([r.normal(1.9 * (2 * y - 1), .8), r.normal(0, 1.6, n)]), y))(r.permutation(np.arange(n) % 2)); X, y = mk(6); U, _ = mk(400); m = L(alpha=1.).fit(X, y); p = m.decision_function(U); k = np.argsort(-abs(p))[:200]; q = np.full(400, 2); q[k] = p[k] > 0; m2 = L(alpha=1.).fit(np.vstack([X, U[k]]), np.r_[y, p[k] > 0]); fig, A = plt.subplots(1, 2, figsize=(8.4, 3.7), sharey=True)
+    def line(ax, m, **k): w, b = m.coef_[0], m.intercept_[0]; v = np.array([-5, 5]); ax.plot(-(b + w[1] * v) / w[0], v, **k)
+    for i, ax in enumerate(A):
+        if i: [ax.scatter(*U[q == c].T, s=10, color=k, alpha=a, lw=0) for c, k, a in ((0, BLUE, .5), (1, ORANGE, .5), (2, MUTED, .28))]
+        else: ax.scatter(*U.T, s=9, color=MUTED, alpha=.28, lw=0)
+        for c, k in ((0, BLUE), (1, ORANGE)): ax.scatter(*X[y == c].T, s=62, color=k, edgecolor="white", lw=1.2, zorder=3)
+        line(ax, m, color=INK, lw=2 if not i else 1.3, ls="-" if not i else "--"); ax.set_xlim(-5, 5); ax.set_ylim(-5, 5)
+    line(A[1], m2, color=INK, lw=2); A[0].set_title("six labels"); A[1].set_title("with labels for the surest half"); A[0].set_ylabel("second feature"); [a.set_xlabel("first feature") for a in A]; return fig
+
+
+@figure
+def f1_threshold():
+    r = np.random.default_rng(0); y = (r.random(400000) < .1).astype(int); p = 1 / (1 + np.exp(-(1.5 * (1.5 * y + r.normal(size=len(y))) + np.log(1 / 9) - 1.125))); t = np.linspace(.005, .9, 180); f = np.array([2 * y[p > c].sum() / ((p > c).sum() + y.sum()) for c in t]); k = f.argmax(); fig, ax = plt.subplots(figsize=(7, 3.6)); ax.plot(t, f, color=BLUE, lw=2.4); h = f[k] / 2; g = np.interp(.5, t, f)
+    ax.plot(h, np.interp(h, t, f), "o", color=ORANGE, ms=9); ax.plot(.5, g, "o", color=INK, ms=7); ax.text(h, f[k] + .03, f"best F1 {f[k]:.2f} at {h:.2f}", ha="center"); ax.text(.52, g + .01, f"{g:.2f} at 0.5"); ax.set_ylim(0, .6); ax.set_xlim(0, .92); ax.set_xlabel("threshold"); ax.set_ylabel("F1 score"); return fig
+
+
+@figure
+def rounds_size():
+    import lightgbm as lgb
+    r = np.random.default_rng(0); tb = lambda n: (lambda X: (X, (r.random(n) < 1 / (1 + np.exp(-(X[:, 0] + X[:, 1] * X[:, 2] + np.sin(2 * X[:, 3]) + .5 * X[:, 4:8].sum(1))))).astype(int)))(r.normal(size=(n, 12))); fig, ax = plt.subplots(figsize=(7.4, 3.6))
+    for n, c in ((2000, BLUE), (8000, ORANGE)):
+        e = []
+        for s in range(5): (X, y), (V, v) = tb(n), tb(10000); m = lgb.LGBMClassifier(n_estimators=700, learning_rate=.05, num_leaves=12, subsample=.7, subsample_freq=1, colsample_bytree=.6, random_state=s, n_jobs=4, verbose=-1).fit(X, y, eval_X=V, eval_y=v, eval_metric="binary_logloss"); e.append(m.evals_result_["valid_0"]["binary_logloss"])
+        e = np.mean(e, 0); k = e.argmin(); x = np.arange(1, 701); ax.plot(x, e, color=c, lw=2.3); ax.plot(x[k], e[k], "o", color=c, ms=9); ax.text(708, e[-1], f"{n:,} rows", va="center")
+    ax.set_xlim(0, 830); ax.set_xticks(range(0, 701, 100)); ax.set_ylim(.49, .64); ax.set_xlabel("boosting rounds"); ax.set_ylabel("log loss on new rows"); return fig
+
+
+@figure
+def submission_check():
+    r = np.random.default_rng(0); s = r.normal(size=600); sg = lambda z: 1 / (1 + np.exp(-1.4 * z)); a = sg(s + .12 * r.normal(size=600)); b = sg(s + .12 * r.normal(size=600)); fig, A = plt.subplots(1, 2, figsize=(7.6, 3.6), sharey=True)
+    for ax, v, t, c in ((A[0], b, "new model", BLUE), (A[1], r.permutation(b), "wrong order of the rows", ORANGE)): ax.scatter(a, v, s=12, color=c, alpha=.6, lw=0); ax.set_title(f"{t}\ncorrelation {np.corrcoef(a, v)[0, 1]:.2f}".replace("-", "−"), fontsize=11); ax.set_xlabel("last good file"); ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    A[0].set_ylabel("new file"); return fig
+
+
+@figure
+def second_file():
+    from scipy.stats import norm
+    r = np.linspace(0, .9999, 400); s = np.sqrt(2 * (1 - r)); fig, ax = plt.subplots(figsize=(7.2, 3.6))
+    for d, c, t, x in ((0, BLUE, "equally good", .42), (.5, ORANGE, "worse by 0.5 σ", .3), (1, AQUA, "worse by 1 σ", .2)): g = s * norm.pdf(d / s) - d * norm.cdf(-d / s); ax.plot(r, g, color=c, lw=2.3); ax.text(x, np.interp(x, r, g) + .025, t)
+    ax.set_xlim(0, 1); ax.set_ylim(0, .62); ax.set_xlabel("correlation of the private scores"); ax.set_ylabel("expected gain in σ"); return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:

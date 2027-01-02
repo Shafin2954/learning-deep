@@ -76,7 +76,7 @@ All of them are live.
 | 15 | Recommender Systems | Specialized | 12 | ✅ Live |
 | 16 | Bayesian & Probabilistic ML | Specialized | 14 | ✅ Live |
 | 17 | Evaluation, Tuning & Interpretability | Applied / Prod | 32 | ✅ Live |
-| 18 | Applied / Competition ML | Applied / Prod | 14 | ✅ Live |
+| 18 | Applied / Competition ML | Applied / Prod | 28 | ✅ Live |
 | 19 | System Design & Architecture | Applied / Prod | 31 | ✅ Live |
 | 20 | MLOps & Productionization | Applied / Prod | 10 | ✅ Live |
 

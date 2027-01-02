@@ -1,0 +1,384 @@
+---
+course: competition-ml
+chapter: 23-pseudo-labels
+title: "Pseudo-Labels"
+order: 23
+---
+
+## The test rows as teachers
+
+A competition has 2,000 labelled photographs and 20,000 without a label. A first model is sure about half of the unlabelled
+ones: 99% cat, 98% dog. If these predictions are treated as labels, there are suddenly 12,000 training rows.
+
+Such invented labels are called **pseudo-labels**. They add no new knowledge about the single rows, since they come from the
+model itself. What they add is the distribution of the unlabelled rows. This chapter explains when this helps, how the labels
+are chosen, and why the validation needs special care.
+
+## What unlabelled rows can tell
+
+Two classes form two clouds of points. With three labelled points in each cloud the border between them is uncertain.
+Thousands of unlabelled points show where the clouds lie and where the gap between them is. A border through the gap is
+plausible, and one through the middle of a cloud is not. This is the **cluster assumption**: points in the same dense region
+have the same label.
+
+Where the assumption fails, pseudo-labels are useless or harmful. If the classes overlap completely along some direction, the
+density of the points says nothing about the border.
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(0)
+def clouds(n, distance, d=20):
+    y = rng.integers(0, 2, n)
+    X = rng.normal(size=(n, d))
+    X[:, 0] += distance * (y - 0.5)
+    return X, y
+
+def one_round(X, y, U, share):
+    """Train, label the surest share of U, and train again."""
+    m = LogisticRegression(alpha=1.0).fit(X, y)
+    p = m.predict_proba(U)[:, 1]
+    order = np.argsort(-np.abs(p - 0.5))
+    sure = order[:int(share * len(U))]
+    Z = np.vstack([X, U[sure]])
+    t = np.r_[y, (p[sure] > 0.5).astype(int)]
+    return m, LogisticRegression(alpha=1.0).fit(Z, t)
+
+print("distance   first model   with pseudo-labels")
+for distance in (1.5, 2.5, 4.0):
+    a = []
+    for _ in range(40):
+        X, y = clouds(30, distance)
+        U, _ = clouds(2000, distance)
+        V, v = clouds(4000, distance)
+        first, second = one_round(X, y, U, 0.5)
+        a.append([first.score(V, v), second.score(V, v)])
+    a = np.mean(a, axis=0)
+    print(f"{distance:>8} {a[0]:>13.3f} {a[1]:>20.3f}")
+```
+
+```output
+distance   first model   with pseudo-labels
+     1.5         0.657                0.658
+     2.5         0.821                0.832
+     4.0         0.952                0.963
+```
+
+![Border of a model before and after pseudo-labels](/figures/competition-ml/pseudo-border.png)
+*Figure 1. Left: six labelled points and the border of the first model, which cuts through both clouds. Right: the surest half of the other points has received labels, and the new border (solid) is steeper and cuts off fewer points. (Simulated data.)*
+
+If the clouds are well separated, about a quarter of the errors disappears. At the distance 1.5 nothing is gained. If the
+clouds overlap strongly, the first model is often wrong, and its errors become training data. The second model repeats them
+with more confidence.
+
+## Hard and soft labels
+
+A **hard label** is the predicted class, 0 or 1. A **soft label** is the predicted probability itself. With soft labels a row
+with 70% counts as 70% positive and 30% negative. For a linear or a boosting model this is done with two weighted copies of
+the row.
+
+Hard labels move the model in the direction of its own opinion and make it more confident than it should be. This tendency of
+a model to believe itself is called **confirmation bias** [1]. Soft labels keep the uncertainty. In this case a model of the
+same kind would, however, learn almost the same function again. They are useful when the labels come from a *better* model
+than the one being trained, for instance from a blend of five models.
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import log_loss, roc_auc_score
+
+def table(n):
+    X = rng.normal(size=(n, 10))
+    z = X[:, :6].sum(axis=1) + 1.2 * X[:, 6] * X[:, 7]
+    p = 1 / (1 + np.exp(-z))
+    return X, (rng.random(n) < p).astype(int)
+
+def boosting():
+    return HistGradientBoostingClassifier(
+        max_iter=80, learning_rate=0.07, max_leaf_nodes=8,
+        random_state=0)
+
+def predict(models, X):
+    return np.mean(
+        [m.predict_proba(X)[:, 1] for m in models], axis=0
+    )
+
+def report(name, p):
+    print(f"{name:<22} AUC {roc_auc_score(v, p):.4f}"
+          f"  log loss {log_loss(v, p):.4f}")
+
+X, y = table(600)
+U, hidden = table(6000)
+V, v = table(20000)
+single = boosting().fit(X, y)
+linear = LogisticRegression().fit(X, y)
+report("boosting", predict([single], V))
+report("blend with linear", predict([single, linear], V))
+teachers = {"itself": [single], "the blend": [single, linear]}
+for name, models in teachers.items():
+    q = predict(models, U)
+    hard = boosting().fit(np.vstack([X, U]), np.r_[y, q > 0.5])
+    report(f"hard, from {name}", predict([hard], V))
+    ones, zeros = np.ones(len(U)), np.zeros(len(U))
+    soft = boosting().fit(
+        np.vstack([X, U, U]),
+        np.r_[y, ones, zeros],
+        sample_weight=np.r_[np.ones(len(X)), q, 1 - q],
+    )
+    report(f"soft, from {name}", predict([soft], V))
+```
+
+```output
+boosting               AUC 0.8322  log loss 0.5075
+blend with linear      AUC 0.8514  log loss 0.4789
+hard, from itself      AUC 0.8210  log loss 0.5440
+soft, from itself      AUC 0.8211  log loss 0.5222
+hard, from the blend   AUC 0.8328  log loss 0.5185
+soft, from the blend   AUC 0.8348  log loss 0.5076
+```
+
+The labels of the model itself do harm here, and hard ones spoil the probabilities. With the soft labels of the blend the
+boosting model orders the rows a little better than before, and its log loss stays the same. It does not reach the blend
+itself, so that the gain counts mainly when a single fast model must replace a slow ensemble.
+
+## The choice of the rows
+
+Usually only rows with a confident prediction are used. The limit is a compromise. With a high limit the labels are right,
+but the rows are the easy ones far from the border, and they teach little. With a low limit more rows come in, together with
+more errors.
+
+The labels should have the same class shares as the training data. If a model prefers one class, a common limit on the
+probability chooses mostly this class, and the next model prefers it even more. Therefore the surest rows of each class are
+taken in proportion to its share.
+
+A lower weight for pseudo-labelled rows, for instance 0.3, is a further protection. The true labels then keep their influence
+although they are fewer.
+
+## The validation
+
+The most important trap concerns the score. The correct order in each fold is as follows. The first model is trained on the
+training part. It labels the unlabelled rows. The second model is trained on the training part and the pseudo-labels, and it
+is evaluated on the validation part. The validation rows have no influence on the pseudo-labels.
+
+It is tempting to compute the pseudo-labels once, with the model from all five folds or with the best submission. These
+labels contain information about all training rows, including those of the validation fold. The next program measures the
+effect.
+
+```python
+from sklearn.model_selection import KFold
+
+def table(n):
+    X = rng.normal(size=(n, 10))
+    z = 1.2 * X[:, 0] + X[:, 1] * X[:, 2] + np.sin(2 * X[:, 3])
+    p = 1 / (1 + np.exp(-1.5 * z))
+    return X, (rng.random(n) < p).astype(int)
+
+def cv_score(how, X, y, U):
+    cv = KFold(5, shuffle=True, random_state=0)
+    oof = np.zeros(len(y))
+    strong = lambda: HistGradientBoostingClassifier(
+        max_iter=150, max_leaf_nodes=15, random_state=0)
+    everything = strong().fit(X, y).predict_proba(U)[:, 1]
+    for a, b in cv.split(X):
+        if how == "none":
+            m = strong().fit(X[a], y[a])
+        else:
+            q = everything if how == "once" else strong().fit(
+                X[a], y[a]).predict_proba(U)[:, 1]
+            m = strong().fit(np.vstack([X[a], U]),
+                             np.r_[y[a], q > 0.5])
+        oof[b] = m.predict_proba(X[b])[:, 1]
+    return roc_auc_score(y, oof)
+
+rows = []
+for s in range(4):
+    X, y = table(500)
+    U, _ = table(4000)
+    V, v = table(8000)
+    row = [
+        cv_score(h, X, y, U)
+        for h in ("none", "in folds", "once")
+    ]
+    m = HistGradientBoostingClassifier(
+        max_iter=150, max_leaf_nodes=15, random_state=0
+    )
+    q = m.fit(X, y).predict_proba(U)[:, 1]
+    row.append(roc_auc_score(v, m.predict_proba(V)[:, 1]))
+    m.fit(np.vstack([X, U]), np.r_[y, q > 0.5])
+    row.append(roc_auc_score(v, m.predict_proba(V)[:, 1]))
+    rows.append(row)
+r = np.mean(rows, axis=0)
+print(
+    f"validation without        {r[0]:.3f}   new rows "
+    f"{r[3]:.3f}"
+)
+print(
+    f"validation in folds       {r[1]:.3f}   new rows "
+    f"{r[4]:.3f}"
+)
+print(f"validation, labelled once {r[2]:.3f}")
+```
+
+```output
+validation without        0.802   new rows 0.823
+validation in folds       0.808   new rows 0.831
+validation, labelled once 0.939
+```
+
+The pseudo-labels that were computed once raise the validation strongly, although the gain on new rows is less than 0.01. The
+information about the validation rows travels through the unlabelled rows: the first model has learned the validation rows by
+heart, labels their neighbours in the same way, and the second model finds these neighbours.
+
+## Several rounds
+
+The procedure can be repeated. The second model labels the rows again, a third is trained, and so on. Each round brings less,
+and errors become fixed. Two rounds are usual, and more than three rarely pay. Between the rounds the labels are computed
+anew for all unlabelled rows, so that earlier errors can disappear.
+
+In large image and text competitions pseudo-labels from ensembles are a standard step, because there the unlabelled data are
+many, the classes are well separated, and the networks profit from more rows. For tables with strong noise the gain is mostly
+small. In each case the honest validation decides.
+
+## What is allowed?
+
+The use of the test rows for the training is usually allowed in a competition and should be checked in the rules. If the test
+file remains hidden until the end, as in code competitions, pseudo-labels have to be computed within the submitted program.
+
+In an application the unlabelled data of yesterday can be used in the same way. But one should remember that the model then
+learns from its own decisions. Errors that nobody corrects grow stronger over time.
+
+**Example 1.** In a competition on bird voices 3,000 recordings have labels and 40,000 do not. Ten networks are averaged and
+label the 40,000 recordings with soft labels. A new network, trained on all recordings, is as good as the average of the ten.
+Ten new networks together improve the score from 0.83 to 0.86. In the same month the team tries the method in a competition
+on credit data and gains 0.0002.
+
+## Summary
+
+Pseudo-labels use the distribution of unlabelled rows. They help if the classes form separated regions, and they repeat the
+errors of the first model if not. Labels from a better teacher, such as a blend, are more useful than those of the model
+itself, and soft labels keep the uncertainty.
+
+In the validation the pseudo-labels are computed anew in each fold. Labels from a model that has seen the validation rows
+make the score worthless.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(1)
+def make(n):
+    y = rng.integers(0, 2, n)
+    X = rng.normal(size=(n, 20))
+    X[:, 0] += 4.0 * (y - 0.5)
+    return X, y
+X, y = make(20)
+U, hidden = make(3000)
+V, v = make(5000)
+Z, t = X, y
+for k in range(5):
+    m = LogisticRegression(alpha=1.0).fit(Z, t)
+    p = m.predict_proba(U)[:, 1]
+    sure = np.abs(p - 0.5) > 0.4
+    right = np.mean((p[sure] > 0.5) == hidden[sure])
+    print(
+        f"round {k}: accuracy {m.score(V, v):.3f}, sure "
+        f"{sure.mean():.0%}, of these right {right:.1%}"
+    )
+    Z = np.vstack([X, U[sure]])
+    t = np.r_[y, p[sure] > 0.5]
+```
+
+```output
+round 0: accuracy 0.944, sure 61%, of these right 99.8%
+round 1: accuracy 0.959, sure 88%, of these right 99.2%
+round 2: accuracy 0.968, sure 94%, of these right 98.9%
+round 3: accuracy 0.971, sure 95%, of these right 98.8%
+round 4: accuracy 0.971, sure 96%, of these right 98.7%
+```
+
+Reduce the distance from 4.0 to 1.5. What happens to the share of sure rows and to the accuracy?
+
+## Exercise
+
+### 1. The share of classes
+
+A model has 10% positives in the training data. Among the rows with a confidence above 0.95 there are 4,000 negatives and 20
+positives. What is the danger, and how do you choose the rows?
+
+<details>
+<summary>Solution</summary>
+
+The new training data would have only 0.5% positives among the added rows, and the next model would predict even fewer. One
+takes the surest rows of each class in the proportion 1 to 9, for instance the 200 surest positives and 1,800 negatives, and
+checks the confidence of the positives.
+</details>
+
+### 2. Soft labels by weights
+
+A row has the soft label 0.7. With which two weighted rows is it represented, and what is its contribution to the log loss
+for the prediction $p$?
+
+<details>
+<summary>Solution</summary>
+
+One copy with the label 1 and the weight 0.7, one with the label 0 and the weight 0.3. The contribution is
+$-0.7 \log p - 0.3 \log(1 - p)$, which is smallest at $p = 0.7$.
+</details>
+
+### 3. Shares per class
+
+Write a function that returns the indices of the surest rows with the class shares of the training data.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def choose(p, rate, total):
+    """Surest rows: `rate` positives, the rest negatives."""
+    k = round(rate * total)
+    order = np.argsort(-p)
+    rows = np.r_[order[:k], order[len(p) - (total - k):]]
+    labels = np.r_[np.ones(k), np.zeros(total - k)].astype(int)
+    return rows, labels
+
+rng = np.random.default_rng(0)
+p = rng.beta(0.5, 3, 5000)
+rows, labels = choose(p, 0.1, 1000)
+print("positives:", labels.sum(), " lowest probability",
+      round(float(p[rows[labels == 1]].min()), 2))
+print("negatives:", (labels == 0).sum(), " highest probability",
+      round(float(p[rows[labels == 0]].max()), 3))
+```
+
+```output
+positives: 100  lowest probability 0.62
+negatives: 900  highest probability 0.01
+```
+
+</details>
+
+### 4. A hidden path
+
+A participant computes the pseudo-labels from the best public submission of another team. The own validation rises from 0.81
+to 0.90. Give two explanations.
+
+<details>
+<summary>Solution</summary>
+
+The submission comes from a model that was trained on all training rows, so it contains information about each validation
+row. Or it was adapted to the public leaderboard, and the labels repeat this adaptation. In both cases the validation no
+longer measures the own model.
+</details>
+
+## References
+
+1. E. Arazo and others, "Pseudo-labeling and confirmation bias in deep semi-supervised learning" (2019),
+   [arXiv:1908.02983](https://arxiv.org/abs/1908.02983). Why models believe themselves, and remedies. Free.
+2. M. N. Rizve and others, "In defense of pseudo-labeling: an uncertainty-aware pseudo-label selection framework" (2021),
+   [arXiv:2101.06329](https://arxiv.org/abs/2101.06329). Better choice of the rows. Free.
+3. S. Laine and T. Aila, "Temporal ensembling for semi-supervised learning" (2016),
+   [arXiv:1610.02242](https://arxiv.org/abs/1610.02242). Labels from an average of earlier models. Free.

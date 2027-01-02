@@ -1,90 +1,90 @@
 # Applied / Competition ML
 
-Course 18 of 20. The Kaggle toolkit, made systematic. Not a bag of tricks — a sequence of
-decisions with a measurement attached to each: what the metric rewards, whether your validation
-resembles the test set, which feature blocks pay, how to encode a high-cardinality column without
-memorising the labels, how to combine models without fooling yourself, and how to ship a file that
-is what you think it is.
+This course treats the work on a table of data under the conditions of a competition: a fixed metric, hidden test rows, a
+public leaderboard and a deadline. A competition is a good school, because every decision receives an answer. The methods are
+those of applied work in general. A validation must resemble the later use, features must be measured one block at a time,
+several models are better than one, and the last step from the model to the file needs the same care as the first.
 
-**In plain words:** a competition is a contest to predict a hidden answer key, and this course
-teaches you to win it honestly instead of by luck. Chapters 1–3 are about reading the contest
-before you play: what the score rewards, where the answers might leak, how to build a practice
-exam (your CV) shaped like the real one, and how to get a first score within the hour. Chapters
-4–6 turn raw columns into useful ones — group summaries, safe target encoding, and detective work
-on columns with no names. Chapters 7–11 combine many models into one better prediction, and show
-how to measure how much each combining trick flatters itself; pseudo-labeling and train/test drift
-checks sit in the same stretch. Chapters 12–13 cover the last mile: seeds, a submission validator
-that catches misaligned files, and a solution report generated from your own records, followed by
-the capstone in chapter 14.
+Each chapter treats one topic with short programs and simulated data, since only then the right answer is known. No account
+on a platform is needed. Every chapter ends with a summary, exercises with solutions, and annotated references, most of them
+free.
+
+The course assumes the boosting models of Classical Machine Learning, the encodings and leaks of Data Wrangling & EDA, and
+the measures and validation schemes of Evaluation, Tuning & Interpretability.
+
+---
 
 ## Chapters
 
-1. Reading a competition: metric, leak risk, CV design
-2. Building a CV that matches the leaderboard
-3. EDA to fast baselines
-4. Feature engineering patterns that pay off
-5. Target encoding without leakage
-6. Handling magic and anonymized features
-7. Ensembling: blending versus stacking
-8. Rank blending and weighted blends
-9. Pseudo-labeling done safely
-10. Adversarial validation: train and test drift
-11. Hill-climbing the ensemble
-12. Reproducibility, seeds, and submission hygiene
-13. Writing the solution report (+ Under the Trench)
-14. Capstone: a full competition, end to end
+**Part 1: Reading the task**
 
-## What each chapter builds
+1. How a competition works
+2. Understanding the measure
+3. Searching for leaks in the files
+4. How exact is the leaderboard?
 
-| Chapter | You build |
-|---|---|
-| 1 | a metric-family classifier, a four-family leak audit, and an automatic CV recommendation |
-| 2 | the Hanley-McNeil AUC standard error, a CV-versus-LB diagnostic, and an inverse-variance selection rule |
-| 3 | a decision-oriented data profile, a four-rung baseline ladder, and a generated first-hour memo |
-| 4 | group aggregations, deviations, frequency encoding, causal lags, and a greedy block selector |
-| 5 | naive, leave-one-out, out-of-fold and smoothed encoders, plus a leak-proof sklearn transformer |
-| 6 | a column-kind classifier, exact-relationship finder, and a hidden-entity-key search |
-| 7 | an out-of-fold prediction matrix, weighted blends, and stacking with the in-fold leak demonstrated |
-| 8 | four blend spaces, four weight fitters, and shrinkage toward uniform |
-| 9 | fold-safe pseudo-labeling with soft labels and a decision rule that says no |
-| 10 | an adversarial classifier, per-feature drift, density-ratio weights, and a test-like validation set |
-| 11 | Caruana greedy ensemble selection, bagged, with honest cross-validated scoring |
-| 12 | seed-noise measurement, seed averaging, a submission validator, and a prediction-hash manifest |
-| 13 | a report generator, a claims linter, and an ablation consistency check |
+**Part 2: Validation**
 
-## How to study this course
+5. A validation that imitates the test
+6. Validation against leaderboard
+7. Seeds, folds, and small improvements
+8. Can a model tell the files apart?
+9. Weights for a different test population
 
-Every chapter runs, and several of them end with a result that contradicts what competition
-folklore says. Rank averaging does not rescue a weak member. Pseudo-labeling loses you score
-unless labels are genuinely scarce. Hill climbing barely overfits. Importance weighting usually
-costs more variance than it removes bias. In every case the demonstration is in the output above
-the prose — read the numbers first and try to predict the explanation.
+**Part 3: Features**
 
-Three habits the course is built around:
+10. The first baselines
+11. Statistics of groups
+12. Counts and combined categories
+13. Features from the past
+14. Target encoding in practice
+15. Columns without names
+16. Finding hidden persons and objects
+17. Selecting features
 
-- **Measure the noise before you believe the gain.** Fold-seed spread, model-seed spread,
-  leaderboard resolution: all three are computable, and a change smaller than any of them is not a
-  change.
-- **Anything fitted on labels is refitted inside the fold.** Encoders, selectors, pseudo-labels,
-  blend weights, thresholds. This one rule prevents most competition disasters.
-- **The last mile is data handling, not modelling.** Merge on the key, validate the file, hash the
-  predictions, write the report.
+**Part 4: Combining models**
 
-## Prerequisites
+18. Why averages of models are better
+19. Weights for a blend
+20. Averaging ranks and logits
+21. Stacking
+22. Hill climbing over many models
 
-Comfortable Python and scikit-learn. The course leans on Evaluation, Tuning & Interpretability
-(course 17) for metrics, cross-validation pitfalls and honest comparison — chapters 2, 5, 8 and 12
-of that course are the direct prerequisites — but every technique used here is re-derived rather
-than assumed.
+**Part 5: The last days**
 
-## Environment note
+23. Pseudo-labels
+24. From prediction to submission value
+25. The final training
+26. Submission files and reproducible runs
+27. The final choice and the report (ends with an "Under the Trench" section on rarer topics)
 
-Everything runs on NumPy, pandas, scikit-learn and SciPy, all in `environment/requirements.txt`.
-Model banks in the ensembling chapters are simulated where a real one would only add training
-time; the algorithms are the real ones.
+**Capstone**
 
-## Reference
+28. A complete competition
 
-Caruana et al. (2004) for greedy ensemble selection; Micci-Barreca (2001) for target-encoding
-smoothing; the Kaggle competition write-ups of the IEEE-CIS Fraud and Santander Customer
-Transaction competitions for the anonymised-feature techniques in chapter 6.
+---
+
+## Study notes
+
+- **The shortest useful path** is 1, 2, 5, 6, 7, 10, 11, 14, 18, 19, 24 and 26.
+- Chapters 4 to 7 belong together. They answer the question which improvements are real.
+- Chapter 11 has the best ratio of use to effort among the features, and Chapter 24 among the last steps.
+- Chapters 15 and 16 are needed for data whose columns have no names. They can be read later.
+- Chapter 18 explains why the methods of Chapters 19 to 22 work, and should be read before them.
+- The best practice is a finished competition. Submissions are still scored there, and the private ranking is known.
+
+## Environment
+
+`numpy`, `pandas`, `scipy`, `scikit-learn` and `lightgbm`. All data are simulated or come with scikit-learn, so nothing has
+to be downloaded. `docker compose up` starts the kernel on port 8000. Most examples finish within seconds, and the longest, in
+Chapters 7 and 23, take about twenty seconds.
+
+## Reference anchors
+
+Each chapter lists its own references. The following sources accompany the whole course.
+
+- Kaggle, [Competitions documentation](https://www.kaggle.com/docs/competitions). The rules and formats. Free.
+- M. Kuhn and K. Johnson, [*Feature Engineering and Selection*](https://feat.engineering/). Free online.
+- scikit-learn, [Model selection and evaluation](https://scikit-learn.org/stable/model_selection.html). Free.
+- N. Erickson and others, [AutoGluon-Tabular](https://arxiv.org/abs/2003.06505). A strong automatic baseline and its design.
+  Free.

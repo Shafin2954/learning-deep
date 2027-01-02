@@ -1,0 +1,419 @@
+---
+course: competition-ml
+chapter: 26-submission-files
+title: "Submission Files and Reproducible Runs"
+order: 26
+---
+
+## The best model in the wrong order
+
+A team trains for two months. The last program sorts the test rows by customer, in order to compute the features from the
+past. The predictions are written into the submission in this new order, beside the numbers of the original file. Every
+prediction belongs to the wrong row. The score is that of guessing.
+
+The way from the model to the file is short, and it is the place of the most expensive errors. This chapter builds a small
+program that tests each submission, and it shows what is needed to produce the same file again.
+
+## Joining by key
+
+The predictions must never be written by position. Each prediction carries the identifier of its row, and the submission is
+filled by a join on this identifier.
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.metrics import roc_auc_score
+
+rng = np.random.default_rng(0)
+n = 1000
+test = pd.DataFrame({
+    "id": rng.permutation(np.arange(50_000, 50_000 + n)),
+    "customer": rng.integers(0, 200, n),
+    "x": rng.normal(size=n),
+})
+truth = (test.x + rng.normal(size=n) > 0).astype(int)
+sample = pd.DataFrame({"id": test.id, "target": 0.5})
+
+work = test.sort_values("customer")              # new order
+pred = 1 / (1 + np.exp(-1.5 * work.x.to_numpy()))
+
+wrong = sample.assign(target=pred)               # by position
+by_id = pd.Series(pred, index=work.id.to_numpy())
+right = sample.assign(target=sample.id.map(by_id))
+print(
+    f"by position: AUC {roc_auc_score(truth, wrong.target):.3f}"
+)
+print(
+    f"by key:      AUC {roc_auc_score(truth, right.target):.3f}"
+)
+print("same columns, same mean:",
+      round(float(wrong.target.mean()), 3),
+      round(float(right.target.mean()), 3))
+```
+
+```output
+by position: AUC 0.521
+by key:      AUC 0.849
+same columns, same mean: 0.496 0.496
+```
+
+The wrong file looks perfect. It has the right columns, the right number of rows, and a plausible distribution. Only a
+comparison with another source shows the error.
+
+## A program that tests the file
+
+The sample submission of the organizers serves as the template. The test program compares the new file with it and with the
+last good submission.
+
+```python
+def check(sub, sample, key="id", low=0.0, high=1.0, last=None):
+    """Return a list of problems; an empty list means success."""
+    problems = []
+    if list(sub.columns) != list(sample.columns):
+        problems.append(f"columns {list(sub.columns)}")
+        return problems
+    if len(sub) != len(sample):
+        problems.append(
+            f"{len(sub)} rows instead of {len(sample)}"
+        )
+    if sub[key].duplicated().any():
+        problems.append("repeated identifiers")
+    if set(sub[key]) != set(sample[key]):
+        problems.append("other identifiers")
+    elif not (
+        sub[key].to_numpy() == sample[key].to_numpy()
+    ).all():
+        problems.append("another order of the rows")
+    values = sub.drop(columns=key)
+    if values.isna().any().any():
+        problems.append(
+            f"{int(values.isna().sum().sum())} missing"
+        )
+    elif not np.isfinite(values.to_numpy()).all():
+        problems.append("infinite values")
+    if ((values < low) | (values > high)).any().any():
+        problems.append("values outside of the range")
+    if (values.nunique() == 1).any():
+        problems.append("a constant column")
+    if last is not None and not problems:
+        a = values.iloc[:, 0].rank()
+        b = last.drop(columns=key).iloc[:, 0].rank()
+        r = np.corrcoef(a, b)[0, 1]
+        if r < 0.9:
+            problems.append(
+                f"correlation with the last file {r:.2f}"
+            )
+    return problems
+
+broken = {
+    "good file": right,
+    "one row missing": right.iloc[1:],
+    "sorted by id": right.sort_values("id"),
+    "a gap": right.assign(
+        target=right.target.where(right.id > 50_005)
+    ),
+    "logits": right.assign(
+        target=np.log(right.target / (1 - right.target))
+    ),
+    "by position": wrong,
+}
+for name, sub in broken.items():
+    print(f"{name:<16} {check(sub, sample, last=right)}")
+```
+
+```output
+good file        []
+one row missing  ['999 rows instead of 1000', 'other identifiers']
+sorted by id     ['another order of the rows']
+a gap            ['6 missing']
+logits           ['values outside of the range']
+by position      ['correlation with the last file 0.01']
+```
+
+The last case is found only by the comparison with an earlier file. The rank correlation between two honest submissions of
+the same team is almost always above 0.95. A low value is either a great discovery or an error, and the second is far more
+frequent.
+
+![Predictions of a new file against the last good file](/figures/competition-ml/submission-check.png)
+*Figure 1. Each point is a test row. Left: a new model that agrees with the last submission. Right: a file with a wrong order. Both files have the same distribution of values. (Simulated data.)*
+
+## The file itself
+
+After the values have been tested, the file is written, read again and tested once more. Some errors arise only at the
+writing: an additional index column, a comma as the decimal sign, or identifiers that become decimal numbers. Large numbers
+lose digits if they are stored as floating-point numbers.
+
+```python
+import io
+
+big = pd.DataFrame({"id": [9007199254740993, 9007199254740995],
+                    "target": [0.123456789, 0.5]})
+text = big.to_csv(index=False, float_format="%.6f")
+print(text.strip())
+back = pd.read_csv(io.StringIO(text))
+print("identifiers unchanged:", (back.id == big.id).all())
+as_float = big.id.astype(float).astype("int64")
+print("after decimals:", as_float.tolist())
+with_index = pd.read_csv(io.StringIO(big.to_csv()))
+print("with the index:", list(with_index.columns))
+```
+
+```output
+id,target
+9007199254740993,0.123457
+9007199254740995,0.500000
+identifiers unchanged: True
+after decimals: [9007199254740992, 9007199254740996]
+with the index: ['Unnamed: 0', 'id', 'target']
+```
+
+Identifiers are therefore read as integers or as texts. Missing values in an integer column turn it into decimal numbers in
+pandas, if no special type is used, and this is how the detour happens unnoticed.
+
+Six digits are sufficient for nearly every metric. With fewer digits equal values arise, and the AUC changes.
+
+## The same result again
+
+Three weeks after the end the winners must show that their program produces the submitted file. And during the competition
+itself it is useful if an improvement of 0.0003 does not come from a different random number. A run is **reproducible** if
+the same program with the same data gives the same file.
+
+Four sources of differences must be closed.
+
+*Random numbers.* Each model, each division into folds and each sampling receives a fixed seed. It is best to create one
+generator and hand it on, instead of a global seed that depends on the order of the calls.
+
+*The order of the rows.* Files from a folder, groups and sets do not always come in the same order. Sorting by a key removes
+the dependence.
+
+*Parallel computation.* Sums of floating-point numbers depend on the order of the additions. With several threads the last
+digits change, and a tree can choose another split.
+
+*Versions.* A new version of a library can change defaults.
+
+```python
+values = rng.normal(size=100_000) * 10.0 ** rng.integers(
+    -8, 8, 100_000
+)
+a, b = values.sum(), values[::-1].sum()
+loop = 0.0
+for v in values:
+    loop += v
+print("same numbers, other order:", a == b, a == loop)
+print(f"relative difference: {abs(a - loop) / abs(a):.0e}")
+
+import lightgbm as lgb
+X = rng.normal(size=(5000, 10))
+y = X[:, 0] * X[:, 1] + rng.normal(size=5000)
+
+def run(seed):
+    m = lgb.LGBMRegressor(
+        n_estimators=50,
+        subsample=0.7,
+        subsample_freq=1,
+        random_state=seed,
+        deterministic=True,
+        force_row_wise=True,
+        n_jobs=2,
+        verbose=-1,
+    )
+    return m.fit(X, y).predict(X)
+
+print("same seed, same result:", (run(1) == run(1)).all())
+print(
+    "other seed:",
+    round(float(np.corrcoef(run(1), run(2))[0, 1]), 4),
+)
+```
+
+```output
+same numbers, other order: False False
+relative difference: 2e-15
+same seed, same result: True
+other seed: 0.9793
+```
+
+For neural networks on graphics cards complete equality is sometimes impossible or slow. Then the scatter between two runs
+with the same seed is measured and stated.
+
+## The record of a run
+
+Each submission belongs to a record: the time, the version of the program in Git, the settings, the seeds, the versions of
+the libraries, the validation score and a fingerprint of the file. The **fingerprint** is a short number computed from the
+content, for example with the function SHA-256. Two equal files have the same fingerprint, and the smallest change alters it
+completely.
+
+```python
+import hashlib
+
+def record(sub, settings, score):
+    text = sub.to_csv(index=False, float_format="%.6f")
+    return {
+        "file": hashlib.sha256(text.encode()).hexdigest()[:12],
+        "rows": len(sub),
+        "settings": settings,
+        "validation": round(score, 5),
+    }
+
+settings = {
+    "model": "lightgbm",
+    "rounds": 500,
+    "seeds": [0, 1, 2],
+}
+entry = record(right, settings, 0.84213)
+for name, value in entry.items():
+    print(f"{name:<11}", value)
+changed = right.assign(target=right.target.round(3))
+print(
+    "after rounding:",
+    record(changed, settings, 0.84213)["file"],
+)
+```
+
+```output
+file        884e784451dd
+rows        1000
+settings    {'model': 'lightgbm', 'rounds': 500, 'seeds': [0, 1, 2]}
+validation  0.84213
+after rounding: 75eb7ef20a9c
+```
+
+The records are appended to a file with one line per run. In the last days, when several people submit in haste, this file
+answers the question which submission came from which program. Evaluation, Tuning & Interpretability, Chapter 31, describes
+the tools for larger projects.
+
+## Code competitions
+
+In many competitions a program is submitted instead of a file. It runs on the computer of the organizers with hidden test
+data, without the internet, and with limits on time and memory. Further tests become necessary. Does the program work if the
+hidden file has more rows, new categories, or gaps in columns that were complete? Is the time sufficient for ten times the
+rows? Are all models and packages stored locally?
+
+A good test is a run on a part of the training file that has been given the format of the test file, with an additional row
+full of gaps and with an unknown category.
+
+**Example 1.** In a code competition the program works with the public test file of 1,000 rows. The hidden file has 400,000
+rows, and a loop over the rows takes eleven hours. The limit is nine. The submission fails without a score. A test with
+100,000 copied rows would have shown this in an evening.
+
+## Summary
+
+Predictions are joined to the submission by their identifier. A program compares each file with the sample of the organizers
+and with the last good submission, and it reads the written file once more.
+
+A run is reproducible if the seeds, the order of the rows, the parallel computation and the versions are fixed. A record with
+the settings and a fingerprint connects every submission with its program.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from scipy.stats import spearmanr
+
+rng = np.random.default_rng(0)
+n = 2000
+signal = rng.normal(size=n)
+old = signal + 0.3 * rng.normal(size=n)
+files = {
+    "better model": signal + 0.25 * rng.normal(size=n),
+    "sign reversed": -old,
+    "shifted by one row": np.roll(old, 1),
+    "last 10% shuffled": np.r_[
+        old[:1800], rng.permutation(old[1800:])
+    ],
+}
+for name, new in files.items():
+    r = spearmanr(old, new).statistic
+    print(
+        f"{name:<20} rank correlation with the old file "
+        f"{r:>6.3f}"
+    )
+```
+
+```output
+better model         rank correlation with the old file  0.922
+sign reversed        rank correlation with the old file -1.000
+shifted by one row   rank correlation with the old file -0.005
+last 10% shuffled    rank correlation with the old file  0.900
+```
+
+Which of the errors would pass a limit of 0.85? Invent a test that finds it. (Compute the correlation in ten sections of the
+file.)
+
+## Exercise
+
+### 1. Find the error
+
+A submission has 10,000 rows as required, no gaps, and values between 0 and 1. The score is 0.50 instead of 0.84. Name three
+possible causes.
+
+<details>
+<summary>Solution</summary>
+
+The rows are in the wrong order, the features of the test rows were joined wrongly (for example by position), or the
+encodings of the categories differ between training and test.
+</details>
+
+### 2. Seeds
+
+A program sets `np.random.seed(0)` at the beginning. Then a colleague inserts a plot with random points before the training.
+Why does the result change, and how is this avoided?
+
+<details>
+<summary>Solution</summary>
+
+The plot uses numbers from the global generator, so that all later random numbers are others. Each step should receive its
+own generator or its own seed.
+</details>
+
+### 3. Independent generators
+
+Create from a single number independent generators for the folds, the sampling and the model, such that a new step does not
+change the others.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import zlib
+import numpy as np
+
+def generator(name, seed=2026):
+    """The stream depends on the name and not on the order of calls."""
+    return np.random.default_rng(
+        [seed, zlib.crc32(name.encode())]
+    )
+
+print("folds   ", generator("folds").integers(0, 100, 5))
+print("sampling", generator("sampling").integers(0, 100, 5))
+print("folds   ", generator("folds").integers(0, 100, 5))
+```
+
+```output
+folds    [84 56 34 96 69]
+sampling [ 8 57 74 28 99]
+folds    [84 56 34 96 69]
+```
+
+The function `hash` of Python would be unsuitable, because it gives other values for texts in each new process.
+</details>
+
+### 4. Time limit
+
+A program needs 40 seconds for 1,000 rows, 6 of which are spent on loading the models. The hidden file has 250,000 rows, and
+the limit is nine hours. Is the program fast enough?
+
+<details>
+<summary>Solution</summary>
+
+34 seconds per 1,000 rows give $250 \cdot 34 = 8500$ seconds, about 2.4 hours, if the time grows in proportion to the rows.
+This must be tested with a larger file, because sorting, joins and the memory can grow faster.
+</details>
+
+## References
+
+1. Kaggle, [Competitions documentation](https://www.kaggle.com/docs/competitions). Files, code competitions and limits. Free.
+2. NumPy, [Parallel random number generation](https://numpy.org/doc/stable/reference/random/parallel.html). Independent
+   streams from one seed. Free.
+3. LightGBM, [Parameters](https://lightgbm.readthedocs.io/en/stable/Parameters.html). The options `deterministic` and
+   `force_row_wise`. Free.

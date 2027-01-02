@@ -111,9 +111,9 @@ const HOME_COURSES: Record<string, { tagline: string; chapters: number; badge: s
     badge: 'Ch 1 – 32',
   },
   'competition-ml': {
-    tagline: '13 chapters: metric and leak audits, CV that matches the leaderboard, feature blocks, target encoding, anonymized-column archaeology, blending, stacking, hill climbing, pseudo-labeling, adversarial validation, and submission hygiene.',
-    chapters: 14,
-    badge: 'Ch 1 – 14',
+    tagline: '27 short chapters: metrics and leaks, validation against the leaderboard, adversarial validation, group features, target encoding, anonymous columns, blending, stacking, hill climbing, pseudo-labels, thresholds, and submission files.',
+    chapters: 28,
+    badge: 'Ch 1 – 28',
   },
   'system-design': {
     tagline: '30 chapters: consistent hashing, caching, Bloom filters, storage engines, replication, sharding, transactions, CAP, Raft, rate limiting, resilience, ML systems, and six case studies.',

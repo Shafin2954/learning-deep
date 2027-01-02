@@ -1,0 +1,385 @@
+---
+course: competition-ml
+chapter: 25-final-training
+title: "The Final Training"
+order: 25
+---
+
+## Four fifths or everything?
+
+The cross-validation has chosen the features and the settings. Five models exist, and each of them was trained on 80% of the
+rows. Should the mean of these five models predict the test file, or is a new model trained on all rows?
+
+Both ways have an advantage. A model on all rows has 25% more data than each of the five. The mean of five models is
+smoother. Besides, the five models have been measured, and the model on all rows has not. This chapter compares the
+possibilities, and it treats two details that are often done wrong: the number of boosting rounds, and the averaging over
+seeds and over versions of the test rows.
+
+## A comparison
+
+```python
+import numpy as np
+import lightgbm as lgb
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import KFold
+
+rng = np.random.default_rng(0)
+def table(n):
+    X = rng.normal(size=(n, 12))
+    z = (X[:, 0] + X[:, 1] * X[:, 2] + np.sin(2 * X[:, 3])
+         + 0.5 * X[:, 4:8].sum(axis=1))
+    return X, (rng.random(n) < 1 / (1 + np.exp(-z))).astype(int)
+
+def booster(rounds=150, seed=0):
+    return lgb.LGBMClassifier(
+        n_estimators=rounds, learning_rate=0.05, num_leaves=12,
+        subsample=0.7, subsample_freq=1, colsample_bytree=0.6,
+        random_state=seed, n_jobs=2, verbose=-1)
+
+def proba(models, X):
+    return np.mean(
+        [m.predict_proba(X)[:, 1] for m in models], axis=0
+    )
+
+rows = []
+for rep in range(6):
+    X, y = table(2500)
+    V, v = table(20000)
+    cv = KFold(5, shuffle=True, random_state=rep)
+    folds = [booster().fit(X[a], y[a]) for a, _ in cv.split(X)]
+    full = [booster(seed=s).fit(X, y) for s in range(5)]
+    sets = [folds[:1], folds, full[:1], full]
+    rows.append([roc_auc_score(v, proba(m, V)) for m in sets])
+names = ["one fold model (80%)", "mean of five fold models",
+         "one model on all rows", "five seeds on all rows"]
+for name, a in zip(names, np.mean(rows, axis=0)):
+    print(f"{name:<25} AUC {a:.4f}")
+```
+
+```output
+one fold model (80%)      AUC 0.7951
+mean of five fold models  AUC 0.8013
+one model on all rows     AUC 0.7957
+five seeds on all rows    AUC 0.8026
+```
+
+The mean of the five fold models is better than a single model on all rows. Five models with different seeds on all rows are
+best. They combine both advantages. The differences are small compared with those from features, and they cost nothing but
+computing time.
+
+With little data the additional 20% matter more, and with much data less. The fold models have another advantage in practice:
+their out-of-fold score describes them exactly, and a mistake in the final training is excluded.
+
+## The number of rounds
+
+In the cross-validation early stopping finds the number of boosting rounds on the validation part. For the training on all
+rows there is no validation part. The number must be fixed beforehand.
+
+With more rows the best number of rounds is larger, since overfitting begins later. A usual rule multiplies the mean number
+of the folds by the ratio of the sizes. With $k$ folds this is the factor $k/(k - 1)$, or 1.25 for five folds. We check the
+rule.
+
+```python
+def best_rounds(n, reps=8, limit=500):
+    out = []
+    for rep in range(reps):
+        X, y = table(n)
+        V, v = table(6000)
+        m = booster(limit, seed=rep).fit(
+            X,
+            y,
+            eval_X=V,
+            eval_y=v,
+            eval_metric="binary_logloss",
+        )
+        curve = m.evals_result_["valid_0"]["binary_logloss"]
+        out.append(int(np.argmin(curve)) + 1)
+    return np.mean(out), np.std(out) / np.sqrt(reps)
+
+print("rows   best rounds")
+for n in (1000, 2000, 2500, 4000, 8000):
+    mean, error = best_rounds(n)
+    print(f"{n:>4} {mean:>9.0f} ± {error:.0f}")
+```
+
+```output
+rows   best rounds
+1000       152 ± 9
+2000       197 ± 10
+2500       263 ± 12
+4000       355 ± 17
+8000       466 ± 12
+```
+
+![Validation loss against the rounds for two sizes of the training data](/figures/competition-ml/rounds-size.png)
+*Figure 1. Loss on new rows during the boosting, for 2,000 and 8,000 training rows. With more rows the minimum is deeper and comes later. To the right of the minimum the curves rise slowly. (Simulated data.)*
+
+The best number grows with the number of rows, but more slowly than in proportion. From 2,000 to 8,000 rows it increases by a
+factor of 2.4. A factor between 1.1 and 1.25 for five folds is therefore reasonable. The exact value is unimportant, since
+the curve is flat near its minimum. Without any increase the loss is small as well.
+
+Two mistakes are more serious. If early stopping uses the validation rows that also give the score, the score is a little too
+good. And if the final model is trained on all rows with early stopping on a part of the same rows, the stop never comes.
+
+## How many seeds?
+
+The mean over $M$ seeds removes the random part of the model. According to formula (2) of Chapter 18 most of the gain comes
+with the first five models. For boosting on many rows the predictions of different seeds are nearly the same, and the gain is
+tiny. Neural networks and small data sets profit more.
+
+```python
+X, y = table(1500)
+V, v = table(20000)
+P = np.array([booster(seed=s).fit(X, y).predict_proba(V)[:, 1]
+              for s in range(20)])
+print("seeds    mean AUC   scatter")
+for M in (1, 2, 5, 10):
+    a = [roc_auc_score(v, P[r.permutation(20)[:M]].mean(axis=0))
+         for r in map(np.random.default_rng, range(20))]
+    print(f"{M:>5} {np.mean(a):>11.4f} {np.std(a):>9.4f}")
+```
+
+```output
+seeds    mean AUC   scatter
+    1      0.7929    0.0025
+    2      0.7954    0.0016
+    5      0.7966    0.0012
+   10      0.7969    0.0004
+```
+
+The second column rises and the third one falls. The smaller scatter has a value of its own. The result of the final
+submission no longer depends on one lucky or unlucky seed.
+
+It would be a mistake to search for the seed with the best validation score. This seed has no advantage on new rows (Chapter 7).
+
+## Averaging over versions of a row
+
+With images each test picture can be changed slightly: shifted by one pixel, mirrored, or cut differently. The model predicts
+all versions, and the predictions are averaged. This is called **test-time augmentation**. It uses the knowledge that the
+change does not alter the class.
+
+We test it with the small images of handwritten digits in scikit-learn.
+
+```python
+from sklearn.datasets import load_digits
+from sklearn.model_selection import train_test_split
+from sklearn.neural_network import MLPClassifier
+
+images, labels = load_digits(return_X_y=True)
+images = images.reshape(-1, 8, 8) / 16
+moves = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+
+def shifted(Z, dx, dy):
+    """Move by half a pixel: mean of two positions."""
+    big = np.pad(Z, ((0, 0), (1, 1), (1, 1)))
+    neighbour = big[:, 1 + dy : 9 + dy, 1 + dx : 9 + dx]
+    return ((Z + neighbour) / 2).reshape(len(Z), -1)
+
+def network(steps):
+    return MLPClassifier(hidden_layer_sizes=(64,), alpha=0.01,
+                         max_iter=steps, random_state=0)
+
+result = []
+for s in range(3):
+    A, B, a, b = train_test_split(
+        images,
+        labels,
+        test_size=0.5,
+        random_state=s,
+        stratify=labels,
+    )
+    five = np.vstack([shifted(A, *m) for m in moves])
+    row = []
+    for m in (
+        network(400).fit(shifted(A, 0, 0), a),
+        network(150).fit(five, np.tile(a, 5)),
+    ):
+        P = [
+            m.predict_proba(shifted(B, *move)) for move in moves
+        ]
+        row.append(np.mean(P[0].argmax(axis=1) == b))
+        row.append(
+            np.mean(np.mean(P, axis=0).argmax(axis=1) == b)
+        )
+    result.append(row)
+r = np.mean(result, axis=0)
+print("training           plain test   averaged over shifts")
+print(f"original images {r[0]:>13.3f} {r[1]:>22.3f}")
+print(f"shifted images  {r[2]:>13.3f} {r[3]:>22.3f}")
+```
+
+```output
+training           plain test   averaged over shifts
+original images         0.971                  0.966
+shifted images          0.975                  0.980
+```
+
+If the model has never seen shifted images, the averaging does harm, because the shifted versions are strange to it. If the
+training contained them, the averaging brings a gain, and the combination of both is best. The general rule is that the test
+versions must be of the same kind as the training versions. Shanmugam and others found that fixed averages are not always
+useful and that weights for the single versions can be learned [1].
+
+For tables there is hardly a natural change that leaves the target as it is. An exception are rows with an order without
+meaning, for instance two teams in a match. The prediction for A against B and one minus that for B against A are averaged.
+
+## The list for the last training
+
+Before the final run the following points are fixed in a file: the features, the settings, the number of rounds, the seeds,
+the weights of the blend and the post-processing. The run then uses no validation score any more and decides nothing.
+
+A check remains possible. The predictions of the final models on the test file are compared with those of the fold models. A
+correlation of 0.99 or more is expected. A value of 0.9 points to an error, such as a wrong order of the columns or a missing
+encoding.
+
+**Example 1.** A team wins 0.0011 by changing from five fold models to ten seeds on all rows, with the rounds raised from 820
+to 950. In the comparison the correlation of both submissions is 0.997. For one of the three models it is only 0.93. The
+target encoding of this model had been computed without folds in the new program. The error was found two hours before the
+end.
+
+## Summary
+
+Several models on all rows are usually best, and the mean of the fold models is the simpler choice that has been measured.
+The number of rounds is fixed before, a little above the mean of the folds.
+
+The average over seeds reduces chance, and most of the effect comes with the first five. Averages over changed versions of
+the test rows help only if the model knows such changes from the training. The final predictions are compared with those of
+the fold models.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.tree import DecisionTreeRegressor
+
+rng = np.random.default_rng(0)
+f = lambda X: np.sin(3 * X[:, 0]) + X[:, 1] ** 2
+def data(n):
+    X = rng.uniform(-1, 1, (n, 2))
+    return X, f(X) + 0.3 * rng.normal(size=n)
+V = rng.uniform(-1, 1, (5000, 2))
+err = lambda p: np.sqrt(np.mean((p - f(V)) ** 2))
+tree = lambda: DecisionTreeRegressor(
+    min_samples_leaf=5, random_state=0
+)
+print("rows   one tree on all   mean of five fold trees")
+for n in (100, 1000, 10000):
+    e = []
+    for _ in range(20):
+        X, y = data(n)
+        part = np.arange(n) % 5
+        folds = [
+            tree().fit(X[part != k], y[part != k]).predict(V)
+            for k in range(5)
+        ]
+        e.append(
+            [
+                err(tree().fit(X, y).predict(V)),
+                err(np.mean(folds, axis=0)),
+            ]
+        )
+    a = np.mean(e, axis=0)
+    print(f"{n:>5} {a[0]:>16.3f} {a[1]:>25.3f}")
+```
+
+```output
+rows   one tree on all   mean of five fold trees
+  100            0.327                     0.273
+ 1000            0.207                     0.150
+10000            0.194                     0.132
+```
+
+For trees the mean of the fold models wins at every size. Replace the tree by a linear regression on the two columns. What
+changes, and why?
+
+## Exercise
+
+### 1. Rounds
+
+The five folds stop after 410, 455, 390, 430 and 440 rounds. How many rounds does the final model get?
+
+<details>
+<summary>Solution</summary>
+
+The mean is 425. With a factor between 1.1 and 1.25 this gives 470 to 530, for instance 500.
+</details>
+
+### 2. Computing time
+
+A training on 80% of the rows takes 12 minutes. Compare the time for the mean of the fold models, five seeds on all rows, and
+ten seeds on all rows, if the time grows in proportion to the rows and the cross-validation has already been run.
+
+<details>
+<summary>Solution</summary>
+
+The fold models exist already, so only the prediction costs time. One training on all rows takes 15 minutes, five take 75 and
+ten 150 minutes.
+</details>
+
+### 3. Symmetric matches
+
+A model predicts the probability that team A wins from features of A and of B. Write a function that averages both orders,
+and show that the result is consistent.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import log_loss
+
+rng = np.random.default_rng(0)
+
+def matches(n):
+    A, B = rng.normal(size=(2, n, 3))
+    z = (A - B) @ [1.0, 0.5, 0.2]
+    return (
+        A,
+        B,
+        (rng.random(n) < 1 / (1 + np.exp(-z))).astype(int),
+    )
+
+A, B, y = matches(1500)
+m = HistGradientBoostingClassifier(max_iter=60, random_state=0)
+m.fit(np.hstack([A, B]), y)
+def symmetric(A, B):
+    p = m.predict_proba(np.hstack([A, B]))[:, 1]
+    q = m.predict_proba(np.hstack([B, A]))[:, 1]
+    return (p + 1 - q) / 2
+
+A, B, y = matches(20000)
+p = m.predict_proba(np.hstack([A, B]))[:, 1]
+s = symmetric(A, B)
+print(f"log loss plain {log_loss(y, p):.4f},"
+      f" symmetric {log_loss(y, s):.4f}")
+print("p(A,B) + p(B,A) =", (s + symmetric(B, A))[:3].round(6))
+```
+
+```output
+log loss plain 0.5798, symmetric 0.5410
+p(A,B) + p(B,A) = [1. 1. 1.]
+```
+
+In the same way the training data can be doubled with both orders.
+</details>
+
+### 4. A suspicious final model
+
+The final model on all rows has an AUC of 0.999 on the training rows, and the fold models have an out-of-fold AUC of 0.84. Is
+this a reason to worry?
+
+<details>
+<summary>Solution</summary>
+
+No. The training score of a boosting model is no measure of its quality. The comparison with the fold models on the test rows
+is informative.
+</details>
+
+## References
+
+1. D. Shanmugam, D. Blalock, G. Balakrishnan and J. Guttag, "Better aggregation in test-time augmentation" (2020),
+   [arXiv:2011.11156](https://arxiv.org/abs/2011.11156). When averages over changed images help and when they do not. Free.
+2. LightGBM, [Parameters tuning](https://lightgbm.readthedocs.io/en/stable/Parameters-Tuning.html). Rounds, learning rate and
+   sampling. Free.
+3. scikit-learn, [Cross-validation](https://scikit-learn.org/stable/modules/cross_validation.html). The role of the final
+   training. Free.

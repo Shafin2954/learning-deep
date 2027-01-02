@@ -613,33 +613,30 @@ and compares the present with the new model in a report. *Uses:* ch. 1–31.
 ---
 
 ### 18. Applied / Competition ML (Kaggle)
-*Your exact toolkit, made systematic.*
-1. Reading a competition: metric, leak risk, CV design ●
-2. Building a CV that matches the leaderboard ●
-3. EDA → fast baselines
-4. Feature engineering patterns that pay off ●
-5. Target encoding without leakage ●
-6. Handling magic/anonymized features
-7. Ensembling: blending vs stacking ●
-8. **Rank-blend & weighted blends** ●
-9. **Pseudo-labeling** done safely ●
-10. Adversarial validation (train/test drift) ●
-11. Hill-climbing the ensemble
-12. Reproducibility, seeds, submission hygiene
-13. Writing the solution report
+Written in the book style of CLAUDE.md rule 13, one topic per chapter.
+
+*Reading the task:* 1. How competitions work · 2. The metric · 3. Leaks · 4. Noise of the leaderboard
+*Validation:* 5. Validation scheme · 6. Validation and leaderboard · 7. Seeds and repetitions · 8. Adversarial validation ·
+9. Importance weights
+*Features:* 10. First baselines · 11. Statistics of groups · 12. Counts and combined categories · 13. Features from the past ·
+14. Target encoding in folds · 15. Anonymous columns · 16. Hidden entities · 17. Selecting features
+*Combining:* 18. Why averaging works · 19. Blend weights · 20. Ranks and logits · 21. Stacking · 22. Hill climbing
+*The last days:* 23. Pseudo-labels · 24. Post-processing for the metric · 25. Final training · 26. Submission files ·
+27. Final choice and report
 
 **Under the Trench**
-- *Multi-level stacking & out-of-fold discipline* — deep stacks without leakage.
-- *Post-processing to the metric* — optimize thresholds/rounding for the exact score.
-- *Test-time augmentation* — average predictions over input perturbations.
-- *Denoising & label-noise handling* — when labels lie.
-- *GPU-efficient tabular (RAPIDS cuDF/cuML)* — speed for big sweeps.
-- *Knowledge of the metric's math* — exploit (or avoid exploiting) its quirks.
+- *Multi-level stacking* — three or more levels of models, where each level needs clean out-of-fold predictions of the one before.
+- *Metric mathematics* — knowing for each metric the best constant, the best transformation of the target and the gradient, before the first model is trained.
+- *Learning with noisy labels* — losses and filters that reduce the weight of rows whose given label is probably wrong.
+- *Denoising autoencoder features* — a network learns to repair rows with swapped values, and its inner layers become features for other models.
+- *Test-time training* — adapting a model on the unlabelled test rows during the submission run.
+- *Knowledge distillation* — one small model is trained on the soft predictions of a large ensemble.
+- *RAPIDS cuDF and cuML* — data frames and classical models on graphics cards, which make hundreds of feature experiments per day possible.
+- *Adversarial weight perturbation* — training against small changes of the weights, which has stabilized many text and image models in competitions.
 
-**Capstone — Full competition, end to end.** Take a dataset/competition: trustworthy
-CV, feature engineering, leak hunting, adversarial validation; train diverse models;
-stack/rank-blend + hill-climb; write a complete solution report. *Uses:* every
-chapter (and draws on Classical ML, Eval/Tuning). (Your S6E2 / heart-disease style.)
+**Capstone — A complete competition.** From the description of the task and the search for leaks to a defended validation,
+measured feature blocks, at least five models, an honest blend, pseudo-labels, post-processing, a tested submission file and a
+report that can be repeated. *Uses:* ch. 1–27.
 
 ---
 

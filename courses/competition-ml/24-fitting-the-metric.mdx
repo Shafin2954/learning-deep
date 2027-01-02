@@ -1,0 +1,384 @@
+---
+course: competition-ml
+chapter: 24-fitting-the-metric
+title: "From Prediction to Submission Value"
+order: 24
+---
+
+## Three stars or four?
+
+A model predicts 3.4 stars for a product. The submission requires a whole number from 1 to 5, and the metric is the weighted
+kappa. Rounding to 3 seems natural. But if the predictions are pulled towards the middle, as those of regression models
+usually are, hardly any row is rounded to 1 or 5, and the kappa suffers.
+
+The best prediction and the best submission value are different things. The model estimates a probability or a mean. The
+metric then determines which value to hand in. Chapter 2 named the target of each metric. This chapter computes the values:
+thresholds for the F1 score, borders for ordered classes, and corrections for metrics of regression. The step is called
+**post-processing**, and it can bring more than weeks of modelling.
+
+## A threshold for the F1 score
+
+With calibrated probabilities the accuracy is best at the threshold 0.5. For the F1 score the best threshold is lower. If
+$F^*$ is the best possible F1 score, the best threshold is
+
+$$
+t^* = \frac{F^*}{2} . \tag{1}
+$$
+
+Lipton, Elkan and Narayanaswamy proved this in 2014 [1]. Because $F^* \le 1$, the threshold never exceeds 0.5. A hard problem
+with $F^* = 0.3$ needs a threshold of 0.15.
+
+```python
+import numpy as np
+from sklearn.metrics import f1_score
+
+rng = np.random.default_rng(0)
+def sample(n, strength=1.5, rate=0.1):
+    y = (rng.random(n) < rate).astype(int)
+    z = strength * y + rng.normal(size=n)
+    base = np.log(rate / (1 - rate)) - strength**2 / 2
+    return y, 1 / (1 + np.exp(-(strength * z + base)))
+
+def best_threshold(y, p):
+    """Exact search over all thresholds with one sort."""
+    order = np.argsort(-p)
+    hits = np.cumsum(y[order])
+    chosen = np.arange(1, len(y) + 1)
+    f1 = 2 * hits / (chosen + y.sum())
+    k = int(f1.argmax())
+    return p[order][k], f1[k]
+
+y, p = sample(200_000)
+t, f = best_threshold(y, p)
+print(
+    f"best threshold {t:.3f}, F1 {f:.3f}, half of it "
+    f"{f / 2:.3f}"
+)
+print(f"F1 at the threshold 0.5: {f1_score(y, p > 0.5):.3f}")
+```
+
+```output
+best threshold 0.223, F1 0.472, half of it 0.236
+F1 at the threshold 0.5: 0.349
+```
+
+![F1 score against the threshold](/figures/competition-ml/f1-threshold.png)
+*Figure 1. F1 score for all thresholds. The maximum lies at half of its height. At 0.5 a large part of the score is lost. (Simulated data.)*
+
+Instead of searching the threshold one can compute it from the formula, if the probabilities are calibrated. This is an
+advantage with few positives, since the search on a small sample finds a threshold that fits the sample.
+
+## The threshold is estimated too
+
+The threshold from the out-of-fold predictions is an estimate with an error. We compare the gain on new rows for different
+sizes of the sample.
+
+```python
+big_y, big_p = sample(400_000)
+def new_f1(t):
+    return f1_score(big_y, big_p > t)
+
+print(
+    "rows   positives   threshold (scatter)   own F1   "
+    "F1 on new rows"
+)
+for n in (300, 3000, 30000):
+    T, own, new = [], [], []
+    for _ in range(40):
+        yy, pp = sample(n)
+        t_, f_ = best_threshold(yy, pp)
+        T.append(t_)
+        own.append(f_)
+        new.append(new_f1(t_))
+    print(
+        f"{n:>5} {0.1 * n:>10.0f} {np.mean(T):>11.2f} "
+        f"({np.std(T):.2f}) {np.mean(own):>13.3f} "
+        f"{np.mean(new):>14.3f}"
+    )
+print(f"{'with formula (1)':<40} {new_f1(f / 2):>20.3f}")
+```
+
+```output
+rows   positives   threshold (scatter)   own F1   F1 on new rows
+  300         30        0.25 (0.07)         0.525          0.464
+ 3000        300        0.24 (0.04)         0.490          0.475
+30000       3000        0.24 (0.02)         0.478          0.478
+with formula (1)                                        0.479
+```
+
+With 30 positives the own F1 is too optimistic, and the threshold scatters widely. With 300 positives the loss is already
+small. The F1 curve is flat near its maximum, which makes a wrong threshold less harmful.
+
+## Borders for ordered classes
+
+For ratings from 1 to 5 the **quadratic weighted kappa** is usual. It was introduced by Cohen in 1968 [2]. Errors count with
+the square of the distance, and the result is compared with an accidental agreement:
+
+$$
+\kappa = 1 - \frac{\sum_{ij} (i - j)^2\,O_{ij}}{\sum_{ij} (i - j)^2\,E_{ij}} . \tag{2}
+$$
+
+Here $O_{ij}$ is the number of rows with the true class $i$ and the submitted class $j$, and $E_{ij}$ the number expected if
+both were independent with the same frequencies.
+
+A regression with the squared error is a good model for this metric. Its predictions are cut into classes by four borders,
+and these are optimized. As the starting values we take the borders that give each class the same share of rows as in the
+training data. The kappa has steps, and a search that starts from a bad place easily gets stuck.
+
+```python
+from scipy.optimize import minimize
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.metrics import cohen_kappa_score
+from sklearn.model_selection import cross_val_predict
+
+n = 8000
+X = rng.normal(size=(n, 6))
+z = X[:, 0] + 0.8 * X[:, 1] * X[:, 2] + 1.0 * rng.normal(size=n)
+stars = np.digitize(z, [-1.8, -0.9, 0.2, 1.4]) + 1
+train, test = np.arange(4000), np.arange(4000, n)
+m = HistGradientBoostingRegressor(
+    max_iter=120,
+    learning_rate=0.05,
+    max_leaf_nodes=10,
+    random_state=0,
+)
+oof = cross_val_predict(m, X[train], stars[train], cv=5)
+pred = m.fit(X[train], stars[train]).predict(X[test])
+
+qwk = lambda a, b: cohen_kappa_score(a, b, weights="quadratic")
+cut = lambda p, b: np.digitize(p, np.sort(b)) + 1
+plain = np.array([1.5, 2.5, 3.5, 4.5])
+counts = np.bincount(stars[train], minlength=6)[1:5]
+equal = np.quantile(oof, np.cumsum(counts) / len(train))
+r = minimize(
+    lambda b: -qwk(stars[train], cut(oof, b)),
+    equal,
+    method="Nelder-Mead",
+    options={"xatol": 1e-3},
+)
+print("borders      1|2   2|3   3|4   4|5   kappa  ones  fives")
+for name, b in (("rounding", plain), ("shares", equal),
+                ("searched", np.sort(r.x))):
+    c = cut(pred, b)
+    print(f"{name:<9}", "".join(f"{v:>6.2f}" for v in b),
+          f"{qwk(stars[test], c):>7.3f}"
+          f" {np.mean(c == 1):>5.1%} {np.mean(c == 5):>6.1%}")
+print(f"true shares: ones {np.mean(stars == 1):.1%},"
+      f" fives {np.mean(stars == 5):.1%}")
+```
+
+```output
+borders      1|2   2|3   3|4   4|5   kappa  ones  fives
+rounding    1.50  2.50  3.50  4.50   0.611  1.8%   4.7%
+shares      2.18  2.73  3.40  4.05   0.674 13.2%  18.4%
+searched    2.21  2.75  3.46  4.02   0.673 13.6%  19.7%
+true shares: ones 13.1%, fives 18.6%
+```
+
+Both sets of borders lie closer together than the rounding borders, because the predictions are pulled towards the middle.
+The classes at the ends are then used as often as they occur. The search brings no further gain here. The borders from the
+class shares depend on no search and are the more robust choice, as long as the test file has the same shares.
+
+## Corrections in regression
+
+The same question arises for numbers. For the absolute error the best value is the median, for the squared error the mean
+(Chapter 2). A model with the squared loss can be corrected afterwards if the relation between mean and median is known.
+
+If the model was trained on the logarithm of the target with the squared loss, its prediction $\hat z$ estimates the mean of
+the logarithms. The value $e^{\hat z}$ is the median of the target for a normal distribution in logarithms. The mean is
+larger by the factor $e^{s^2/2}$, where $s$ is the standard deviation of the residuals. Without an assumption about the
+distribution the factor is found by a comparison of the sums.
+
+```python
+n = 20000
+x = rng.normal(size=n)
+amount = np.exp(3 + 0.5 * x + 0.9 * rng.normal(size=n))
+z_hat = 3 + 0.5 * x  # model of the logarithm
+residual = np.log(amount) - z_hat
+rmse = lambda p: np.sqrt(np.mean((p - amount) ** 2))
+mae = lambda p: np.mean(np.abs(p - amount))
+factors = {
+    "exp of the prediction": 1.0,
+    "with factor exp(s²/2)": np.exp(residual.var() / 2),
+    "with factor from sums": amount.sum() / np.exp(z_hat).sum(),
+}
+for name, k in factors.items():
+    q = k * np.exp(z_hat)
+    print(
+        f"{name:<23} factor {k:.2f}  RMSE {rmse(q):.1f}  "
+        f"MAE {mae(q):.1f}  sum "
+        f"{q.sum() / amount.sum():.2f}"
+    )
+```
+
+```output
+exp of the prediction   factor 1.00  RMSE 44.2  MAE 21.6  sum 0.66
+with factor exp(s²/2)   factor 1.51  RMSE 42.3  MAE 23.8  sum 1.00
+with factor from sums   factor 1.50  RMSE 42.3  MAE 23.8  sum 1.00
+```
+
+For the squared error and for totals the factor is necessary, and for the absolute error it does harm. A participant who
+knows only one of the two cases loses several per cent in the other.
+
+## Known restrictions
+
+Some corrections follow from facts about the data, and they cost nothing.
+
+- Predictions outside of the possible range are clipped, such as negative counts or probabilities above one.
+- If the target takes only certain values, for instance multiples of 0.25, rounding to them can help for the absolute error.
+  For the squared error it usually does harm.
+- If several predictions must add up to a total, they are scaled to it.
+- If a maximum must be at least as large as a mean, violations are repaired by moving both predictions to a common value.
+
+All of them are tested on the out-of-fold predictions like any other step.
+
+## Where it ends
+
+Every threshold is a parameter that was fitted to the validation. With one threshold for 100,000 rows there is no danger.
+With thresholds for 30 classes, some of which have ten positives, there is. In this case the thresholds are pulled towards a
+common value, or formula (1) is used for each class.
+
+If the share of positives differs between the training and the test file, the threshold is wrong although the model is right.
+The correction of the probabilities for a new base rate (Evaluation, Tuning & Interpretability, Chapter 11) comes before the
+threshold.
+
+In an application the threshold follows from the costs of the errors and not from the F1 score. Post-processing for the
+metric of a competition has no value there. The habit of asking which decision follows from a probability has.
+
+**Example 1.** In a competition with the metric F1 a team improves its AUC in three weeks from 0.902 to 0.909. The F1 at the
+threshold 0.5 rises from 0.41 to 0.43. The change of the threshold to 0.27 takes ten minutes and brings 0.53.
+
+## Summary
+
+The metric determines which value is submitted for a given prediction. For the F1 score the threshold lies at half of the
+best score. For the weighted kappa a regression is cut by optimized borders, and for errors in regression the prediction is
+changed by a factor.
+
+The values are fitted to out-of-fold predictions and have an error themselves. Few parameters, simple rules and a check on
+other rows protect against an adaptation to chance.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+y = (rng.random(50_000) < 0.05).astype(int)
+print("strength   best F1   best threshold   F1 at 0.5")
+for strength in (0.5, 1.0, 2.0, 3.0):
+    z = strength * y + rng.normal(size=len(y))
+    logit = strength * z + np.log(0.05 / 0.95) - strength**2 / 2
+    p = 1 / (1 + np.exp(-logit))
+    grid = np.linspace(0.01, 0.9, 90)
+    f = [
+        2 * np.sum(y[p > t]) / (np.sum(p > t) + y.sum())
+        for t in grid
+    ]
+    half = 2 * np.sum(y[p > 0.5]) / (np.sum(p > 0.5) + y.sum())
+    k = int(np.argmax(f))
+    print(
+        f"{strength:>8} {f[k]:>9.3f} {grid[k]:>16.2f} "
+        f"{half:>11.3f}"
+    )
+```
+
+```output
+strength   best F1   best threshold   F1 at 0.5
+     0.5     0.141             0.07       0.000
+     1.0     0.235             0.11       0.014
+     2.0     0.519             0.28       0.435
+     3.0     0.769             0.42       0.764
+```
+
+Compare the second and the third column with formula (1).
+
+## Exercise
+
+### 1. The formula
+
+A model has calibrated probabilities and reaches at best F1 = 0.64. Which threshold is best? What does it mean if the search
+finds 0.55?
+
+<details>
+<summary>Solution</summary>
+
+0.32. A threshold of 0.55 is impossible for calibrated probabilities. The model is too confident, or positives were drawn
+more often in the training.
+</details>
+
+### 2. All rows positive
+
+The share of positives is $\pi$, and the model knows nothing. Which F1 score results if all rows are marked positive, and
+which if none are?
+
+<details>
+<summary>Solution</summary>
+
+The precision is $\pi$ and the recall 1, so that $F_1 = 2\pi/(1 + \pi)$. With none marked it is 0. For $\pi = 0.1$ the first
+value is 0.18. A useless model should therefore mark everything.
+</details>
+
+### 3. Repairing an order
+
+Three models predict the 10%, 50% and 90% quantile of a demand. In some rows the 50% value is below the 10% value. Write a
+function that repairs this, and show that the quantile loss does not become worse.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def pinball(y, q, level):
+    d = y - q
+    return np.mean(np.maximum(level * d, (level - 1) * d))
+
+rng = np.random.default_rng(0)
+y = rng.normal(size=10000)
+levels = (0.1, 0.5, 0.9)
+truth = np.array([-1.28, 0.0, 1.28])
+Q = truth + 0.9 * rng.normal(size=(10000, 3))    # noisy models
+S = np.sort(Q, axis=1)
+crossed = np.mean(np.any(np.diff(Q, axis=1) < 0, axis=1))
+print(f"rows with a wrong order: {crossed:.0%}")
+for name, A in (("as predicted", Q), ("sorted", S)):
+    loss = [
+        pinball(y, A[:, j], l) for j, l in enumerate(levels)
+    ]
+    print(
+        f"{name:<13} losses {np.round(loss, 3)}, mean "
+        f"{np.mean(loss):.4f}"
+    )
+```
+
+```output
+rows with a wrong order: 31%
+as predicted  losses [0.247 0.541 0.249], mean 0.3457
+sorted        losses [0.224 0.5   0.224], mean 0.3159
+```
+
+Sorting never increases the sum of the three losses. It is a known property of quantile predictions.
+</details>
+
+### 4. Thresholds for many classes
+
+A competition has 40 labels per row and the mean of the 40 F1 scores as its metric. Ten labels have fewer than 20 positives.
+Propose a procedure.
+
+<details>
+<summary>Solution</summary>
+
+For the frequent labels the threshold is searched on the out-of-fold predictions. For the rare ones a common threshold is
+used, which is searched on all rare labels together, or half of the expected F1 score after a calibration. A validation over
+folds of rows shows whether the single thresholds are better than one common one.
+</details>
+
+## References
+
+1. Z. C. Lipton, C. Elkan and B. Narayanaswamy, "Thresholding classifiers to maximize F1 score" (2014),
+   [arXiv:1402.1892](https://arxiv.org/abs/1402.1892). The proof of formula (1). Free.
+2. J. Cohen, "Weighted kappa: nominal scale agreement with provision for scaled disagreement or partial credit",
+   *Psychological Bulletin* 70 (1968), 213–220, [doi:10.1037/h0026256](https://doi.org/10.1037/h0026256). The origin of the
+   metric.
+3. scikit-learn, [Metrics and scoring](https://scikit-learn.org/stable/modules/model_evaluation.html). Definitions of the F1
+   score, kappa and the quantile loss. Free.
