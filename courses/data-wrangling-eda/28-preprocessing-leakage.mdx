@@ -1,0 +1,329 @@
+---
+course: data-wrangling-eda
+chapter: 28-preprocessing-leakage
+title: "Leakage Through Preparation and Selection"
+order: 28
+---
+
+## Accuracy from pure noise
+
+In the last chapter the flaw was in the data. In this one the data are sound, and the analysis itself creates the leak. We
+take 60 patients and 3,000 measurements that are pure random numbers, without any relation to the diagnosis. From them we
+select the 15 measurements with the strongest relation to the diagnosis and evaluate a model by cross-validation.
+
+```python
+import numpy as np
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import cross_val_score
+from sklearn.pipeline import make_pipeline
+
+outside, inside = [], []
+for seed in range(20):
+    rng = np.random.default_rng(seed)
+    X, y = rng.normal(size=(60, 3000)), np.arange(60) % 2
+    selected = SelectKBest(f_classif, k=15).fit_transform(X, y)   # selection with all 60 patients
+    outside.append(cross_val_score(LogisticRegression(), selected, y, cv=5).mean())
+    pipe = make_pipeline(SelectKBest(f_classif, k=15), LogisticRegression())
+    inside.append(cross_val_score(pipe, X, y, cv=5).mean())       # selection repeated in each fold
+print(f"selection before the cross-validation: accuracy {np.mean(outside):.2f}")
+print(f"selection inside the cross-validation: accuracy {np.mean(inside):.2f}")
+```
+
+```output
+selection before the cross-validation: accuracy 0.91
+selection inside the cross-validation: accuracy 0.52
+```
+
+The first procedure reports an accuracy of about 90% for data in which there is nothing to find. Among 3,000 columns of noise
+some are related to the diagnosis by accident. They were chosen with the help of *all* patients, including those who later
+serve as test cases. Their relation therefore holds in the test folds too. In the second procedure the selection sees only
+the training part of each fold, and the result is the correct 50%.
+
+Ambroise and McLachlan demonstrated this error in 2002 with two published datasets on the diagnosis of cancer from gene expression [1]. Error rates close to zero rose considerably when the selection was included in the cross-validation.
+
+![Accuracy on pure noise with selection outside and inside the cross-validation](/figures/data-wrangling-eda/selection-leak.png)
+*Figure 1. Twenty datasets of pure noise. With the selection outside the cross-validation (orange) the accuracy is far above the true value of 50% (dashed). Inside (blue) it scatters around it. (Simulated data.)*
+
+## The rule
+
+Everything that is *learned from data* belongs to the model. This includes the coefficients of a regression and also the mean
+used for filling gaps, the standard deviation used for scaling, the list of selected features, the limits of bins, the
+vocabulary of a text, and the averages of a target encoding. All of it must be learned from the training part alone and then
+applied unchanged to the test part.
+
+An operation that treats each row by itself, without looking at others, cannot leak. Taking a logarithm, extracting the month
+of a date, or dividing one column by another is allowed at any time. A simple test decides in doubtful cases. Would the value
+of a feature in a training row change if the test rows were removed from the file? If so, the operation belongs inside the
+cross-validation.
+
+## How large is the damage?
+
+The size of the error depends on whether the target is involved and on how many quantities are learned in relation to the
+number of cases.
+
+```python
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler, TargetEncoder
+from sklearn.model_selection import KFold
+
+def compare(name, prepare, model, make):
+    a, b = [], []
+    for seed in range(10):
+        X, y = make(np.random.default_rng(seed))
+        a.append(cross_val_score(model, prepare().fit(X, y).transform(X), y, cv=KFold(5, shuffle=True, random_state=seed)).mean())
+        b.append(cross_val_score(make_pipeline(prepare(), model), X, y, cv=KFold(5, shuffle=True, random_state=seed)).mean())
+    print(f"{name:<42} before {np.mean(a):.3f}, inside {np.mean(b):.3f}")
+
+def numbers(rng, n=100, p=20):
+    X = rng.normal(size=(n, p)); return X, (X[:, 0] + rng.normal(size=n) > 0).astype(int)
+def categories(rng, n=500, K=200):
+    return rng.integers(0, K, (n, 1)), rng.integers(0, 2, n)
+lr = LogisticRegression()
+compare("scaling", StandardScaler, lr, numbers)
+compare("principal components (no target)", lambda: PCA(5), lr, numbers)
+compare("target encoding, category without effect", lambda: TargetEncoder(cv=KFold(5, shuffle=True, random_state=0)), lr, categories)
+```
+
+```output
+scaling                                    before 0.654, inside 0.649
+principal components (no target)           before 0.591, inside 0.562
+target encoding, category without effect   before 0.725, inside 0.507
+```
+
+Scaling with the test rows included changes almost nothing, because two numbers per column are estimated from a hundred cases. With the principal components a small advantage appears. Steps that do not use the target usually cause errors of this size or less. Steps that use the target can
+produce any result. The error is avoided in all cases by the same means, so there is no reason to distinguish between large
+and small leaks in practice.
+
+## Duplicates and artificial rows
+
+If the same case occurs twice, one copy may fall into the training part and the other into the test part. The model then
+recognizes the case instead of predicting it. Copies arise from joins that multiply rows (Chapter 6), from repeated exports
+and from images that were stored in several sizes.
+
+The same happens with rows that are created on purpose. With rare classes the cases of the small class are sometimes
+repeated, or new ones are interpolated between neighbours. If this is done before the split, copies or close relatives of the
+test cases end up in the training data.
+
+```python
+from sklearn.neighbors import KNeighborsClassifier
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(1000, 5))
+y = (rng.random(1000) < 0.1).astype(int)                          # 10% positive, unrelated to X
+rare = np.flatnonzero(y)
+extra = rng.choice(rare, 800)                                     # repeat rare cases until the classes are balanced
+Xb, yb = np.r_[X, X[extra]], np.r_[y, y[extra]]
+cv = KFold(5, shuffle=True, random_state=0)
+print(f"repeated before the split: accuracy {cross_val_score(KNeighborsClassifier(3), Xb, yb, cv=cv).mean():.2f}")
+scores = []
+for tr, te in cv.split(X):
+    more = rng.choice(tr[y[tr] == 1], (y[tr] == 0).sum() - (y[tr] == 1).sum())
+    m = KNeighborsClassifier(3).fit(X[np.r_[tr, more]], y[np.r_[tr, more]])
+    p = m.predict(X[te])
+    scores.append((p[y[te] == 1].mean() + (1 - p[y[te] == 0]).mean()) / 2)
+print(f"repeated in the training part only: average accuracy of the two classes {np.mean(scores):.2f}")
+```
+
+```output
+repeated before the split: accuracy 0.87
+repeated in the training part only: average accuracy of the two classes 0.49
+```
+
+The features carry no information, and the correct value is 50%. Repetition before the split creates the impression of a good
+model.
+
+## Choosing among many models
+
+The last form of leakage arises without any faulty line of code. We try 50 settings of a model, evaluate each by
+cross-validation and report the best result. The maximum of 50 noisy values is higher than the typical value. Part of the
+success of the winner is luck.
+
+```python
+rng = np.random.default_rng(1)
+best, truth = [], []
+for _ in range(300):
+    y = rng.integers(0, 2, 200)
+    guesses = rng.integers(0, 2, (50, 200))                       # 50 "models" that guess at random
+    valid = (guesses[:, :100] == y[:100]).mean(axis=1)
+    k = valid.argmax()
+    best.append(valid[k]); truth.append((guesses[k, 100:] == y[100:]).mean())
+print(f"validation accuracy of the best of 50 guessers {np.mean(best):.3f}, on new data {np.mean(truth):.3f}")
+```
+
+```output
+validation accuracy of the best of 50 guessers 0.611, on new data 0.501
+```
+
+The remedy is a **test set** that is used once at the very end, when all decisions have been made. If the data are too few
+for this, **nested cross-validation** repeats the whole selection within each outer fold (Chapter 29). The effect is small if
+the validation set is large and few settings are compared, and large in the opposite case.
+
+The same holds for repeated use of a test set. Whoever looks at the test result, changes the model and tests again turns the
+test set into a validation set. Dwork and co-authors show how a protected access to the test data can extend its life [2]. In
+competitions this is the reason why the final ranking uses cases whose results were hidden until the end.
+
+## The right order of work
+
+The steps of an analysis follow a fixed order. Duplicates are removed first, since they can connect the parts. Then the test
+data are separated and put away. Exploration, the choice of features and all decisions use the remaining data. Every learned
+step is placed in a pipeline, which is fitted anew in each fold. At the end the chosen pipeline is trained on all data except
+the test set and evaluated once.
+
+Kapoor and Narayanan found leakage in studies from 17 scientific fields, which affected nearly 300 publications [3]. Most of
+the cases belong to the types described in this and the last chapter. They were not caused by ignorance of complicated
+theory, but by steps that were carried out before the split.
+
+## Summary
+
+Everything that is learned from data is a part of the model and must be learned within the training part. Selecting features
+with all cases produces high accuracies from pure noise. The damage is greatest for steps that use the target and for small
+datasets with many columns.
+
+Duplicates and artificially created rows must not be distributed over training and test parts. The best of many validation
+results is too optimistic, and a test set that is used once gives an honest value. Pipelines carry out the learned steps
+correctly in each fold.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import cross_val_score
+
+for n in (40, 100, 400, 1600):
+    row = []
+    for p in (20, 200, 2000):
+        acc = []
+        for seed in range(5):
+            rng = np.random.default_rng(seed)
+            X, y = rng.normal(size=(n, p)), np.arange(n) % 2
+            acc.append(cross_val_score(LogisticRegression(), SelectKBest(f_classif, k=10).fit_transform(X, y), y, cv=5).mean())
+        row.append(np.mean(acc))
+    print(f"n = {n:>4}: accuracy on noise with 20, 200, 2000 columns:", [f"{a:.2f}" for a in row])
+```
+
+```output
+n =   40: accuracy on noise with 20, 200, 2000 columns: ['0.54', '0.81', '0.93']
+n =  100: accuracy on noise with 20, 200, 2000 columns: ['0.60', '0.76', '0.83']
+n =  400: accuracy on noise with 20, 200, 2000 columns: ['0.53', '0.62', '0.67']
+n = 1600: accuracy on noise with 20, 200, 2000 columns: ['0.53', '0.56', '0.58']
+```
+
+The false accuracy grows with the number of columns and falls with the number of cases. How many cases are needed with 2,000
+columns until the error is below five percentage points? Replace the selection by a pipeline, and check that all values
+return to 50%.
+
+## Exercise
+
+### 1. Inside or outside?
+
+Which steps must be repeated within each fold: (a) converting temperatures from Fahrenheit to Celsius, (b) filling gaps with
+the median, (c) removing rows with an impossible age, (d) combining rare categories, (e) computing the ratio of two columns,
+(f) choosing the limit for outliers from the quantiles?
+
+<details>
+<summary>Solution</summary>
+
+(b), (d) and (f) learn something from several rows and belong inside. (a) and (e) treat each row by itself. (c) also treats
+each row by itself, as long as the limit is fixed by knowledge and not by the data. It must be clear, however, what happens
+to such rows when the model is used.
+</details>
+
+### 2. The expected maximum
+
+Fifty models have the same true accuracy of 80%. Each is evaluated on the same kind of validation set with 400 cases. How
+large is the standard error of a single result? Roughly how large will the best result be if the errors are independent?
+
+*Hint.* The expected maximum of 50 standard normal variables is about $2.25$.
+
+<details>
+<summary>Solution</summary>
+
+The standard error is $\sqrt{0.8 \times 0.2/400} = 0.02$. The best result is about $0.80 + 2.25 \times 0.02 = 0.845$. In
+practice models are evaluated on the same cases and resemble each other, which makes the effect smaller.
+</details>
+
+### 3. A test for leakage by shuffling
+
+If the target is shuffled, no method can predict it. Complete the function, which applies a whole analysis to shuffled
+targets. A result clearly above chance reveals a leak in the analysis.
+
+```
+import numpy as np
+
+def shuffle_check(analysis, X, y, rng, B=10):
+    """analysis(X, y) returns an accuracy. Returns the average for shuffled targets."""
+    return np.mean([... for _ in range(B)])
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from sklearn.datasets import load_breast_cancer
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+def shuffle_check(analysis, X, y, rng, B=10):
+    """analysis(X, y) returns an accuracy. Returns the average for shuffled targets."""
+    return np.mean([analysis(X, rng.permutation(y)) for _ in range(B)])
+
+def faulty(X, y):
+    return cross_val_score(LogisticRegression(max_iter=500), SelectKBest(f_classif, k=10).fit_transform(X, y), y, cv=5).mean()
+
+def correct(X, y):
+    return cross_val_score(make_pipeline(SelectKBest(f_classif, k=10), LogisticRegression(max_iter=500)), X, y, cv=5).mean()
+
+rng = np.random.default_rng(0)
+d = load_breast_cancer()
+pick = np.r_[np.flatnonzero(d.target == 0)[:40], np.flatnonzero(d.target == 1)[:40]]
+X = np.c_[StandardScaler().fit_transform(d.data)[pick], rng.normal(size=(80, 1000))]
+y = d.target[pick]
+for name, f in (("faulty", faulty), ("correct", correct)):
+    print(f"{name:<8} real target {f(X, y):.2f}, shuffled target {shuffle_check(f, X, y, rng):.2f}")
+```
+
+```output
+faulty   real target 0.94, shuffled target 0.82
+correct  real target 0.93, shuffled target 0.50
+```
+
+With the real target both analyses look good. Only the shuffled target reveals the error.
+</details>
+
+### 4. The size of an accidental correlation
+
+Let a column of noise and a target of $n$ cases be independent. Their correlation is approximately normal with the standard
+deviation $1/\sqrt n$. How large is the strongest correlation among 3,000 columns with $n = 60$, if the expected maximum of
+the absolute values of 3,000 standard normal variables is about $3.6$? Compare it with a real effect of $0.3$.
+
+<details>
+<summary>Solution</summary>
+
+The strongest accidental correlation is about $3.6/\sqrt{60} \approx 0.46$. A real correlation of $0.3$ would not even appear
+among the strongest columns. With 60 cases and 3,000 columns a selection by single correlations finds mostly noise, even if
+it is evaluated correctly.
+</details>
+
+## References
+
+1. C. Ambroise and G. J. McLachlan, "Selection bias in gene extraction on the basis of microarray gene-expression data",
+   *Proceedings of the National Academy of Sciences* 99 (2002), 6562–6566,
+   [doi:10.1073/pnas.102102699](https://doi.org/10.1073/pnas.102102699). The error of the first section in published studies.
+   Free.
+2. C. Dwork, V. Feldman, M. Hardt, T. Pitassi, O. Reingold and A. Roth, "The reusable holdout: preserving validity in
+   adaptive data analysis", *Science* 349 (2015), 636–638,
+   [doi:10.1126/science.aaa9375](https://doi.org/10.1126/science.aaa9375). Repeated use of a test set without loss of
+   validity.
+3. S. Kapoor and A. Narayanan, "Leakage and the reproducibility crisis in machine-learning-based science", *Patterns* 4
+   (2023), 100804, [doi:10.1016/j.patter.2023.100804](https://doi.org/10.1016/j.patter.2023.100804). A classification of
+   eight types of leakage. Free.
+4. scikit-learn User Guide,
+   [Common pitfalls and recommended practices](https://scikit-learn.org/stable/common_pitfalls.html). Leakage in code, with
+   corrected versions. Free.

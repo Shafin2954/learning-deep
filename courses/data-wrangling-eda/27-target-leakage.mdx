@@ -1,0 +1,336 @@
+---
+course: data-wrangling-eda
+chapter: 27-target-leakage
+title: "Target Leakage"
+order: 27
+---
+
+## Results that are too good
+
+A hospital trains a model to recognize pneumonia, and one of the columns is "antibiotic prescribed". The model is nearly
+perfect in validation. In use it is worthless, because at the moment of the diagnosis no antibiotic has been prescribed yet.
+The column is a consequence of the target.
+
+**Leakage** means that the training data contain information about the target that will not be available when the model is
+used. Kaufman and co-authors analysed several data mining competitions whose organizers had overlooked such information, while the participants made use of it [1]. Leakage is dangerous because nothing looks wrong. The usual validation confirms
+the excellent result, since the validation data contain the same flaw.
+
+## The moment of prediction
+
+The decisive question for each column is whether its value is known *at the moment of the prediction*, in the form in which
+it stands in the table. To answer it we write down the moment as precisely as possible, for example "when the customer
+submits the application". A feature is legitimate if it was fixed before this moment.
+
+Columns fail the test in several ways. Some are **consequences** of the target, such as the number of reminders in a dataset
+about unpaid loans. Some are **later versions** of a legitimate quantity. The field "number of employees" in a database of
+companies contains today's number, although the prediction concerns the year 2020. Some are **parts** of the target, such as
+the duration of a call when the success of the call is to be predicted. Others are **aggregates** that include the future, as
+in Chapter 26.
+
+## A leak in a well-known dataset
+
+In 1987 a survey in Australia asked 210 travellers which of four means of transport they had chosen, namely plane, train, bus
+or car. For each of the four options the data contain the waiting time, the cost and the travel time. The dataset appears in
+many textbooks. We train a model that gives each option a score, and count how often the option with the highest score is the
+one that was chosen.
+
+```python
+import numpy as np
+import statsmodels.api as sm
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import GroupKFold, cross_val_predict
+
+trips = sm.datasets.modechoice.load_pandas().data
+trips = trips.rename(columns={"ttme": "waiting", "invc": "cost", "invt": "travel", "hinc": "income"})
+
+def hit_rate(columns, data=trips):
+    m = HistGradientBoostingClassifier(max_iter=60, learning_rate=0.05, random_state=0)
+    p = cross_val_predict(m, data[columns], data["choice"], groups=data["individual"], cv=GroupKFold(10), method="predict_proba")[:, 1]
+    best = data.assign(p=p).sort_values("p").groupby("individual").tail(1)
+    return best["choice"].mean()
+
+print(f"most frequent choice: {trips.groupby('mode')['choice'].mean().max():.0%}")
+print(f"cost, travel time, waiting time, income: {hit_rate(['mode', 'cost', 'travel', 'waiting', 'income']):.0%} correct")
+print(f"waiting time alone:                      {hit_rate(['mode', 'waiting']):.0%} correct")
+```
+
+```output
+most frequent choice: 30%
+cost, travel time, waiting time, income: 92% correct
+waiting time alone:                      88% correct
+```
+
+A hit rate of more than 90% for a decision that depends on taste, habit and luggage is suspicious. The cross-validation keeps
+the four rows of each traveller together, so the evaluation is not at fault. The model must have found something in the
+columns. We look at the values themselves.
+
+```python
+air = trips[trips["mode"] == 1]
+for chosen in (1, 0):
+    v = air["waiting"][air["choice"] == chosen].astype(int).value_counts()
+    print(f"waiting time for the plane, {'chosen    ' if chosen else 'not chosen'}: {v.head(6).to_dict()}")
+trips["round"] = trips["travel"] % 5 == 0
+print("travel time is a multiple of 5:", trips.groupby("choice")["round"].mean().round(2).to_dict())
+```
+
+```output
+waiting time for the plane, chosen    : {45: 10, 30: 10, 60: 7, 90: 5, 75: 4, 40: 4}
+waiting time for the plane, not chosen: {69: 77, 64: 75}
+travel time is a multiple of 5: {0.0: 0.23, 1.0: 0.96}
+```
+
+![Travel times of chosen and rejected options by their remainder modulo 5](/figures/data-wrangling-eda/mode-choice-leak.png)
+*Figure 1. Remainder of the travel time in minutes after division by 5. Times of chosen options are almost always multiples of 5, those of rejected options are not.*
+
+All travellers who did *not* fly have a waiting time of 64 or 69 minutes, and nobody who did fly has one of these values. The most likely explanation is that the travellers reported the times of their own trip, rounded to five minutes, whereas the values for the three other options were derived from data on the transport networks, as the description of the dataset says. The form of the number thus reveals the choice. A tree model finds
+such traces without being asked.
+
+For the original purpose, a linear model of choice with few parameters, the flaw does little harm. For a flexible model it is
+fatal. In a new case, before the decision, all four options would have calculated times.
+
+Repairing a leak of this kind is difficult. We can replace the waiting time by the same value for all travellers and round
+all travel times, so that the traces disappear.
+
+```python
+clean = trips.copy()
+clean["waiting"] = clean.groupby("mode")["waiting"].transform("median")
+for c in ("travel", "cost"):
+    clean[c] = np.round(clean[c] / 30) * 30                       # coarse values for reported and calculated numbers
+print(f"after removing the traces: {hit_rate(['mode', 'cost', 'travel', 'waiting', 'income'], clean):.0%} correct")
+```
+
+```output
+after removing the traces: 73% correct
+```
+
+The hit rate falls from 92% to 73%. This is a more plausible value for such a decision, but we cannot be sure that it is right. Reported costs and times may differ systematically from calculated ones even after rounding. A leak that lies in the origin of the data can often only be removed by collecting the data in a different way.
+
+## Traces in the order of the rows
+
+Files are often sorted, and the order can contain the target. The survey about extramarital affairs of Chapter 14 is an
+example.
+
+```python
+fair = sm.datasets.fair.load_pandas().data
+affair = (fair["affairs"] > 0).to_numpy()
+print("affairs among the first 2,053 rows:", affair[:2053].mean(), " among the others:", affair[2053:].mean())
+```
+
+```output
+affairs among the first 2,053 rows: 1.0  among the others: 0.0
+```
+
+The row number predicts the target without error. It would hardly be used as a feature on purpose. It can slip in through an
+index that was saved as a column, through identification numbers that were assigned in the order of the rows, or through a
+"time" that was created while the file was written. Identification numbers are therefore removed, or it is at least checked
+whether they are related to the target. A sorted file must also be shuffled before it is divided into folds without
+stratification.
+
+## How to find leaks
+
+Leaks are found by distrust and by a few routine checks. The first check is the **size of the result**. Before modelling we
+write down what accuracy would be plausible, from published studies or from the performance of experts. A result far above it
+is examined before it is reported.
+
+The second check looks at **single features**. We compute the quality of a small model for each column alone. In real
+problems a single column rarely gives an area under the ROC curve (AUC) above 0.9.
+
+```python
+from sklearn.model_selection import cross_val_score
+
+rng = np.random.default_rng(0)
+n = 4000
+income, debt = rng.normal(0, 1, n), rng.normal(0, 1, n)
+default = rng.random(n) < 1 / (1 + np.exp(1.5 + income - debt))
+loans = {"income": income, "debt": debt, "age": rng.normal(40, 10, n), "number of reminders": rng.poisson(0.1 + 2 * default),
+         "account closed": (default & (rng.random(n) < 0.9)) | (rng.random(n) < 0.02), "customer number": np.arange(n)}
+for name, v in loans.items():
+    m = HistGradientBoostingClassifier(max_iter=30, random_state=0)
+    auc = cross_val_score(m, np.asarray(v, float)[:, None], default, cv=5, scoring="roc_auc").mean()
+    print(f"{name:<20} AUC alone {auc:.2f}{'   <- examine' if auc > 0.8 else ''}")
+```
+
+```output
+income               AUC alone 0.68
+debt                 AUC alone 0.68
+age                  AUC alone 0.49
+number of reminders  AUC alone 0.92   <- examine
+account closed       AUC alone 0.94   <- examine
+customer number      AUC alone 0.49
+```
+
+The third check follows the **time**. For each column we find out when the value is written and whether it is changed later.
+This requires a conversation with the people who maintain the database, and it is often the most productive hour of a
+project. Gaps are informative too. If a field is filled only for completed cases, the fact that it is filled is a leak.
+
+The fourth check is a **trial under real conditions**. The model makes predictions for new cases, which are stored before the
+outcome is known. If the results are clearly worse than in validation, leakage is one of the first suspects, together with a
+change of the data (Chapter 30).
+
+## Legitimate proxies
+
+Not every strong feature is a leak. The blood sugar level is an excellent predictor of diabetes, because the disease is
+defined by it. If the level is measured before the prediction, it may be used. The question is then whether the task makes
+sense, since a model is hardly needed for it. The criterion remains the moment of prediction and not the strength of the
+relation.
+
+A borderline case are quantities that are influenced by the use of the model itself. If a bank rejects applicants because of
+a score, no outcome is known for them, and the next training data contain only accepted customers. This is not leakage but a
+selection, and it requires other remedies, such as accepting a small random sample.
+
+## Summary
+
+Leakage is information about the target in the training data that will be missing at the moment of prediction. It comes from
+consequences of the target, later versions of values, aggregates over the future, and traces in the form or the order of the
+data. Validation does not reveal it, because the validation data have the same flaw.
+
+For each column one asks when its value is fixed. Suspiciously good results, single columns with very high predictive power,
+and filled or round values that depend on the outcome are warning signs. In a well-known dataset on the choice of transport
+the rounding of the numbers reveals the target.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import statsmodels.api as sm
+from sklearn.tree import DecisionTreeClassifier, export_text
+
+trips = sm.datasets.modechoice.load_pandas().data
+X = trips[["invt"]].assign(remainder=trips["invt"] % 5, waiting=trips["ttme"])
+tree = DecisionTreeClassifier(max_depth=3, min_samples_leaf=20, random_state=0).fit(X, trips["choice"])
+print(export_text(tree, feature_names=["travel time", "remainder mod 5", "waiting time"]))
+print(f"accuracy on the single options: {tree.score(X, trips['choice']):.2f}, always 'not chosen': {1 - trips['choice'].mean():.2f}")
+```
+
+```output
+|--- remainder mod 5 <= 0.50
+|   |--- waiting time <= 32.00
+|   |   |--- waiting time <= 0.50
+|   |   |   |--- class: 1.0
+|   |   |--- waiting time >  0.50
+|   |   |   |--- class: 1.0
+|   |--- waiting time >  32.00
+|   |   |--- travel time <= 347.50
+|   |   |   |--- class: 1.0
+|   |   |--- travel time >  347.50
+|   |   |   |--- class: 0.0
+|--- remainder mod 5 >  0.50
+|   |--- waiting time <= 29.50
+|   |   |--- travel time <= 308.50
+|   |   |   |--- class: 0.0
+|   |   |--- travel time >  308.50
+|   |   |   |--- class: 0.0
+|   |--- waiting time >  29.50
+|   |   |--- waiting time <= 51.50
+|   |   |   |--- class: 0.0
+|   |   |--- waiting time >  51.50
+|   |   |   |--- class: 0.0
+
+accuracy on the single options: 0.89, always 'not chosen': 0.75
+```
+
+A small tree shows which traces a model uses. Apply the same method to the column `invc` (the cost), and find out whether it
+contains a similar trace. How would you have noticed the problem without knowing of it?
+
+## Exercise
+
+### 1. Which columns may be used?
+
+A model is to predict, at the time of booking, whether a hotel reservation will be cancelled. Judge the columns: date of
+booking, date of arrival, room type *assigned*, room type *reserved*, number of special requests, status "checked out",
+average price of the stay.
+
+<details>
+<summary>Solution</summary>
+
+The date of booking, the date of arrival and the reserved room type are known. The assigned room type is often fixed only on
+arrival and then differs from the reserved one mainly for guests who actually came, so it is a leak. The special requests are
+allowed in the number at the time of booking, and a database usually contains the final number. The status is the target
+itself. The average price may change with later modifications and must be taken as of the day of booking.
+</details>
+
+### 2. Too good?
+
+A model that predicts from credit card data whether a person will divorce within a year reaches an AUC of 0.99. Name three
+possible leaks.
+
+<details>
+<summary>Solution</summary>
+
+Payments to divorce lawyers during the year in question, a change of the name or of the joint account after the separation,
+or a status field that was updated later. In addition, couples might have been selected differently in the two groups, for
+instance divorced persons from a court register and others from a different source, so that the model recognizes the source.
+</details>
+
+### 3. An automatic search
+
+Complete the function, which computes for each column how well its *form* predicts the target. The form is described by the
+remainder modulo 5, by whether the value is missing, and by how often the value occurs in the column.
+
+```
+import numpy as np
+import pandas as pd
+
+def form_features(col):
+    v = pd.Series(col, dtype=float)
+    return pd.DataFrame({"missing": ..., "mod5": ..., "frequency": ...})
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import GroupKFold, cross_val_score
+
+def form_features(col):
+    v = pd.Series(col, dtype=float)
+    return pd.DataFrame({"missing": v.isna().astype(float), "mod5": v % 5, "frequency": v.map(v.value_counts())})
+
+trips = sm.datasets.modechoice.load_pandas().data
+for name in ("ttme", "invc", "invt", "gc", "hinc"):
+    m = HistGradientBoostingClassifier(max_iter=30, random_state=0)
+    auc = cross_val_score(m, form_features(trips[name]), trips["choice"], groups=trips["individual"], cv=GroupKFold(5), scoring="roc_auc")
+    print(f"{name:<5} AUC from the form alone {auc.mean():.2f}")
+```
+
+```output
+ttme  AUC from the form alone 0.96
+invc  AUC from the form alone 0.65
+invt  AUC from the form alone 0.89
+gc    AUC from the form alone 0.59
+hinc  AUC from the form alone 0.50
+```
+
+The waiting time and the travel time reveal the choice by their form. The household income has the same value in all four
+rows of a traveller and can tell nothing about the option.
+</details>
+
+### 4. An honest upper limit
+
+Suppose that even the best possible model of a yes-or-no target gives the probability $0.7$ or $0.3$, each in half of the
+cases. What is the highest accuracy that can be reached on average? What does an accuracy of 90% on a large validation set
+mean?
+
+<details>
+<summary>Solution</summary>
+
+The best decision is right with probability $0.7$ in every case, so the accuracy cannot exceed 70%. A result of 90% on many
+cases is impossible with the information that was assumed. The data must contain additional information, which is either a
+better legitimate feature or a leak.
+</details>
+
+## References
+
+1. S. Kaufman, S. Rosset, C. Perlich and O. Stitelman, "Leakage in data mining: formulation, detection, and avoidance", *ACM
+   Transactions on Knowledge Discovery from Data* 6 (2012), 15,
+   [doi:10.1145/2382577.2382579](https://doi.org/10.1145/2382577.2382579). Definition, examples from competitions, and a
+   method of avoidance.
+2. S. Kapoor and A. Narayanan, "Leakage and the reproducibility crisis in machine-learning-based science", *Patterns* 4
+   (2023), 100804, [doi:10.1016/j.patter.2023.100804](https://doi.org/10.1016/j.patter.2023.100804). A survey of leaks in
+   published research from many fields, with a checklist. Free.
+3. statsmodels, [Datasets](https://www.statsmodels.org/stable/datasets/index.html). Description and source of the travel
+   survey. Free.

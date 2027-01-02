@@ -1,0 +1,340 @@
+---
+course: data-wrangling-eda
+chapter: 24-dates-cycles
+title: "Dates, Times, and Cycles"
+order: 24
+---
+
+## What a date contains
+
+To a computer a point in time is a single number, usually the seconds since 1 January 1970. In this form it tells a model
+only which events are later than others. Most of what matters is hidden in it. People buy more before a holiday, travel in
+the morning and heat in winter. The task of this chapter is to express such regularities as features.
+
+A date offers three kinds of information. It has a position on the **time line**, which is needed for trends. It has a
+position in several **cycles**, namely the day, the week and the year. And it has **distances** to other events, such as the
+days since the last purchase.
+
+## Parts of a date
+
+The library pandas extracts the parts of a date through the accessor `dt`.
+
+```python
+import numpy as np
+import pandas as pd
+
+t = pd.Series(pd.to_datetime(["2024-02-29 23:30", "2024-12-30 08:15", "2025-01-01 00:00"]))
+parts = pd.DataFrame({"year": t.dt.year, "month": t.dt.month, "day": t.dt.day, "weekday": t.dt.dayofweek, "hour": t.dt.hour,
+                      "day of year": t.dt.dayofyear, "ISO week": t.dt.isocalendar().week, "month end": t.dt.is_month_end})
+print(parts.to_string())
+```
+
+```output
+   year  month  day  weekday  hour  day of year  ISO week  month end
+0  2024      2   29        3    23           60         9       True
+1  2024     12   30        0     8          365         1      False
+2  2025      1    1        2     0            1         1      False
+```
+
+The weekday is counted from 0 for Monday to 6 for Sunday. The week number has a trap. The 30th of December 2024 belongs to
+week 1 of the year 2025, because weeks are not divided between years. A feature "year and week" built from the two columns
+would place this day at the beginning of 2024.
+
+Not every part is useful. The day of the month matters for salaries and rents and hardly for the weather. The year as a
+feature of a tree model is dangerous, since future years lie outside the range of the training data.
+
+## Time zones
+
+A time without a zone is ambiguous. The moment at which it is noon in Dhaka is 6 o'clock in London in winter and 7 o'clock in
+summer. Two rules avoid most errors. Points in time are *stored* in the universal time UTC. For features of human behaviour,
+such as the hour of the day, they are *converted* to the local time.
+
+```python
+utc = pd.Series(pd.to_datetime(["2024-03-30 22:30", "2024-03-31 00:30", "2024-03-31 01:30"]).tz_localize("UTC"))
+print(pd.DataFrame({"Dhaka": utc.dt.tz_convert("Asia/Dhaka").astype(str), "Berlin": utc.dt.tz_convert("Europe/Berlin").astype(str)}).to_string())
+local = pd.Series(pd.to_datetime(["2024-03-30 12:00", "2024-03-31 12:00"]).tz_localize("Europe/Berlin"))
+print("from noon to noon in Berlin:", local.diff().iloc[1])
+```
+
+```output
+                       Dhaka                     Berlin
+0  2024-03-31 04:30:00+06:00  2024-03-30 23:30:00+01:00
+1  2024-03-31 06:30:00+06:00  2024-03-31 01:30:00+01:00
+2  2024-03-31 07:30:00+06:00  2024-03-31 03:30:00+02:00
+from noon to noon in Berlin: 0 days 23:00:00
+```
+
+In Berlin the clock jumps from 2 to 3 o'clock in the night of 31 March, and the day has only 23 hours. In autumn one hour
+occurs twice. Counts per hour and daily sums show strange values on these days. Bangladesh has no such change at present. It
+did have one in 2009. The rules of all countries are collected in the time zone database [1], which is updated several times
+a year.
+
+## Hours on a circle
+
+As a number, hour 23 and hour 0 are as far apart as possible. In reality they are neighbours. A linear model with the feature
+"hour" draws a line from midnight to midnight and must jump at the end. The remedy is to place the hours on a circle, like on
+a clock face. For a cycle of length $T$ we use two features,
+
+$$
+s = \sin\frac{2\pi t}{T}, \qquad c = \cos\frac{2\pi t}{T} . \tag{1}
+$$
+
+Both are needed. The sine alone has the same value at two different hours, for example at 1 and 11. The distance between two
+points $(s, c)$ depends only on the time between them, and across midnight it is correct.
+
+![Hours of the day as a number line and on a circle](/figures/data-wrangling-eda/hour-circle.png)
+*Figure 1. As numbers, 23 and 1 are 22 apart. On the circle given by sine and cosine they are close neighbours.*
+
+A linear model with $s$ and $c$ can represent every wave with a single maximum and a single minimum per cycle, in any
+position and of any height, since $a\sin\omega t + b\cos\omega t = A\sin(\omega t + \varphi)$ with $A = \sqrt{a^2 + b^2}$.
+Real cycles are often less regular. The demand for electricity has a peak in the morning and another in the evening. We then
+add waves of half, a third or a quarter of the length, $\sin\frac{2\pi k t}{T}$ and $\cos\frac{2\pi k t}{T}$ for
+$k = 1, \dots, K$. These are the first terms of a **Fourier series**.
+
+```python
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import LinearRegression
+
+rng = np.random.default_rng(0)
+hours = np.arange(24 * 7 * 20)
+h = hours % 24
+profile = 10 + 4 * np.exp(-((h - 8) / 2)**2) + 6 * np.exp(-((h - 19) / 3)**2) - 5 * np.exp(-((h - 3) / 3)**2)
+y = profile + rng.normal(0, 1, len(h))                            # hourly demand of a small town
+train = hours < 24 * 7 * 14
+
+def fourier(t, T, K):
+    return np.column_stack([f(2 * np.pi * k * t / T) for k in range(1, K + 1) for f in (np.sin, np.cos)])
+
+features = {"hour as a number": h[:, None], "1 wave": fourier(h, 24, 1), "2 waves": fourier(h, 24, 2), "4 waves": fourier(h, 24, 4),
+            "24 indicator columns": np.eye(24)[h]}
+for name, Z in features.items():
+    pred = LinearRegression().fit(Z[train], y[train]).predict(Z[~train])
+    print(f"linear model, {name:<21} {Z.shape[1]:>2} columns, test RMSE {((pred - y[~train])**2).mean()**0.5:.2f}")
+pred = HistGradientBoostingRegressor(random_state=0).fit(h[train, None], y[train]).predict(h[~train, None])
+print(f"boosted trees, hour as a number {((pred - y[~train])**2).mean()**0.5:20.2f}")
+```
+
+```output
+linear model, hour as a number       1 columns, test RMSE 2.30
+linear model, 1 wave                 2 columns, test RMSE 2.57
+linear model, 2 waves                4 columns, test RMSE 1.15
+linear model, 4 waves                8 columns, test RMSE 1.04
+linear model, 24 indicator columns  24 columns, test RMSE 1.02
+boosted trees, hour as a number                 1.02
+```
+
+The noise has the standard deviation 1, so no model can do better than about 1. The profile has two peaks. A single wave
+cannot follow them and is no better than a line, whereas four waves with eight columns almost reach the limit. Indicator
+columns reach it too and need 24 weights, and the smooth connection of neighbouring hours is not used. Trees do not need the
+circle. They can cut the number line anywhere, and a few splits separate the hours correctly.
+
+![Average daily profile and the fits with one, two and four waves](/figures/data-wrangling-eda/fourier-profile.png)
+*Figure 2. The daily profile of the simulated demand (points: hourly averages) and its approximation by one, two and four waves. (Simulated data.)*
+
+## Weekdays, holidays, and special days
+
+The days of the week do not lie on a smooth curve. Friday and Saturday may differ more than Monday and Thursday. Seven
+indicator columns, or a single one for the weekend, are usually better than a wave. The weekend itself depends on the
+country. In Bangladesh it is Friday and Saturday.
+
+Public holidays change demand, traffic and working hours more than any ordinary day, and they must be taken from a calendar.
+Some have a fixed date. Others, such as Easter, Eid or the Chinese New Year, move from year to year in the common calendar.
+Eid moves forward by 10 to 11 days every year, so that a model with the day of the year as a feature cannot learn it. Useful
+features are an indicator for the day itself and the number of days until the next holiday and since the last one, because
+purchases are often made in advance.
+
+## Distances in time
+
+Differences between two dates are often the strongest features. The age at the time of an application, the days since the
+last visit, the duration of a contract and the time between order and delivery are examples. They describe a state that has
+the same meaning in every year, whereas the dates themselves do not repeat.
+
+```python
+visits = pd.DataFrame({"patient": ["a", "a", "a", "b", "b"],
+                       "date": pd.to_datetime(["2024-01-10", "2024-01-24", "2024-06-01", "2024-03-05", "2024-03-06"])})
+visits = visits.sort_values(["patient", "date"])
+by = visits.groupby("patient")["date"]
+visits["days since last"] = by.diff().dt.days
+visits["days since first"] = (visits["date"] - by.transform("first")).dt.days
+visits["visit number"] = by.cumcount() + 1
+print(visits.to_string(index=False))
+```
+
+```output
+patient       date  days since last  days since first  visit number
+      a 2024-01-10              NaN                 0             1
+      a 2024-01-24             14.0                14             2
+      a 2024-06-01            129.0               143             3
+      b 2024-03-05              NaN                 0             1
+      b 2024-03-06              1.0                 1             2
+```
+
+The first visit of a patient has no predecessor, and its distance is missing. This gap has a meaning (Chapter 8) and should
+not be filled with 0, which would stand for a visit on the same day.
+
+Each distance must use only events that were known at the time of the prediction. The number of days until the *next* visit
+is not available on the day of a visit. Chapter 27 treats such errors.
+
+## A trend outside the training range
+
+If a quantity grows from year to year, the time itself is a useful feature. A linear model can continue a trend, though only
+as a straight line. Trees cannot continue it at all, since their prediction outside the range is the value of the last leaf.
+
+```python
+import statsmodels.api as sm
+
+co2 = sm.datasets.co2.load_pandas().data["co2"].interpolate("time")
+years = (co2.index - co2.index[0]).days.to_numpy() / 365.25
+Z = np.column_stack([years, years**2, fourier(years, 1, 3)])
+past = co2.index < "1997-01-01"
+for name, m in (("trend and waves, linear", LinearRegression()), ("boosted trees", HistGradientBoostingRegressor(random_state=0))):
+    e = m.fit(Z[past], co2[past]).predict(Z[~past]) - co2[~past]
+    print(f"{name:<24} RMSE {np.sqrt((e**2).mean()):.2f} ppm, average error {e.mean():.2f} ppm")
+```
+
+```output
+trend and waves, linear  RMSE 1.41 ppm, average error 1.22 ppm
+boosted trees            RMSE 5.72 ppm, average error -5.12 ppm
+```
+
+The linear model with a curved trend and three yearly waves predicts up to five years in advance with an error of 1.4 parts
+per million. The trees remain at the level of 1996 and are too low by 5 units on average. The usual remedy is to predict the
+*difference* from an earlier value with trees, or to remove the trend first.
+
+## Summary
+
+A date is a position on the time line, a position in several cycles, and the starting point of distances to other events.
+Points in time are stored in UTC and converted to local time for features of human behaviour.
+
+Cycles are represented by sine and cosine, with additional shorter waves for irregular shapes. Trees work with the plain hour
+or weekday. Holidays come from a calendar. Distances between events are often the strongest features. Trends can be continued
+by linear models and not by trees.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import statsmodels.api as sm
+from sklearn.linear_model import LinearRegression
+
+spots = sm.datasets.sunspots.load_pandas().data                    # yearly number of sunspots since 1700
+t, y = spots["YEAR"].to_numpy(), np.sqrt(spots["SUNACTIVITY"].to_numpy())
+def fit(T, K=2):
+    Z = np.column_stack([f(2 * np.pi * k * t / T) for k in range(1, K + 1) for f in (np.sin, np.cos)])
+    return LinearRegression().fit(Z, y).score(Z, y)
+lengths = np.arange(5, 20, 0.05)
+scores = np.array([fit(T) for T in lengths])
+for T in (9, 10, 11, 12):
+    print(f"cycle of {T} years: explained variance {fit(T):.2f}")
+print(f"best length {lengths[scores.argmax()]:.2f} years with {scores.max():.2f}")
+```
+
+```output
+cycle of 9 years: explained variance 0.00
+cycle of 10 years: explained variance 0.13
+cycle of 11 years: explained variance 0.32
+cycle of 12 years: explained variance 0.06
+best length 11.00 years with 0.32
+```
+
+The data themselves reveal the length of the cycle. A fixed cycle explains only a third of the variance, because the real
+cycles differ in length and height. Fit the first and the second half of the series separately, and compare the best lengths.
+
+## Exercise
+
+### 1. Distance on the circle
+
+Compute the distance between the points (1) for the hours 23 and 1, and for the hours 6 and 18.
+
+*Hint.* Two points on the unit circle with the angle $\theta$ between them have the distance $2\sin(\theta/2)$.
+
+<details>
+<summary>Solution</summary>
+
+Two hours correspond to the angle $2\pi \cdot 2/24 = \pi/6$, and the distance is $2\sin(\pi/12) \approx 0.52$. Twelve hours
+correspond to the angle $\pi$ and the distance 2, the largest possible.
+</details>
+
+### 2. Choosing features
+
+Which features of time would you use to predict (a) the number of calls in an emergency room per hour, (b) the price of a
+used car, (c) the sales of ice cream per day?
+
+<details>
+<summary>Solution</summary>
+
+(a) The local hour with several waves, indicators for weekdays and holidays, perhaps the season. (b) The age of the car, and
+the date of the sale for the general price level. (c) Yearly waves, the weekday, holidays and school vacations, and above all
+the temperature, for which at the time of prediction only a forecast is available.
+</details>
+
+### 3. Reading the peak
+
+A model contains $a\sin\omega t + b\cos\omega t$ with $\omega = 2\pi/24$. Complete the function that returns the height and
+the time of the maximum.
+
+```
+import numpy as np
+
+def peak(a, b, T=24):
+    height = ...
+    time = (np.arctan2(a, b) * T / (2 * np.pi)) % T
+    return height, time
+```
+
+Explain why `arctan2(a, b)` is the right angle.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def peak(a, b, T=24):
+    height = np.hypot(a, b)
+    time = (np.arctan2(a, b) * T / (2 * np.pi)) % T
+    return height, time
+
+t = np.linspace(0, 24, 24001)
+for a, b in ((3, 4), (-3, 4), (-1, -1)):
+    wave = a * np.sin(2 * np.pi * t / 24) + b * np.cos(2 * np.pi * t / 24)
+    h, when = peak(a, b)
+    print(f"a = {a:>2}, b = {b:>2}: height {h:.3f} at {when:.2f} h; on the grid {wave.max():.3f} at {t[wave.argmax()]:.2f} h")
+```
+
+```output
+a =  3, b =  4: height 5.000 at 2.46 h; on the grid 5.000 at 2.46 h
+a = -3, b =  4: height 5.000 at 21.54 h; on the grid 5.000 at 21.54 h
+a = -1, b = -1: height 1.414 at 15.00 h; on the grid 1.414 at 15.00 h
+```
+
+With $a = A\sin\psi$ and $b = A\cos\psi$ the sum is
+$A(\sin\psi\sin\omega t + \cos\psi\cos\omega t) = A\cos(\omega t - \psi)$. It is largest at $\omega t = \psi$, and $\psi$ is
+the angle with sine proportional to $a$ and cosine proportional to $b$.
+</details>
+
+### 4. Number of waves
+
+The cycle consists of 24 hourly values. Show that 12 waves (with one column omitted) can represent every possible profile.
+What speaks for using fewer?
+
+<details>
+<summary>Solution</summary>
+
+For $k = 12$ the sine is $\sin(\pi t) = 0$ at all whole hours and can be omitted. Together with the constant there are
+$1 + 2 \cdot 11 + 1 = 24$ columns. The columns are orthogonal over the 24 hours, so they are linearly independent and span
+all vectors with 24 entries. The model is then equivalent to 24 indicator columns. With fewer waves there are fewer weights
+to estimate, and the fitted profile is smooth, which reduces the variance when data are scarce.
+</details>
+
+## References
+
+1. Internet Assigned Numbers Authority, [Time Zone Database](https://www.iana.org/time-zones). The source of the rules used
+   by nearly all software. Free.
+2. pandas User Guide, [Time series and date functionality](https://pandas.pydata.org/docs/user_guide/timeseries.html).
+   Parsing, zones, resampling, and calendars. Free.
+3. scikit-learn,
+   [Time-related feature engineering](https://scikit-learn.org/stable/auto_examples/applications/plot_cyclical_feature_engineering.html).
+   A worked comparison of sine and cosine, splines and trees on the demand for rental bicycles. Free.
+4. R. J. Hyndman and G. Athanasopoulos, [*Forecasting: Principles and Practice*](https://otexts.com/fpp3/), 3rd ed., Chapter 7.
+   Trends, seasonal indicators, holidays and Fourier terms in regression. Free online.

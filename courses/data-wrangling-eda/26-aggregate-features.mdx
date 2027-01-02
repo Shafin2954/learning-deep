@@ -1,0 +1,321 @@
+---
+course: data-wrangling-eda
+chapter: 26-aggregate-features
+title: "Features from Related Rows"
+order: 26
+---
+
+## One row for each customer
+
+A shop wants to predict which customers will buy again in the next month. The model needs one row for each customer. The
+database contains one row for each purchase. Between the two lies a step that is often more important than the choice of the
+model, namely the condensation of many rows into a few meaningful numbers.
+
+Such features are called **aggregates**. They are formed by three choices: the group (a customer, a shop, a day), the period
+(the last 30 days, all time), and the function (count, sum, average, maximum, time since the last event).
+
+## Sums, counts, and recency
+
+We create purchases of 2,000 customers over a year. Every customer has an individual rate of purchases, and some of them stop
+buying at an unknown time.
+
+```python
+import numpy as np
+import pandas as pd
+
+rng = np.random.default_rng(0)
+start = pd.Timestamp("2024-01-01")
+rows = []
+for c in range(2000):
+    rate = rng.gamma(2, 0.01)                                     # purchases per day
+    leaves = rng.exponential(300)                                 # day on which the customer stops buying
+    days = np.cumsum(rng.exponential(1 / rate, 80))
+    days = days[days < min(leaves, 365)]
+    rows += [(c, start + pd.Timedelta(days=float(d)), float(np.round(rng.lognormal(3, 0.5), 2))) for d in days]
+buys = pd.DataFrame(rows, columns=["customer", "time", "amount"])
+
+def features(buys, cutoff):
+    past = buys[buys["time"] < cutoff]                            # nothing after the cutoff may be used
+    g = past.groupby("customer")
+    f = pd.DataFrame({"count": g.size(), "total": g["amount"].sum(), "average": g["amount"].mean(),
+                      "days_since_last": (cutoff - g["time"].max()).dt.days, "days_since_first": (cutoff - g["time"].min()).dt.days})
+    recent = past[past["time"] >= cutoff - pd.Timedelta(days=30)]
+    f["count_30d"] = recent.groupby("customer").size().reindex(f.index, fill_value=0)
+    return f
+
+cutoff = pd.Timestamp("2024-10-01")
+X = features(buys, cutoff)
+future = buys[(buys["time"] >= cutoff) & (buys["time"] < cutoff + pd.Timedelta(days=30))]
+y = X.index.isin(future["customer"]).astype(int)
+print(f"{len(buys):,} purchases, {len(X):,} customers with a past, {y.mean():.0%} buy in the next 30 days")
+print(X.head(3).round(1).to_string())
+```
+
+```output
+8,379 purchases, 1,555 customers with a past, 21% buy in the next 30 days
+          count  total  average  days_since_last  days_since_first  count_30d
+customer
+0             1   27.5     27.5              273               273          0
+1             4   89.1     22.3               63               254          0
+2             1   20.0     20.0              234               234          0
+```
+
+Marketing departments have used three of these numbers for decades under the name RFM: recency, frequency and monetary value.
+In the function two details deserve attention. The count of the last 30 days is missing for customers without a recent
+purchase and must be filled with 0, because here the absence of rows means "no purchase". The average of an empty group, by
+contrast, is really unknown.
+
+## The cutoff
+
+The variable `cutoff` is the most important line of the program. It divides the time line into two parts. Features come from
+the time before, and the target comes from the time after. In this way each row of the training table shows exactly what
+would have been known on that day. Such a table is called **point-in-time correct**.
+
+![Purchases of five customers with the cutoff between features and target](/figures/data-wrangling-eda/cutoff-timeline.png)
+*Figure 1. Purchases of five customers. Features are computed from the blue points before the cutoff. The target asks whether there is an orange point in the 30 days after it. (Simulated data.)*
+
+Without the cutoff the features would contain the future. The following comparison computes the same features once correctly
+and once from the whole year.
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import cross_val_score
+
+def auc(X, y):
+    m = HistGradientBoostingClassifier(max_iter=60, learning_rate=0.05, random_state=0)
+    return cross_val_score(m, X, y, cv=5, scoring="roc_auc").mean()
+
+print(f"count only                 AUC {auc(X[['count']], y):.3f}")
+print(f"count and time since last  AUC {auc(X[['count', 'days_since_last']], y):.3f}")
+print(f"all features               AUC {auc(X, y):.3f}")
+wrong = features(buys, pd.Timestamp("2025-01-01")).loc[X.index]
+print(f"features from the whole year (wrong) AUC {auc(wrong, y):.3f}")
+```
+
+```output
+count only                 AUC 0.765
+count and time since last  AUC 0.821
+all features               AUC 0.803
+features from the whole year (wrong) AUC 0.967
+```
+
+The time since the last purchase improves the prediction considerably beyond the number of purchases. A customer with many
+purchases, the last of which lies half a year back, has probably left. Adding all the other features brings no further gain
+with only 1,555 rows. The wrong version looks far better in the validation and is worthless in practice, since on 1 October
+nobody knows the purchases of November.
+
+## Several cutoffs
+
+One cutoff gives one row for each customer. With several cutoffs, for example the first day of each month, the same customer
+appears several times, each time with the features and the target of that date. The training set becomes larger, and the
+model sees different seasons.
+
+```python
+parts = []
+for cut in pd.date_range("2024-04-01", "2024-09-01", freq="MS"):
+    f = features(buys, cut)
+    nxt = buys[(buys["time"] >= cut) & (buys["time"] < cut + pd.Timedelta(days=30))]
+    parts.append(f.assign(cutoff=cut, target=f.index.isin(nxt["customer"]).astype(int)))
+train = pd.concat(parts).reset_index()
+print(f"{len(train):,} training rows from {train['cutoff'].nunique()} cutoffs and {train['customer'].nunique():,} customers")
+
+from sklearn.metrics import roc_auc_score
+columns = list(X.columns)
+m = HistGradientBoostingClassifier(max_iter=60, learning_rate=0.05, random_state=0).fit(train[columns], train["target"])
+print(f"trained on April to September, tested on October: AUC {roc_auc_score(y, m.predict_proba(X[columns])[:, 1]):.3f}")
+```
+
+```output
+8,751 training rows from 6 cutoffs and 1,548 customers
+trained on April to September, tested on October: AUC 0.824
+```
+
+This arrangement also gives an honest test. The model is trained on earlier cutoffs and tested on a later one, as in its
+later use. The period of the target must not overlap with the test period. The target of the cutoff of 1 September ends on 30
+September, immediately before the test begins. Rows of the same customer are not independent, which matters for a
+cross-validation within the training set (Chapter 29).
+
+## Running values
+
+If a feature is needed for each single event, for example for each payment the average of the earlier payments, the aggregate
+runs along the time line. The current row must be excluded.
+
+```python
+b = buys.sort_values(["customer", "time"]).copy()
+g = b.groupby("customer")["amount"]
+b["earlier_count"] = g.cumcount()
+b["earlier_mean"] = (g.cumsum() - b["amount"]) / b["earlier_count"].where(b["earlier_count"] > 0)
+b["ratio"] = b["amount"] / b["earlier_mean"]
+print(b[b["customer"] == 1][["time", "amount", "earlier_count", "earlier_mean", "ratio"]].head(5)
+      .assign(time=lambda d: d["time"].dt.date).round(2).to_string(index=False))
+```
+
+```output
+      time  amount  earlier_count  earlier_mean  ratio
+2024-01-20   27.29              0           NaN    NaN
+2024-01-21   18.61              1         27.29   0.68
+2024-05-08    9.61              2         22.95   0.42
+2024-07-29   33.60              3         18.50   1.82
+2024-12-26    7.63              4         22.28   0.34
+```
+
+The ratio compares a payment with the usual payments of the same person. A payment of 90 is remarkable for somebody who
+normally spends 15, and ordinary for somebody else. Such **relative** features are the core of many systems for detecting
+fraud. The same idea applies to prices relative to the average of the district, or to the marks of a pupil relative to the
+class.
+
+Two frequent errors are avoided in the program. The cumulative sum contains the current value, which is subtracted. And the
+first payment of each customer has no predecessor, so its value is missing and not zero.
+
+## Smoothed rates
+
+A rate computed from few rows is unreliable. A customer who returned the only article ever ordered has a return rate of 100%.
+As in target encoding (Chapter 23) the remedy is shrinkage. To the observed counts we add a few imaginary cases with the
+overall rate. The number of rows is supplied as a further feature, so that the model can judge the reliability.
+
+Older events often matter less than recent ones. A weight that is halved after a fixed time, for example after 30 days,
+describes this smoothly. Such an **exponentially weighted** sum can also be updated cheaply. At each event the old sum is
+multiplied by $2^{-\Delta/30}$, where $\Delta$ is the number of days since the last event, and the new value is added.
+
+## How many aggregates?
+
+With five groups, four periods, ten columns and six functions there are 1,200 possible features. Programs can generate them
+automatically by following the links between the tables, which Kanter and Veeramachaneni call deep feature synthesis [1]. For
+a competition this may be worthwhile. For a system that has to run for years every feature causes costs, as it must be
+computed on time, checked and documented.
+
+It is usually better to begin with a handful of features that answer simple questions. How often? How much? How long ago? Is
+it increasing? Is it unusual for this person? Further features are kept only if they improve the validation error noticeably.
+The definitions of the features should exist in a single place and be used both for training and in operation. If two
+programs compute "the purchases of the last 30 days" in slightly different ways, the model receives inputs in operation that
+it has never seen in training.
+
+## Summary
+
+Aggregates condense many rows into features of one unit, by a group, a period and a function. Counts, sums, averages and the
+time since the last event are the basis. Missing groups mean zero for counts and sums and "unknown" for averages.
+
+A cutoff separates the features from the target. With several cutoffs the training set grows, and a later cutoff serves as
+the test. Running values must exclude the current row. Rates from few rows are shrunken, and values relative to the usual
+level of the same unit are often more informative than absolute ones.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(1)
+n, half_life = 400, 30
+time = np.cumsum(rng.exponential(5, n))                            # days of the events
+amount = rng.lognormal(3, 0.5, n)
+running = np.zeros(n)                                              # weighted sum of the events before each event
+for i in range(1, n):
+    running[i] = (running[i - 1] + amount[i - 1]) * 0.5**((time[i] - time[i - 1]) / half_life)
+i = 300
+direct = (amount[:i] * 0.5**((time[i] - time[:i]) / half_life)).sum()
+print(f"running update {running[i]:.3f}, direct sum {direct:.3f}")
+print(f"plain sum of the last 30 days: {amount[:i][time[:i] >= time[i] - 30].sum():.1f}")
+```
+
+```output
+running update 145.489, direct sum 145.489
+plain sum of the last 30 days: 53.8
+```
+
+The update needs only the last value and not the whole history. Compare the weighted sum with the plain sum over the last 30
+days for several events. Which of them jumps when an old event leaves the window?
+
+## Exercise
+
+### 1. Zero or unknown?
+
+A customer made no purchase in the last 90 days. Which values should the following features have: the number of purchases,
+the amount spent, the average amount per purchase, the days since the last purchase (which was 200 days ago), all for the
+last 90 days?
+
+<details>
+<summary>Solution</summary>
+
+The number and the amount are 0. The average is missing. The time since the last purchase is 200 if the whole history is
+used. Within a window of 90 days it is unknown except for the information "more than 90", which can be stored as a missing
+value with an indicator.
+</details>
+
+### 2. Spotting the future
+
+Which features are not allowed for a prediction made at the time of a loan application: the income stated in the application,
+the number of reminders sent, the average default rate of the branch in the same year, the number of earlier loans?
+
+<details>
+<summary>Solution</summary>
+
+The reminders are sent after the loan has been granted, so they belong to the future. The default rate of the branch in the
+same year contains loans whose outcome is not known yet, perhaps even this one. Allowed is the rate of loans that had been
+completed before the application. The other two are known at the time.
+</details>
+
+### 3. Counting in a moving window
+
+For each event count the earlier events of the same unit within the last $w$ days. Complete the function for sorted times. It
+needs only one search for all events.
+
+```
+import numpy as np
+
+def count_before(times, w):
+    """times: sorted array of one unit; returns the number of earlier events with time >= t - w."""
+    first = np.searchsorted(times, ...)
+    return ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def count_before(times, w):
+    """times: sorted array of one unit; returns the number of earlier events with time >= t - w."""
+    first = np.searchsorted(times, times - w)
+    return np.arange(len(times)) - first
+
+rng = np.random.default_rng(0)
+t = np.sort(rng.uniform(0, 365, 50))
+slow = [((t[:i] >= t[i] - 30)).sum() for i in range(50)]
+print("first ten:", count_before(t, 30)[:10].tolist())
+print("equal to the direct count:", np.array_equal(count_before(t, 30), slow))
+```
+
+```output
+first ten: [0, 1, 2, 3, 4, 5, 1, 2, 2, 1]
+equal to the direct count: True
+```
+
+`searchsorted` finds the position of the first event inside the window. All events from there up to the current one are
+counted, and the current one is excluded because its own index is the number of events before it.
+</details>
+
+### 4. Overlapping targets
+
+The features use the last 90 days, and the target covers the next 30 days. Cutoffs are taken every 10 days. Describe the
+dependence between neighbouring rows of one customer. How large must the gap between training and test cutoffs be?
+
+<details>
+<summary>Solution</summary>
+
+Two cutoffs that are 10 days apart share 80 of 90 days in the features and 20 of 30 days in the target. The rows are almost
+copies of each other, and the effective number of observations is much smaller than the number of rows. If the last training
+cutoff were less than 30 days before the first test cutoff, its target would contain events from the test period or later.
+The gap must be at least as long as the target period, here 30 days.
+</details>
+
+## References
+
+1. J. M. Kanter and K. Veeramachaneni, "Deep feature synthesis: towards automating data science endeavors", *IEEE
+   International Conference on Data Science and Advanced Analytics 2015*,
+   [doi:10.1109/DSAA.2015.7344858](https://doi.org/10.1109/DSAA.2015.7344858). Automatic generation of aggregates across
+   linked tables.
+2. W. McKinney, [*Python for Data Analysis*](https://wesmckinney.com/book/), 3rd ed., Chapter 10. Group operations in pandas.
+   Free online.
+3. pandas User Guide, [Windowing operations](https://pandas.pydata.org/docs/user_guide/window.html). Rolling, expanding and
+   exponentially weighted calculations. Free.

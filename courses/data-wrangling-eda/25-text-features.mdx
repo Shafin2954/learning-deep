@@ -1,0 +1,328 @@
+---
+course: data-wrangling-eda
+chapter: 25-text-features
+title: "Text as Numbers"
+order: 25
+---
+
+## From a string to a vector
+
+Product descriptions, comments and diagnoses often stand in a table next to the numeric columns. A model cannot use them
+directly. This chapter turns a text into a vector of word counts. The method is old and ignores the order of the words, and
+it is still a strong baseline for sorting texts into classes. Methods that read whole sentences are the subject of the
+courses on transformers and language models.
+
+Some information is available without any language processing. The length of the text, the number of digits, the share of
+capital letters, or whether the field is empty can be useful features, and they cost nothing.
+
+## Words and counts
+
+The first step is **tokenization**, the division of the text into units, usually words. The second is the **vocabulary**, the
+list of all words in the training texts. Each text is then represented by the number of times each word of the vocabulary
+occurs in it. This is called a **bag of words**.
+
+```python
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import CountVectorizer
+
+texts = ["The battery is good, the screen is bad.", "Good screen and good battery!", "The screen is not good."]
+counter = CountVectorizer().fit(texts)
+print(pd.DataFrame(counter.transform(texts).toarray(), columns=counter.get_feature_names_out()).to_string())
+```
+
+```output
+   and  bad  battery  good  is  not  screen  the
+0    0    1        1     1   2    0       1    2
+1    1    0        1     2   0    0       1    0
+2    0    0        0     1   1    1       1    1
+```
+
+Punctuation has disappeared, and capital letters have become small. These are decisions of the tokenizer. For ordinary
+comments they are sensible. For program code or chemical names they would destroy information. Texts should also be brought
+to a common Unicode form before this step (Chapter 2). The default tokenizer of scikit-learn has a further weakness. It was
+designed for words made of letters and digits, and it breaks Bengali words apart at their vowel signs. For such scripts one
+passes a suitable pattern or a tokenizer of one's own.
+
+Typical tables of this kind have tens of thousands of columns, and almost all entries are zero. They are stored as **sparse
+matrices**, which contain only the positions and values of the other entries. Linear models can work with them directly.
+
+## Weighting by rarity
+
+The word "the" occurs in every text and says nothing about its content. The word "battery" is rarer and more informative.
+Karen Spärck Jones proposed in 1972 to weight words by their rarity [1]. Let $n$ be the number of texts and $\mathrm{df}(w)$
+the number of texts that contain the word $w$. The **inverse document frequency** in the version of scikit-learn is
+
+$$
+\mathrm{idf}(w) = \ln\frac{1 + n}{1 + \mathrm{df}(w)} + 1 . \tag{1}
+$$
+
+The product of the count and this weight is known as **tf-idf**. Finally each text vector is divided by its length, so that
+long and short texts become comparable (Chapter 19).
+
+**Example 1.** Among 1,000 texts the word "the" occurs in 999 and "battery" in 9. Their weights are
+$\ln\frac{1001}{1000} + 1 \approx 1.0$ and $\ln\frac{1001}{10} + 1 \approx 5.6$. One occurrence of "battery" counts as much
+as five to six occurrences of "the".
+
+```python
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+count = counter.transform(texts).toarray()
+df = (count > 0).sum(axis=0)
+idf = np.log((1 + len(texts)) / (1 + df)) + 1
+ours = count * idf
+ours = ours / np.linalg.norm(ours, axis=1, keepdims=True)
+print("same as scikit-learn:", np.allclose(ours, TfidfVectorizer().fit_transform(texts).toarray()))
+print("similarity of the three texts:", (ours @ ours.T).round(2).tolist())
+```
+
+```output
+same as scikit-learn: True
+similarity of the three texts: [[1.0, 0.34, 0.68], [0.34, 1.0, 0.34], [0.68, 0.34, 1.0]]
+```
+
+The last line contains the cosine similarities, which are the dot products of the normalized vectors. The first and the third
+text are the most similar. They share the words "the", "screen", "is" and "good", although they express different opinions.
+
+## A real collection
+
+The Python library SciPy contains several hundred functions, each with a description. We take the descriptions from four of
+its parts, namely statistics, signal processing, linear algebra and optimization, and train a model to recognize the part
+from the text.
+
+```python
+import inspect
+import scipy.linalg, scipy.optimize, scipy.signal, scipy.stats
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+
+rows = []
+for module in (scipy.stats, scipy.signal, scipy.linalg, scipy.optimize):
+    for name in sorted(module.__all__):
+        f = getattr(module, name)
+        if callable(f) and not inspect.isclass(f) and f.__doc__:
+            text = " ".join(f.__doc__.split("Parameters")[0].split())
+            rows.append((module.__name__, name, text.replace(name, " ")))    # the name itself is removed
+docs = pd.DataFrame(rows, columns=["module", "name", "text"])
+print(docs["module"].value_counts().to_dict())
+cv = StratifiedKFold(5, shuffle=True, random_state=0)
+options = {"word counts": CountVectorizer(), "tf-idf": TfidfVectorizer(), "tf-idf, words and pairs": TfidfVectorizer(ngram_range=(1, 2)),
+           "tf-idf, pieces of 3-5 letters": TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5))}
+print(f"always the largest class: accuracy {docs['module'].value_counts(normalize=True).max():.3f}")
+for name, v in options.items():
+    acc = cross_val_score(make_pipeline(v, LogisticRegression(max_iter=3000)), docs["text"], docs["module"], cv=cv).mean()
+    print(f"{name:<30} {v.fit_transform(docs['text']).shape[1]:>6} columns, accuracy {acc:.3f}")
+```
+
+```output
+{'scipy.stats': 286, 'scipy.signal': 149, 'scipy.linalg': 96, 'scipy.optimize': 57}
+always the largest class: accuracy 0.486
+word counts                      3701 columns, accuracy 0.944
+tf-idf                           3701 columns, accuracy 0.923
+tf-idf, words and pairs         19307 columns, accuracy 0.917
+tf-idf, pieces of 3-5 letters   54355 columns, accuracy 0.939
+```
+
+With a few hundred short texts the accuracy is above 90%, compared with about 50% for the constant answer. The variants
+differ only slightly, and with so few texts differences of one percentage point are within the range of chance. The
+vectorizer is part of the pipeline. Its vocabulary and its weights are learned from the training folds alone.
+
+A linear model on words can be inspected. Each class has a weight for each word, and the largest weights show what the model
+has learned.
+
+```python
+vec = TfidfVectorizer()
+m = LogisticRegression(max_iter=3000).fit(vec.fit_transform(docs["text"]), docs["module"])
+words = vec.get_feature_names_out()
+for c, w in zip(m.classes_, m.coef_):
+    print(f"{c:<15}", ", ".join(words[np.argsort(-w)[:7]]))
+```
+
+```output
+scipy.linalg    matrix, array, batch, core, lower, decomposition, upper
+scipy.optimize  function, find, algorithm, minimize, root, rosenbrock, method
+scipy.signal    filter, signal, response, time, spline, frequency, system
+scipy.stats     distribution, test, the, loc, mean, scale, random
+```
+
+![Largest word weights of the four classes](/figures/data-wrangling-eda/word-weights.png)
+*Figure 1. The five words with the largest weight for each part of SciPy.*
+
+Most of the words are convincing. The list also reveals a weakness. The words "array", "batch" and "core" come from a
+standard remark that is attached to many functions of linear algebra. They are a property of this collection and not of the
+subject, and the model would fail on descriptions from another source. Such an inspection belongs to every text model.
+
+## Pairs of words and pieces of words
+
+The bag of words loses the order. "Not good" and "good, not bad" contain nearly the same words. Sequences of two or three
+neighbouring words, called **n-grams**, recover a part of it. The number of columns grows quickly, and most n-grams occur
+only once. The options `min_df` and `max_features` limit the vocabulary.
+
+Sequences of *letters* are useful for short and faulty texts. The misspelt "batery" shares the pieces "bat", "ate", "ter" and
+"ery" with the correct word. They also help in languages with many word forms and for codes such as article numbers. The
+method of Chapter 22 for similar category names uses the same idea.
+
+Removing frequent words by a fixed list, known as **stop words**, was once common. Lists for English often contain "not" and
+"no", whose loss changes the meaning. The weighting (1) makes such lists mostly unnecessary.
+
+## Limits of the method
+
+The vectors know nothing about meaning. "Excellent" and "superb" are two different columns, as unrelated as "excellent" and
+"screw". If the training texts contain only one of them, the other is ignored in new texts. Dense representations solve this
+problem. They are learned from very large collections and place words or whole sentences with similar meaning close together.
+
+A sensible order of work is to begin with tf-idf and a linear model. It is trained in seconds, can be explained, and gives a
+result with which every more expensive method must be compared. With few labelled texts and general language a pretrained
+model is usually better. With many texts and a special vocabulary the difference is often small.
+
+Texts may also contain names, addresses and other personal data. They should be removed before the texts are processed or
+passed on.
+
+## Combining text with other columns
+
+The tf-idf columns can be placed next to numeric and categorical columns in a linear model. Trees do poorly with thousands of
+sparse columns. For them the text is first condensed, either by a truncated singular value decomposition to perhaps 50
+columns, or by the out-of-fold prediction of a linear text model, which enters as a single feature. This second way is a kind
+of target encoding and requires the same care (Chapter 23).
+
+## Summary
+
+A bag of words counts how often each word of the vocabulary occurs in a text. Tf-idf gives rare words a larger weight and
+makes the length of the texts irrelevant. N-grams of words keep a part of the order, and n-grams of letters tolerate spelling
+errors.
+
+Together with a linear model these features form a fast baseline that can be inspected. The vocabulary is learned from the
+training data only. The method does not recognize similar meanings, and for this purpose dense representations are needed.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+catalogue = ["wireless optical mouse, black", "mechanical keyboard with lights", "usb-c charging cable 2 m", "laptop stand, aluminium",
+             "wireless keyboard and mouse set", "hdmi cable 3 m", "noise cancelling headphones"]
+queries = ["wirless mouse", "keybord", "cable for charging", "earphones"]
+for analyzer, ngrams in (("word", (1, 1)), ("char_wb", (3, 4))):
+    v = TfidfVectorizer(analyzer=analyzer, ngram_range=ngrams).fit(catalogue)
+    S = (v.transform(queries) @ v.transform(catalogue).T).toarray()
+    print(analyzer)
+    for q, row in zip(queries, S):
+        print(f"   {q:<19} -> {catalogue[row.argmax()] if row.max() > 0 else '(nothing found)':<33} {row.max():.2f}")
+```
+
+```output
+word
+   wirless mouse       -> wireless optical mouse, black     0.45
+   keybord             -> (nothing found)                   0.00
+   cable for charging  -> usb-c charging cable 2 m          0.79
+   earphones           -> (nothing found)                   0.00
+char_wb
+   wirless mouse       -> wireless keyboard and mouse set   0.57
+   keybord             -> wireless keyboard and mouse set   0.39
+   cable for charging  -> usb-c charging cable 2 m          0.81
+   earphones           -> noise cancelling headphones       0.45
+```
+
+Pieces of letters find the misspelt words. They also find the headphones for "earphones", because the two words share an
+ending and not because they have a similar meaning. Add products and queries that mislead the method.
+
+## Exercise
+
+### 1. Counting by hand
+
+For the texts "red car", "blue car", "red red bicycle" write the vocabulary in alphabetical order, the count vectors, and the
+document frequencies.
+
+<details>
+<summary>Solution</summary>
+
+The vocabulary is bicycle, blue, car, red. The vectors are $(0, 0, 1, 1)$, $(0, 1, 1, 0)$ and $(1, 0, 0, 2)$. The document
+frequencies are 1, 1, 2, 2. The word "red" occurs three times but only in two texts.
+</details>
+
+### 2. A leak in the vocabulary
+
+A team computes the tf-idf weights from all 10,000 texts and then splits them for training and testing. How serious is this
+error, compared with computing target encodings before the split?
+
+<details>
+<summary>Solution</summary>
+
+The vocabulary and the document frequencies of the test texts influence the features, which is not correct. The targets of
+the test texts are not used, however, so the effect is usually small. Target encoding before the split passes on the targets
+themselves and can destroy the evaluation. Both errors disappear if the steps are part of the pipeline.
+</details>
+
+### 3. Nearest description
+
+Complete the function, which finds the texts most similar to a query by cosine similarity.
+
+```
+import numpy as np
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+def search(query, texts, k=3):
+    v = TfidfVectorizer(sublinear_tf=True)
+    T = ...
+    scores = ...
+    best = np.argsort(-scores)[:k]
+    return [(int(i), round(float(scores[i]), 2)) for i in best]
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import inspect
+import numpy as np
+import scipy.stats
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+def search(query, texts, k=3):
+    v = TfidfVectorizer(sublinear_tf=True)
+    T = v.fit_transform(texts)
+    scores = (T @ v.transform([query]).T).toarray()[:, 0]
+    best = np.argsort(-scores)[:k]
+    return [(int(i), round(float(scores[i]), 2)) for i in best]
+
+names = [n for n in sorted(scipy.stats.__all__) if callable(getattr(scipy.stats, n)) and getattr(scipy.stats, n).__doc__
+         and not inspect.isclass(getattr(scipy.stats, n))]
+texts = [getattr(scipy.stats, n).__doc__.split("Parameters")[0] for n in names]
+for q in ("rank correlation of two variables", "test whether a sample is normal", "median absolute deviation"):
+    print(f"{q:<35}", [(names[i], s) for i, s in search(q, texts)])
+```
+
+```output
+rank correlation of two variables   [('chatterjeexi', 0.34), ('spearmanrho', 0.25), ('spearmanr', 0.21)]
+test whether a sample is normal     [('kurtosistest', 0.51), ('skewtest', 0.48), ('normaltest', 0.45)]
+median absolute deviation           [('abs', 0.76), ('median_abs_deviation', 0.47), ('variation', 0.17)]
+```
+
+The option `sublinear_tf` replaces the count $c$ by $1 + \ln c$, so that the tenth occurrence of a word adds less than the
+first. For the last query the function `abs` comes first. Its description is so short that the single word "absolute" makes
+up most of it. Very short texts are often placed too high by cosine similarity.
+</details>
+
+### 4. Repeated texts
+
+Show that the normalized tf-idf vector of a text does not change if the text is written twice in a row. Does this hold for
+pairs of words?
+
+<details>
+<summary>Solution</summary>
+
+All counts are doubled, the weights (1) depend only on the collection, and division by the length removes the common factor 2.
+For pairs of words one new pair arises at the place where the two copies meet, so the vector changes slightly.
+</details>
+
+## References
+
+1. K. Spärck Jones, "A statistical interpretation of term specificity and its application in retrieval", *Journal of
+   Documentation* 28 (1972), 11–21, [doi:10.1108/eb026526](https://doi.org/10.1108/eb026526). The origin of the inverse
+   document frequency.
+2. D. Jurafsky and J. H. Martin, [*Speech and Language Processing*](https://web.stanford.edu/~jurafsky/slp3/), 3rd ed. draft.
+   The chapters on tokens, on classification and on vector semantics continue this topic. Free online.
+3. scikit-learn User Guide, [Feature extraction](https://scikit-learn.org/stable/modules/feature_extraction.html). Counting,
+   weighting and hashing of words, with the limits of the bag of words. Free.

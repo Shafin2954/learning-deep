@@ -236,6 +236,101 @@ def scaling_neighbours():
     axes[0].set_ylabel("proline in mg per litre"); return fig
 
 
+@figure
+def bins_lines_splines():
+    from sklearn.linear_model import LinearRegression as LR
+    from sklearn.pipeline import make_pipeline as mp
+    from sklearn.preprocessing import KBinsDiscretizer as KB, SplineTransformer as ST
+    T = lambda a: 30 * np.exp(-(a - 18) / 8) + .008 * (a - 45)**2 + 5; r = np.random.default_rng(1); x = r.uniform(18, 85, 300)[:, None]; y = T(x[:, 0]) + r.normal(0, 4, 300); g = np.linspace(18, 85, 1500)[:, None]; fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.4), sharey=True)
+    for ax, m, t in zip(axes, (KB(8, encode="onehot-dense", quantile_method="averaged_inverted_cdf"), ST(8, degree=1, knots="quantile"), ST(6, degree=3, knots="quantile")), ("steps", "connected lines", "cubic spline")): ax.scatter(x, y, s=9, color="#9aa7b5", alpha=.6, lw=0); ax.plot(g, mp(m, LR()).fit(x, y).predict(g), color=ORANGE, lw=2.4); ax.plot(g, T(g), color=INK, lw=1.3, ls=(0, (4, 3))); ax.set_title(t); ax.set_xlabel("age")
+    axes[0].set_ylabel("risk"); return fig
+
+
+@figure
+def ratio_boundary():
+    from sklearn.ensemble import HistGradientBoostingClassifier as H
+    r = np.random.default_rng(0); n = 3000; i = r.lognormal(10, .6, n); d = i * r.lognormal(0, .5, n); y = r.random(n) < 1 / (1 + np.exp(-6 * np.log(d / i))); u, v = np.linspace(8.6, 11.4, 300), np.linspace(8.6, 11.4, 300); U, V = np.exp(np.meshgrid(u, v)); fig, axes = plt.subplots(1, 2, figsize=(9.6, 3.9), sharey=True)
+    from matplotlib.colors import LinearSegmentedColormap as L
+    cm = L.from_list("b", ["#f4f8fd", BLUE]); N = 1000
+    for ax, f, t in zip(axes, (lambda a, b: np.c_[a, b], lambda a, b: np.c_[a, b, b / a]), ("income and debt", "with debt / income")): m = H(random_state=0).fit(f(i[:N], d[:N]), y[:N]); P = m.predict_proba(f(U.ravel(), V.ravel()))[:, 1].reshape(U.shape); q = ax.pcolormesh(U / 1000, V / 1000, P, cmap=cm, vmin=0, vmax=1, rasterized=True); ax.plot(np.exp(u) / 1000, np.exp(u) / 1000, color=INK, lw=1.6, ls=(0, (4, 3))); ax.set_xscale("log"); ax.set_yscale("log"); ax.set_ylim(5.5, 89); ax.set_xlim(5.5, 89); ax.set_xticks([10, 30, 80], [10, 30, 80]); ax.set_yticks([10, 30, 80], [10, 30, 80]); ax.minorticks_off(); ax.grid(False); ax.set_title(t); ax.set_xlabel("income in thousands")
+    axes[0].set_ylabel("debt in thousands"); return fig
+
+
+@figure
+def encoding_comparison():
+    V = {"linear model,\ncode as number": 0, "linear model,\none-hot": 0, "trees,\ncode as number": 0, "trees,\none-hot": 0, "trees,\nnative categories": 0}
+    import re
+    t = open(OUT.parents[3] / "courses/data-wrangling-eda/22-categorical-encoding.mdx").read(); r = [float(v) for v in re.findall(r"^(?:ridge|trees), .*R2 +([\d.]+)$", t, re.M)]; fig, ax = plt.subplots(figsize=(7, 3.1)); k = list(V)[::-1]; ax.barh(k, r[::-1], color=BLUE, height=.6)
+    for i, v in enumerate(r[::-1]): ax.text(v + .008, i, f"{v:.2f}", va="center", color=INK, fontsize=11)
+    ax.set_xlim(0, .7); ax.grid(axis="y", visible=False); ax.set_xlabel("cross-validated $R^2$"); return fig
+
+
+@figure
+def target_shrinkage():
+    r = np.random.default_rng(0); K = 300; L = r.normal(0, .5, K); z = np.maximum(1, r.pareto(1, K) * 5).astype(int).clip(max=500); c = np.repeat(np.arange(K), z); y = L[c] + r.normal(0, 1.5, len(c)); n = np.bincount(c, minlength=K); m = np.bincount(c, y, minlength=K) / n; s = (n * m + 9 * y.mean()) / (n + 9); fig, axes = plt.subplots(1, 2, figsize=(9.4, 3.5), sharey=True); j = np.random.default_rng(1).uniform(.94, 1.06, K)
+    for ax, v, co, t in zip(axes, (m, s), (ORANGE, BLUE), ("raw averages", "after shrinkage with $a$ = 9")): ax.scatter(n * j, v, s=15, color=co, alpha=.65, lw=0); ax.axhline(y.mean(), color=MUTED, lw=1.3, ls=(0, (4, 3))); ax.set_xscale("log"); ax.set_xticks([1, 10, 100, 500], [1, 10, 100, 500]); ax.minorticks_off(); ax.set_title(t); ax.set_xlabel("cases in the category")
+    axes[0].set_ylabel("encoded value"); return fig
+
+
+@figure
+def hour_circle():
+    fig, (a, b) = plt.subplots(1, 2, figsize=(9.6, 3.7), gridspec_kw={"width_ratios": [1.5, 1]}); h = np.arange(24); c = [ORANGE if k in (23, 1) else BLUE for k in h]; a.plot([0, 23], [0, 0], color=MUTED, lw=1.3, zorder=1); a.scatter(h, 0 * h, s=70, color=c, zorder=3)
+    for k in (1, 6, 12, 18, 23): a.text(k, .16, str(k), ha="center", color=INK, fontsize=12)
+    a.annotate("", (23, -.28), (1, -.28), arrowprops=dict(arrowstyle="<->", color=INK, lw=1.3)); a.text(12, -.5, "distance 22", ha="center", color=INK, fontsize=12); a.set_ylim(-1, 1); a.axis("off"); w = 2 * np.pi * h / 24; x, y = np.sin(w), np.cos(w); t = np.linspace(0, 2 * np.pi, 200); b.plot(np.sin(t), np.cos(t), color=MUTED, lw=1.3, zorder=1); b.scatter(x, y, s=70, color=c, zorder=3)
+    for k in (1, 6, 12, 18, 23): b.text(1.2 * np.sin(2 * np.pi * k / 24), 1.2 * np.cos(2 * np.pi * k / 24), str(k), ha="center", va="center", color=INK, fontsize=12)
+    b.plot([x[23], x[1]], [y[23], y[1]], color=ORANGE, lw=2); b.text(0, .72, "distance 0.52", ha="center", color=INK, fontsize=12); b.set_aspect("equal"); b.set_xlim(-1.35, 1.35); b.set_ylim(-1.35, 1.35); b.axis("off"); return fig
+
+
+@figure
+def fourier_profile():
+    r = np.random.default_rng(0); H = np.arange(24 * 140) % 24; G = np.linspace(0, 24, 400); p = lambda h: 10 + 4 * np.exp(-((h - 8) / 2)**2) + 6 * np.exp(-((h - 19) / 3)**2) - 5 * np.exp(-((h - 3) / 3)**2); y = p(H) + r.normal(0, 1, len(H)); F = lambda t, K: np.column_stack([np.ones(len(t))] + [f(2 * np.pi * k * t / 24) for k in range(1, K + 1) for f in (np.sin, np.cos)]); m = np.array([y[H == k].mean() for k in range(24)]); fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.2), sharey=True)
+    for ax, K in zip(axes, (1, 2, 4)): ax.plot(np.arange(24), m, "o", color=INK, ms=4.5); ax.plot(G, F(G, K) @ np.linalg.lstsq(F(H, K), y, rcond=None)[0], color=BLUE, lw=2.3); ax.set_title(f"{K} wave" + "s" * (K > 1)); ax.set_xticks([0, 6, 12, 18, 24]); ax.set_xlabel("hour of the day")
+    axes[0].set_ylabel("demand"); return fig
+
+
+@figure
+def word_weights():
+    import inspect, scipy.linalg, scipy.optimize, scipy.signal, scipy.stats
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+    T, L = [], []
+    for m in (scipy.stats, scipy.signal, scipy.linalg, scipy.optimize):
+        for n in sorted(m.__all__):
+            f = getattr(m, n)
+            if callable(f) and not inspect.isclass(f) and f.__doc__: T.append(" ".join(f.__doc__.split("Parameters")[0].split()).replace(n, " ")); L.append(m.__name__)
+    v = TfidfVectorizer(); c = LogisticRegression(max_iter=3000).fit(v.fit_transform(T), L); W = v.get_feature_names_out(); fig, axes = plt.subplots(1, 4, figsize=(11, 2.8), sharex=True)
+    for ax, k, w in zip(axes, c.classes_, c.coef_): o = np.argsort(-w)[:5][::-1]; ax.barh(W[o], w[o], color=BLUE, height=.6); ax.set_title(k); ax.grid(axis="y", visible=False); ax.set_xlabel("weight")
+    return fig
+
+
+@figure
+def cutoff_timeline():
+    r = np.random.default_rng(4); C = 273; fig, ax = plt.subplots(figsize=(8.8, 3.3)); ax.axvspan(C, C + 30, color=ORANGE, alpha=.13, lw=0); ax.axvline(C, color=INK, lw=1.6)
+    for k, (rate, end) in enumerate(((.035, 999), (.03, 150), (.012, 999), (.05, 999), (.02, 220))): d = np.cumsum(r.exponential(1 / rate, 40)); d = d[d < min(end, 340)]; ax.plot([0, 345], [k, k], color=GRID, lw=1.2, zorder=1); m = (d >= C) & (d < C + 30); ax.scatter(d[d < C], [k] * (d < C).sum(), s=46, color=BLUE, zorder=3); ax.scatter(d[m], [k] * m.sum(), s=52, color=ORANGE, zorder=3); q = d >= C + 30; ax.scatter(d[q], [k] * q.sum(), s=40, color="#c3c9d0", zorder=3)
+    ax.text(C - 4, 4.55, "features", ha="right", color=INK, fontsize=12); ax.text(C + 15, 4.55, "target", ha="center", color=INK, fontsize=12); ax.set_ylim(-.6, 5); ax.set_xlim(0, 345); ax.set_yticks(range(5), [f"customer {k}" for k in "EDCBA"]); ax.grid(False); ax.set_xticks([0, 91, 182, C, 335], ["1 Jan", "1 Apr", "1 Jul", "1 Oct", "1 Dec"]); return fig
+
+
+@figure
+def mode_choice_leak():
+    import statsmodels.api as sm
+    d = sm.datasets.modechoice.load_pandas().data; fig, axes = plt.subplots(1, 2, figsize=(8.6, 3.1), sharey=True)
+    for ax, k, c, t in zip(axes, (1, 0), (ORANGE, BLUE), ("chosen options (n = 210)", "rejected options (n = 630)")): r = (d.invt[d.choice == k] % 5).astype(int).value_counts(normalize=True).reindex(range(5), fill_value=0) * 100; ax.bar(r.index, r, color=c, width=.62); ax.set_title(t); ax.grid(axis="x", visible=False); ax.set_xticks(range(5)); ax.set_xlabel("travel time modulo 5"); [ax.text(i, v + 2, f"{v:.0f}%", ha="center", color=INK, fontsize=11) for i, v in r.items()]
+    axes[0].set_ylim(0, 110); axes[0].set_ylabel("share in %"); return fig
+
+
+@figure
+def selection_leak():
+    from sklearn.feature_selection import SelectKBest, f_classif
+    from sklearn.linear_model import LogisticRegression as L
+    from sklearn.model_selection import cross_val_score as cv
+    from sklearn.pipeline import make_pipeline as mp
+    A, B = [], []
+    for s in range(20): r = np.random.default_rng(s); X = r.normal(size=(60, 3000)); y = np.arange(60) % 2; k = SelectKBest(f_classif, k=15); A.append(cv(L(), k.fit_transform(X, y), y, cv=5).mean()); B.append(cv(mp(SelectKBest(f_classif, k=15), L()), X, y, cv=5).mean())
+    fig, ax = plt.subplots(figsize=(8, 2.5)); j = np.random.default_rng(0).uniform(-.16, .16, 20); ax.axvline(50, color=MUTED, lw=1.5, ls=(0, (4, 3)))
+    for v, y, c in ((A, 1, ORANGE), (B, 0, BLUE)): ax.scatter(100 * np.array(v), y + j, s=42, color=c, alpha=.8, lw=0)
+    ax.set_yticks([1, 0], ["selection before\nthe cross-validation", "selection inside\nthe cross-validation"]); ax.set_ylim(-.5, 1.5); ax.set_xlim(20, 102); ax.grid(axis="y", visible=False); ax.set_xlabel("estimated accuracy in %"); return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:

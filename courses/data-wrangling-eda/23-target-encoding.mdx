@@ -1,0 +1,344 @@
+---
+course: data-wrangling-eda
+chapter: 23-target-encoding
+title: "Target Encoding"
+order: 23
+---
+
+## One number for each category
+
+A table of house sales contains 3,000 postcodes. One-hot encoding would give 3,000 columns, most of them with a handful of
+ones. The postcode matters mainly through a single quantity, the price level of the area. **Target encoding** replaces each
+category by an estimate of the average target in this category. One column is sufficient, whatever the number of categories.
+
+The idea is attractive and dangerous at the same time. Averages of small groups are unreliable, and the new feature is
+computed from the target, the very quantity that we want to predict. This chapter treats both problems.
+
+## Averages of small groups
+
+A postcode with a single sale has an average equal to the price of this one house. A category with 500 sales has a reliable
+average. The remedy is known from Chapter 28 of Probability & Statistics. Each average is pulled towards the overall average
+$\bar y$, and more strongly the fewer cases it rests on,
+
+$$
+\hat m_k = \frac{n_k\,\bar y_k + a\,\bar y}{n_k + a} . \tag{1}
+$$
+
+Here $n_k$ is the number of cases in category $k$ and $\bar y_k$ their average. The parameter $a$ acts like $a$ additional
+cases with the overall average. Its best value is the ratio of the variance within the categories to the variance between
+them, $a = \sigma^2/\tau^2$. If the categories differ little and the single values vary much, strong shrinkage is
+appropriate. Micci-Barreca introduced the method for columns with many categories [1].
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+K = 300
+level = rng.normal(0, 0.5, K)                                     # true levels, tau = 0.5
+size = np.maximum(1, rng.pareto(1, K) * 5).astype(int).clip(max=500)
+cat = np.repeat(np.arange(K), size)
+y = level[cat] + rng.normal(0, 1.5, len(cat))                     # sigma = 1.5, so the best a is 9
+n_k = np.bincount(cat, minlength=K)
+mean_k = np.bincount(cat, y, minlength=K) / n_k
+print(f"{len(cat)} cases, {K} categories, median size {np.median(size):.0f}")
+for a in (0, 1, 9, 100, 10_000):
+    m = (n_k * mean_k + a * y.mean()) / (n_k + a)
+    print(f"a = {a:>5}: error of the estimated levels {((m - level)**2).mean()**0.5:.3f}")
+```
+
+```output
+6098 cases, 300 categories, median size 5
+a =     0: error of the estimated levels 1.109
+a =     1: error of the estimated levels 0.654
+a =     9: error of the estimated levels 0.400
+a =   100: error of the estimated levels 0.467
+a = 10000: error of the estimated levels 0.509
+```
+
+
+Without shrinkage the error is almost three times as large as with the best value. It is even larger than for $a = 10{,}000$,
+which assigns nearly the same value to all categories. For small groups the overall average is a better estimate than their
+own.
+
+![Raw and shrunken category averages against the number of cases](/figures/data-wrangling-eda/target-shrinkage.png)
+*Figure 1. Averages of 300 categories before and after shrinkage. The extreme raw averages belong to small categories. (Simulated data.)*
+
+## The leak
+
+The second problem is less visible. If the encoding of a row is computed from all rows, it contains the target of this row
+itself. For a category with one case the feature *is* the target. A model that is trained on it learns to trust the feature
+far more than it deserves, and it fails on new data, where the feature is only an estimate.
+
+To see the effect we use categories that have nothing to do with the target.
+
+```python
+from sklearn.linear_model import LinearRegression
+
+def encode(cat, y, K, a):
+    n = np.bincount(cat, minlength=K)
+    return (np.bincount(cat, y, minlength=K) + a * y.mean()) / (n + a)
+
+rng = np.random.default_rng(1)
+n, K = 3000, 1000
+cat_train, cat_test = rng.integers(0, K, n), rng.integers(0, K, n)
+x_train, x_test = rng.normal(size=n), rng.normal(size=n)
+y_train, y_test = x_train + rng.normal(size=n), x_test + rng.normal(size=n)   # the category plays no role
+table = encode(cat_train, y_train, K, a=1)
+A, B = np.c_[x_train, table[cat_train]], np.c_[x_test, table[cat_test]]
+m = LinearRegression().fit(A, y_train)
+print("weights of x and of the encoding:", m.coef_.round(2))
+print(f"R2 on the training data {m.score(A, y_train):.2f}, on the test data {m.score(B, y_test):.2f}")
+print(f"R2 on the test data without the category {LinearRegression().fit(A[:, :1], y_train).score(B[:, :1], y_test):.2f}")
+```
+
+```output
+weights of x and of the encoding: [0.83 0.79]
+R2 on the training data 0.60, on the test data 0.38
+R2 on the test data without the category 0.50
+```
+
+
+The encoding of a meaningless category receives a large weight, because in the training data it contains a part of each
+target. The training result looks excellent, and the test result is much worse than that of a model without the category.
+
+## Encoding out of fold
+
+The cure is to compute the encoding of each row without its own target. In **cross-fitting** the training data are divided
+into folds. The encoding of the rows in one fold is computed from the other folds only. For new data the averages of the
+complete training data are used.
+
+```python
+def crossfit(cat, y, K, a, folds=5, seed=0):
+    fold = np.random.default_rng(seed).permutation(len(y)) % folds
+    out = np.empty(len(y))
+    for k in range(folds):
+        inside = fold == k
+        out[inside] = encode(cat[~inside], y[~inside], K, a)[cat[inside]]
+    return out
+
+A = np.c_[x_train, crossfit(cat_train, y_train, K, a=1)]
+m = LinearRegression().fit(A, y_train)
+print("weights of x and of the encoding:", m.coef_.round(2))
+print(f"R2 on the training data {m.score(A, y_train):.2f}, on the test data {m.score(B, y_test):.2f}")
+```
+
+```output
+weights of x and of the encoding: [ 1.   -0.05]
+R2 on the training data 0.51, on the test data 0.49
+```
+
+
+The weight of the encoding is now close to zero, and the test result equals that of the model without the category. In the
+training data the encoding now has the same kind of error as in new data, and the model can judge correctly how far to trust
+it.
+
+It is tempting to leave out only the row itself. This version leaks as well. If the sum of the category is $S$, the encoding
+of row $i$ is $(S - y_i)/(n_k - 1)$. Within a category it decreases exactly as $y_i$ increases, and a tree can recover the
+target from it. Folds must be larger than one case. CatBoost uses another idea. The rows are put into a random order, and
+each is encoded with the average of the *preceding* rows of its category [2].
+
+## Use with scikit-learn
+
+The class `TargetEncoder` contains shrinkage and cross-fitting. Its method `fit_transform` returns the values computed out of
+fold, and `transform` uses the averages of all training data. The difference between the two calls is essential here. Inside
+a pipeline the right one is chosen automatically.
+
+```python
+import pandas as pd
+from sklearn.compose import make_column_transformer
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import RidgeCV
+from sklearn.model_selection import KFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import OneHotEncoder, TargetEncoder
+
+rng = np.random.default_rng(2)
+n, K = 6000, 1500
+cat = (K * rng.random(n)**2).astype(int)                          # some categories are frequent, most are rare
+level = rng.normal(0, 1, K)
+X = pd.DataFrame({"area": [f"p{c:04d}" for c in cat], "x": rng.normal(size=n)})
+y = level[cat] * (1 + 0.5 * (X["x"] > 0)) + X["x"] + rng.normal(0, 1, n)
+prep = {"without the category": ("drop", ["area"]), "one-hot": (OneHotEncoder(handle_unknown="ignore"), ["area"]),
+        "target encoding": (TargetEncoder(smooth=1, cv=KFold(5, shuffle=True, random_state=0)), ["area"])}
+print(f"{'cross-validated R2':<22} ridge   boosted trees")
+for name, step in prep.items():
+    row = []
+    for model in (RidgeCV(), HistGradientBoostingRegressor(random_state=0)):
+        if name == "one-hot" and not isinstance(model, RidgeCV):
+            row.append(f"{'-':>10}"); continue                    # 1,500 dense columns are too many here
+        s = cross_val_score(make_pipeline(make_column_transformer(step, remainder="passthrough"), model), X, y, cv=5, scoring="r2")
+        row.append(f"{s.mean():10.3f}")
+    print(f"{name:<20}" + "".join(row))
+```
+
+```output
+cross-validated R2     ridge   boosted trees
+without the category     0.256     0.231
+one-hot                  0.615         -
+target encoding          0.575     0.558
+```
+
+
+For the linear model target encoding with a single column comes close to one-hot encoding with about 1,400 columns and a
+penalty. This is no accident, since a ridge penalty on one-hot columns also shrinks the averages of small groups (Exercise 4).
+The trees gain as much from the single ordered column, and they could not have used the names at all. In a comparison of many
+encodings on real data Pargent and co-authors found that target encoding with regularization was among the best methods
+throughout [3].
+
+## Variants and limits
+
+For a target with several classes one column for each class is computed. Besides the average other quantities may be useful,
+such as the median, the spread or the number of cases. The latter tells the model how reliable the average is. In credit
+scoring the logarithm of the odds is used and is known as the **weight of evidence**.
+
+If the data have a time order, the averages must be computed from earlier rows only, since the average of a shop over the
+whole year contains the future (Chapter 27). If the same persons occur several times, the folds must keep them together.
+
+Target encoding reduces a category to its effect on the average. Two categories with equal averages become indistinguishable,
+even if they behave quite differently in combination with other variables. If such interactions are important and there are
+enough data, native categories or embeddings are preferable.
+
+## Summary
+
+Target encoding replaces a category by an estimate of its average target. Averages of small categories are pulled towards the
+overall average, with a strength that depends on the variances within and between the categories.
+
+If a row contributes to its own encoding, the target leaks into the feature, and the model trusts it too much. Cross-fitting
+computes the encoding of each row from the other folds and removes the leak. `TargetEncoder` does both, provided that it is
+used through `fit_transform` or within a pipeline.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from sklearn.model_selection import KFold
+from sklearn.preprocessing import TargetEncoder
+
+rng = np.random.default_rng(0)
+for per_category in (2, 5, 20, 100):
+    K = 200
+    cat = np.repeat(np.arange(K), per_category)[:, None]
+    y = rng.normal(size=len(cat))                                  # no relation to the category
+    enc = TargetEncoder(cv=KFold(5, shuffle=True, random_state=0))
+    honest = enc.fit_transform(cat, y)[:, 0]
+    leaky = enc.fit(cat, y).transform(cat)[:, 0]
+    raw = np.bincount(cat[:, 0], y)[cat[:, 0]] / per_category
+    print(f"{per_category:>3} cases per category: correlation with y  raw average {np.corrcoef(raw, y)[0, 1]:.2f},"
+          f" fit + transform {np.corrcoef(leaky, y)[0, 1]:.2f}, fit_transform {np.corrcoef(honest, y)[0, 1]:5.2f}")
+```
+
+```output
+  2 cases per category: correlation with y  raw average 0.72, fit + transform 0.71, fit_transform  0.04
+  5 cases per category: correlation with y  raw average 0.45, fit + transform 0.45, fit_transform  0.03
+ 20 cases per category: correlation with y  raw average 0.22, fit + transform 0.22, fit_transform -0.01
+100 cases per category: correlation with y  raw average 0.10, fit + transform 0.10, fit_transform  0.01
+```
+
+
+The right value is zero in every row. Shrinkage alone does not remove the leak. With how many cases per category does the
+leak become harmless? Compare the correlation with $1/\sqrt{n_k}$.
+
+## Exercise
+
+### 1. Shrinkage by hand
+
+The overall average is 100. Category A has 4 cases with the average 140, and category B has 96 cases with the average 110.
+Compute the encodings for $a = 16$.
+
+<details>
+<summary>Solution</summary>
+
+A: $(4 \times 140 + 16 \times 100)/20 = 108$. B: $(96 \times 110 + 16 \times 100)/112 \approx 108.6$. The much higher average
+of A rests on so few cases that its encoding is even slightly lower than that of B.
+</details>
+
+### 2. Finding the leak
+
+A colleague computes the average click rate of each advertisement over the whole dataset, joins it as a feature, and then
+splits the data into training and test sets. Name two errors.
+
+<details>
+<summary>Solution</summary>
+
+The averages contain the targets of the test rows, so the test result is too good. In addition, each training row contributes
+to its own feature. The data must be split first, and the averages must then be computed out of fold within the training
+part. If the clicks have a time order, only earlier clicks may be used.
+</details>
+
+### 3. Estimating the strength
+
+Complete the function that estimates $\sigma^2$ and $\tau^2$ from the data and returns $a = \sigma^2/\tau^2$. The variance
+within the groups is the average of the squared deviations from the group averages with $n - K$ degrees of freedom. The
+variance of the raw averages is $\tau^2$ plus the average of $\sigma^2/n_k$.
+
+```
+import numpy as np
+
+def shrinkage(cat, y):
+    n = np.bincount(cat); ok = n > 0
+    mean = np.bincount(cat, y)[ok] / n[ok]
+    full = np.zeros(len(n)); full[ok] = mean
+    s2 = ((y - full[cat])**2).sum() / (len(y) - ok.sum())
+    tau2 = ...
+    return s2 / max(tau2, 1e-12)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def shrinkage(cat, y):
+    n = np.bincount(cat); ok = n > 0
+    mean = np.bincount(cat, y)[ok] / n[ok]
+    full = np.zeros(len(n)); full[ok] = mean
+    s2 = ((y - full[cat])**2).sum() / (len(y) - ok.sum())
+    tau2 = mean.var(ddof=1) - (s2 / n[ok]).mean()
+    return s2 / max(tau2, 1e-12)
+
+rng = np.random.default_rng(0)
+for tau in (0.2, 0.5, 1.0):
+    est = []
+    for _ in range(20):
+        cat = rng.integers(0, 400, 8000)
+        est.append(shrinkage(cat, rng.normal(0, tau, 400)[cat] + rng.normal(0, 1.5, 8000)))
+    print(f"tau = {tau}: true a = {2.25 / tau**2:5.1f}, median of the estimates {np.median(est):5.1f}")
+```
+
+```output
+tau = 0.2: true a =  56.2, median of the estimates  55.9
+tau = 0.5: true a =   9.0, median of the estimates   9.5
+tau = 1.0: true a =   2.2, median of the estimates   2.3
+```
+
+
+If the categories do not differ, $\tau^2$ is estimated near zero, $a$ becomes very large, and every category receives the
+overall average.
+</details>
+
+### 4. Ridge regression as shrinkage
+
+Let the target be centred, so that $\bar y = 0$. Show that ridge regression on one-hot columns with penalty $\lambda$ and
+without an intercept gives the weights of formula (1) with $a = \lambda$.
+
+<details>
+<summary>Solution</summary>
+
+The columns are orthogonal, since no row belongs to two categories. The problem therefore separates into
+$\min_{w_k} \sum_{i \in k}(y_i - w_k)^2 + \lambda w_k^2$. Setting the derivative to zero gives
+$w_k = \frac{\sum_{i\in k} y_i}{n_k + \lambda} = \frac{n_k\bar y_k}{n_k + \lambda}$, which is formula (1) with $\bar y = 0$
+and $a = \lambda$.
+</details>
+
+## References
+
+1. D. Micci-Barreca, "A preprocessing scheme for high-cardinality categorical attributes in classification and prediction
+   problems", *ACM SIGKDD Explorations Newsletter* 3 (2001), 27–32,
+   [doi:10.1145/507533.507538](https://doi.org/10.1145/507533.507538). The origin of the method, with shrinkage.
+2. L. Prokhorenkova, G. Gusev, A. Vorobev, A. V. Dorogush and A. Gulin, "CatBoost: unbiased boosting with categorical
+   features", [arXiv:1706.09516](https://arxiv.org/abs/1706.09516). Ordered target statistics and the analysis of the leak.
+   Free.
+3. F. Pargent, F. Pfisterer, J. Thomas and B. Bischl, "Regularized target encoding outperforms traditional methods in
+   supervised machine learning with high cardinality features", *Computational Statistics* 37 (2022), 2671–2692,
+   [doi:10.1007/s00180-022-01207-6](https://doi.org/10.1007/s00180-022-01207-6). A comparison on many datasets. Free.
