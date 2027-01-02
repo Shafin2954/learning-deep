@@ -1,0 +1,342 @@
+---
+course: time-series-forecasting
+chapter: 30-probabilistic-forecasts
+title: "Quantiles, Distributions, and Their Scores"
+order: 30
+---
+
+## The whole distribution
+
+A kiosk buys newspapers for 1 euro and sells them for 3. Unsold copies are worthless. How many should it order? The mean of
+the sales is the wrong answer. A missing copy costs 2 euros of lost profit, and a superfluous one 1 euro, so that it pays to
+order more than the mean. The best quantity is a quantile of the distribution of the sales, here the level
+$2/(2 + 1) = 67\%$.
+
+Other decisions need other quantiles. A forecast that gives the whole distribution serves all of them. It is called a
+**probabilistic forecast**. This chapter shows how quantiles are predicted directly and how the quality of a predicted
+distribution is measured.
+
+## The loss for a quantile
+
+The **pinball loss** of the forecast $q$ for the quantile of the level $\tau$ is
+
+$$
+L_\tau(y, q) = \begin{cases}\tau\,(y - q) & \text{if } y \ge q,\\ (1 - \tau)\,(q - y) & \text{if } y < q .\end{cases} \tag{1}
+$$
+
+For $\tau = 0.9$ a value that is one unit above the forecast costs 0.9, and one unit below costs 0.1. The average loss is
+smallest if exactly 90% of the values lie below $q$. To see this, consider a small increase of $q$. It raises the loss by
+$1 - \tau$ for each value below and lowers it by $\tau$ for each value above. Both effects balance when the shares below and
+above are $\tau$ and $1 - \tau$. For $\tau = 0.5$ it is half the absolute error, and the best forecast is the median.
+
+```python
+import numpy as np
+
+def pinball(y, q, tau): return np.mean(np.where(y >= q, tau * (y - q), (1 - tau) * (q - y)))
+
+rng = np.random.default_rng(0); sales = rng.gamma(8, 10, 100000)
+grid = np.arange(20, 200)
+for tau in (0.1, 0.5, 0.67, 0.9):
+    best = grid[np.argmin([pinball(sales, q, tau) for q in grid])]; print(f"level {tau}: best forecast {best}, quantile of the data {np.quantile(sales, tau):.1f}")
+profit = lambda order: np.mean(3 * np.minimum(sales, order) - order)
+print("best order for the kiosk:", grid[np.argmax([profit(q) for q in grid])], "  order of the mean loses", round(profit(grid[np.argmax([profit(q) for q in grid])]) - profit(80), 2), "euros per day")
+```
+
+```output
+level 0.1: best forecast 47, quantile of the data 46.5
+level 0.5: best forecast 77, quantile of the data 76.8
+level 0.67: best forecast 90, quantile of the data 89.5
+level 0.9: best forecast 118, quantile of the data 117.6
+best order for the kiosk: 89   order of the mean loses 1.64 euros per day
+```
+
+![The pinball loss for three levels](/figures/time-series-forecasting/pinball-loss.png)
+*Figure 1. Pinball loss as a function of the difference between the true value and the forecast, for three levels. The slopes on both sides have the ratio $\tau : (1 - \tau)$.*
+
+## Quantile regression
+
+Every model that is trained by a loss can be trained with (1). Linear quantile regression goes back to Koenker and Bassett
+[1]. In boosting the loss is called `quantile`. One fits a separate model for each level.
+
+The advantage over the intervals of the last chapter is that the width may depend on the features. The demand for electricity
+is hard to predict on hot afternoons and easy at night. The quantiles adapt to this.
+
+```python
+from pathlib import Path
+import pandas as pd
+import statsmodels.api as sm
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv", index_col="ds", parse_dates=True)["y"] / 1000
+d = y.index.normalize(); daily = y.groupby(d).mean()
+base = y.shift(168) + 0.5 * (daily.shift(1) - daily.shift(8)).reindex(d).to_numpy()          # the rule of Chapter 20
+X = pd.DataFrame({"hour": y.index.hour, "weekday": y.index.dayofweek, "level": daily.shift(1).reindex(d).to_numpy() - 9})
+X.index = y.index
+for k in (24, 48, 336): X[f"lag_{k}"] = y.shift(k) - base
+ok = X.notna().all(axis=1); train, test = ok & (y.index < "2012-04-11"), y.index >= "2012-04-11"
+levels = [0.05, 0.25, 0.5, 0.75, 0.95]; Q = {}
+for tau in levels:
+    m = HistGradientBoostingRegressor(loss="quantile", quantile=tau, max_iter=100, learning_rate=0.05, max_leaf_nodes=8, min_samples_leaf=40, random_state=0)
+    Q[tau] = base[test] + m.fit(X[train], (y - base)[train]).predict(X[test])
+Q = pd.DataFrame(Q)
+print("share of the true values below each quantile:", {t: round(float((y[test] < Q[t]).mean()), 2) for t in levels})
+width = (Q[0.95] - Q[0.05]).groupby(Q.index.hour).mean(); print("mean width of the 90% interval at 4, 9, 15, 20 o'clock:", width.loc[[4, 9, 15, 20]].round(2).tolist())
+```
+
+```output
+share of the true values below each quantile: {0.05: 0.03, 0.25: 0.21, 0.5: 0.48, 0.75: 0.71, 0.95: 0.94}
+mean width of the 90% interval at 4, 9, 15, 20 o'clock: [0.85, 1.87, 2.34, 2.0]
+```
+
+![Predicted quantiles of the hourly demand for one week](/figures/time-series-forecasting/quantile-demand.png)
+*Figure 2. Predicted quantiles of the demand for one week of the test period. The intervals are narrow at night and wide in the afternoon.*
+
+The shares are close to the levels, although the model was trained mainly in the summer and is tested in autumn. Such an
+agreement cannot be taken for granted. A more flexible model would fit the training data too closely and give intervals that
+are too narrow. Chapter 31 describes a correction.
+
+Separate models for each level can contradict each other, so that the predicted 75% quantile lies below the median. This is
+called **quantile crossing**. Sorting the predicted quantiles for each time repairs it and never worsens the average loss.
+
+## The score for an interval
+
+An interval should be narrow and contain the true value. The **interval score**, also named after Winkler, measures both. For
+the limits $l$ and $u$ with the coverage $1 - \alpha$ it is
+
+$$
+S = (u - l) + \frac2\alpha\,(l - y)\,\mathbf 1[y < l] + \frac2\alpha\,(y - u)\,\mathbf 1[y > u] . \tag{2}
+$$
+
+The width is paid always, and a miss costs $2/\alpha$ times the distance. It equals the sum of the pinball losses of both
+limits, multiplied by $2/\alpha$.
+
+```python
+def interval_score(y, l, u, alpha): return np.mean((u - l) + 2 / alpha * np.maximum(l - y, 0) + 2 / alpha * np.maximum(y - u, 0))
+
+yt = y[test].to_numpy(); med = Q[0.5].to_numpy(); past = (y - base)[train]; lo, hi = np.quantile(past, [0.05, 0.95]); bt = base[test].to_numpy()
+for name, l, u in (("constant width", bt + lo, bt + hi), ("quantile boosting", Q[0.05].to_numpy(), Q[0.95].to_numpy()), ("boosting, half as wide", med + (Q[0.05].to_numpy() - med) / 2, med + (Q[0.95].to_numpy() - med) / 2)):
+    print(f"{name:<23} width {np.mean(u - l):.2f}, coverage {np.mean((yt > l) & (yt < u)):.0%}, interval score {interval_score(yt, l, u, 0.1):.2f}")
+```
+
+```output
+constant width          width 4.19, coverage 99%, interval score 4.29
+quantile boosting       width 1.72, coverage 91%, interval score 2.37
+boosting, half as wide  width 0.86, coverage 68%, interval score 2.80
+```
+
+The narrow version is not rewarded. Its misses cost more than the width saves.
+
+## A score for the whole distribution
+
+The **continuous ranked probability score**, CRPS, compares the predicted distribution function $F$ with the observation $y$,
+
+$$
+\text{CRPS}(F, y) = \int_{-\infty}^{\infty}\bigl(F(x) - \mathbf 1[x \ge y]\bigr)^2dx . \tag{3}
+$$
+
+It is the squared area between the predicted distribution function and the step at the true value. It has the unit of the
+data. For a point forecast it becomes the absolute error, so that point and probabilistic forecasts can be compared directly.
+Up to the factor 2 it is the average of the pinball loss over all levels,
+
+$$
+\text{CRPS}(F, y) = 2\int_0^1L_\tau\bigl(y, F^{-1}(\tau)\bigr)\,d\tau . \tag{4}
+$$
+
+If the forecast consists of simulated values $x_1, \dots, x_n$, the score is the mean distance to the observation minus half
+the mean distance between two simulated values.
+
+```python
+def crps_sample(x, y):
+    x = np.sort(x); n = len(x); i = np.arange(1, n + 1)
+    return np.abs(x - y).mean() - np.sum((2 * i - n - 1) * x) / n**2
+
+truth = rng.normal(0, 1, 4000)
+print("true distribution: normal with mean 0 and standard deviation 1")
+for name, mu, s in (("correct", 0, 1), ("too narrow", 0, 0.4), ("too wide", 0, 2.5), ("shifted", 0.8, 1), ("point forecast 0", 0, 1e-9)):
+    x = rng.normal(mu, s, 500); print(f"{name:<18} CRPS {np.mean([crps_sample(x, v) for v in truth]):.3f}")
+```
+
+```output
+true distribution: normal with mean 0 and standard deviation 1
+correct            CRPS 0.575
+too narrow         CRPS 0.645
+too wide           CRPS 0.763
+shifted            CRPS 0.798
+point forecast 0   CRPS 0.810
+```
+
+## Proper scores
+
+A score is called **proper** if nobody can improve the expected score by reporting something different from their true
+belief. The pinball loss, the interval score and the CRPS are proper, and so is the logarithm of the predicted density [2].
+The coverage alone is not. A forecaster who gives an infinitely wide interval on nine of ten days and an empty one on the
+tenth has exactly 90% coverage and no information.
+
+Choosing by a proper score automatically balances the two goals that are described next.
+
+## Calibration and sharpness
+
+A predicted distribution should be **calibrated**, that is, events with the predicted probability of 30% should occur in 30%
+of the cases. Among calibrated forecasts the **sharpest** is the best, the one with the narrowest distributions [3].
+
+The calibration is examined with the **PIT**, the probability integral transform. For each observation one computes
+$u = F(y)$, the predicted probability of a value below the observed one. If the forecasts are calibrated, these numbers are
+distributed uniformly between 0 and 1. Their histogram shows the kind of the error.
+
+![Histograms of the PIT for calibrated, too narrow, too wide and shifted forecasts](/figures/time-series-forecasting/pit-histograms.png)
+*Figure 3. Histograms of the PIT. A flat shape is correct. A U shape means that the distributions are too narrow, a hump that they are too wide, and a slope that the forecasts are shifted. (Simulated data.)*
+
+```python
+from scipy.stats import norm
+
+for name, mu, s in (("correct", 0, 1), ("too narrow", 0, 0.5), ("too wide", 0, 2), ("too low", -0.7, 1)):
+    print(f"{name:<11} share of the PIT in five equal classes", (np.histogram(norm.cdf(truth, mu, s), 5, (0, 1))[0] / len(truth)).round(2))
+```
+
+```output
+correct     share of the PIT in five equal classes [0.2 0.2 0.2 0.2 0.2]
+too narrow  share of the PIT in five equal classes [0.34 0.1  0.1  0.12 0.34]
+too wide    share of the PIT in five equal classes [0.04 0.27 0.38 0.26 0.05]
+too low     share of the PIT in five equal classes [0.06 0.11 0.16 0.22 0.45]
+```
+
+A flat histogram does not prove that the forecasts are good. A distribution that is the same every day, taken from long
+experience, is calibrated as well. It is not sharp.
+
+**Example 1.** A wind farm sells its electricity one day ahead and pays a penalty for deviations. If it delivers too little,
+the missing energy must be bought at a high price, and a surplus brings a low price. From the prices of the last year the
+best level is $\tau = 0.35$. The farm had offered the median so far. Offering the 35% quantile instead raises the income by
+2%, with exactly the same weather forecast.
+
+## Parametric or free
+
+Quantiles can also be computed from a distribution whose parameters are predicted, for example a normal distribution with a
+mean and a standard deviation, or a negative binomial distribution for counts. Few parameters are needed, all levels are
+consistent, and extreme quantiles can be computed. The assumption may be wrong, however. Free quantiles need no assumption
+and many data for the extreme levels. Chapter 32 uses the parametric way for neural networks.
+
+## Summary
+
+Decisions with unequal costs need quantiles. The pinball loss is minimal at the quantile, and with it regression and boosting
+can predict quantiles that depend on the features.
+
+The interval score and the CRPS judge intervals and whole distributions, and both are proper scores. A good probabilistic
+forecast is calibrated and as sharp as possible. The histogram of the PIT shows the kind of a miscalibration.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from scipy.stats import norm
+
+rng = np.random.default_rng(0); n = 5000
+known = rng.normal(0, 1, n); y = known + rng.normal(0, 0.6, n)         # a part of y is known in advance
+def crps_normal(y, mu, s):
+    z = (y - mu) / s; return s * (z * (2 * norm.cdf(z) - 1) + 2 * norm.pdf(z) - 1 / np.sqrt(np.pi))
+total = np.sqrt(1.36)
+for name, mu, s in (("climate: the same distribution every day", 0, total), ("with the known part", known, 0.6), ("with the known part, too confident", known, 0.3)):
+    u = norm.cdf(y, mu, s); print(f"{name:<42} CRPS {crps_normal(y, mu, s).mean():.3f}, PIT below 0.1 or above 0.9: {np.mean(np.abs(u - 0.5) > 0.4):.0%}")
+```
+
+```output
+climate: the same distribution every day   CRPS 0.660, PIT below 0.1 or above 0.9: 21%
+with the known part                        CRPS 0.338, PIT below 0.1 or above 0.9: 19%
+with the known part, too confident         CRPS 0.366, PIT below 0.1 or above 0.9: 52%
+```
+
+Which two of the three forecasts are calibrated? Find the standard deviation that minimizes the CRPS with the known part.
+
+## Exercise
+
+### 1. By hand
+
+The forecast for the 90% quantile is 50. Compute the pinball loss for the true values 70 and 30.
+
+<details>
+<summary>Solution</summary>
+
+$0.9 \cdot 20 = 18$ and $0.1 \cdot 20 = 2$.
+</details>
+
+### 2. The level of a decision
+
+A bakery earns 0.80 euros with each roll that it sells. An unsold roll costs 0.20 euros. Which quantile should it bake?
+
+<details>
+<summary>Solution</summary>
+
+A missing roll costs 0.80 and a superfluous one 0.20, and $\tau = 0.8/(0.8 + 0.2) = 0.8$.
+</details>
+
+### 3. CRPS from quantiles
+
+Approximate the CRPS of a normal forecast with 9, 19 and 99 quantiles through (4), and compare with the exact value from the
+function `crps_normal`.
+
+```
+taus = np.arange(1, k + 1) / (k + 1)
+approx = 2 * np.mean([pinball(...) for tau in taus])
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from scipy.stats import norm
+
+y = np.random.default_rng(0).normal(0.3, 1.2, 20000)
+pinball = lambda y, q, t: np.mean(np.where(y >= q, t * (y - q), (1 - t) * (q - y)))
+z = y; exact = np.mean(z * (2 * norm.cdf(z) - 1) + 2 * norm.pdf(z) - 1 / np.sqrt(np.pi))
+for k in (9, 19, 99):
+    taus = np.arange(1, k + 1) / (k + 1); print(f"{k:>2} quantiles: {2 * np.mean([pinball(y, norm.ppf(t), t) for t in taus]):.4f}   exact {exact:.4f}")
+```
+
+```output
+ 9 quantiles: 0.7685   exact 0.7034
+19 quantiles: 0.7369   exact 0.7034
+99 quantiles: 0.7103   exact 0.7034
+```
+
+The approximation is too large, because the levels near 0 and 1, whose losses are small, are missing in the mean. The error
+falls as the number of quantiles grows.
+
+</details>
+
+### 4. Cheating the coverage
+
+Construct a forecaster with exactly 90% coverage who knows nothing, as in the text, with intervals of the width 1000 or 0.
+Compute the interval score and compare it with an honest interval for standard normal data.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); y = rng.normal(size=10000); wide = np.arange(10000) % 10 > 0
+score = lambda y, l, u, a=0.1: np.mean((u - l) + 2 / a * np.maximum(l - y, 0) + 2 / a * np.maximum(y - u, 0))
+l, u = np.where(wide, -500.0, 0.0), np.where(wide, 500.0, 0.0)
+print(f"cheater: coverage {np.mean((y >= l) & (y <= u)):.0%}, score {score(y, l, u):.1f};  honest: coverage {np.mean(np.abs(y) < 1.645):.0%}, score {score(y, -1.645 * np.ones(10000), 1.645 * np.ones(10000)):.2f}")
+```
+
+```output
+cheater: coverage 90%, score 901.6;  honest: coverage 90%, score 4.12
+```
+
+</details>
+
+## References
+
+1. R. Koenker and G. Bassett, "Regression quantiles", *Econometrica* 46 (1978), 33–50,
+   [doi:10.2307/1913643](https://doi.org/10.2307/1913643). The origin of quantile regression.
+2. T. Gneiting and A. E. Raftery, "Strictly proper scoring rules, prediction, and estimation", *Journal of the American
+   Statistical Association* 102 (2007), 359–378,
+   [doi:10.1198/016214506000001437](https://doi.org/10.1198/016214506000001437). The theory of scores, including the CRPS and
+   the interval score.
+3. T. Gneiting, F. Balabdaoui and A. E. Raftery, "Probabilistic forecasts, calibration and sharpness", *Journal of the Royal
+   Statistical Society B* 69 (2007), 243–268,
+   [doi:10.1111/j.1467-9868.2007.00587.x](https://doi.org/10.1111/j.1467-9868.2007.00587.x). The principle of maximal
+   sharpness under calibration, and the PIT.
+4. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*,
+   [Section 5.9, Evaluating distributional forecast accuracy](https://otexts.com/fpp3/distaccuracy.html). Free online.

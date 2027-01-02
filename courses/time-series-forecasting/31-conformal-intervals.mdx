@@ -1,0 +1,334 @@
+---
+course: time-series-forecasting
+chapter: 31-conformal-intervals
+title: "Conformal Prediction for Time Series"
+order: 31
+---
+
+## Learning the width from the misses
+
+A thermostat does not know the laws of heat. It measures the temperature and turns the heating up or down. Prediction
+intervals can be controlled in a similar way. One measures how often they contain the true values, and widens or narrows them
+accordingly.
+
+**Conformal prediction** makes this idea precise. It takes the forecasts of any model and adds a width that is computed from
+past errors. Under one assumption the coverage is guaranteed, without any statement about the distribution or the quality of
+the model [1].
+
+## The basic method
+
+The data are divided into a training part, for which the model is fitted, and a calibration part with $n$ observations. For
+each calibration point a **score** is computed that measures how strange the observation is for the model. The simplest score
+is the absolute error,
+
+$$
+s_i = |y_i - \hat y_i| . \tag{1}
+$$
+
+Let $\hat q$ be the $\lceil(n+1)(1-\alpha)\rceil$-th smallest score. The interval for a new point is
+
+$$
+[\hat y - \hat q,\ \hat y + \hat q] . \tag{2}
+$$
+
+The argument for the coverage is short. If the calibration points and the new point are **exchangeable**, that is, if every
+order of them is equally probable, the rank of the new score among all $n + 1$ scores is uniformly distributed. The
+probability that it is among the $\lceil(n+1)(1-\alpha)\rceil$ smallest is at least $1 - \alpha$.
+
+```python
+import numpy as np
+
+def conformal_width(scores, alpha):
+    n = len(scores); k = int(np.ceil((n + 1) * (1 - alpha)))
+    return np.sort(scores)[k - 1] if k <= n else np.inf
+
+rng = np.random.default_rng(0)
+for n in (9, 20, 100):                                           # errors with a strongly skewed distribution
+    hit = [rng.exponential()**2 <= conformal_width(rng.exponential(size=n)**2, 0.1) for _ in range(20000)]
+    print(f"{n:>3} calibration points: coverage {np.mean(hit):.3f}")
+```
+
+```output
+  9 calibration points: coverage 0.901
+ 20 calibration points: coverage 0.908
+100 calibration points: coverage 0.897
+```
+
+The guarantee holds even for nine points and a strange distribution. A bad model is covered too. Its intervals are then wide,
+but they keep their promise.
+
+## The problem with time
+
+For time series the assumption is not satisfied. The order of the data matters, the errors may be correlated, and their size
+can change. The guarantee for a fixed calibration set is lost as soon as the future differs from the past.
+
+![Coverage of a fixed and an adaptive interval before and after a change of the volatility](/figures/time-series-forecasting/adaptive-conformal.png)
+*Figure 1. Above: errors whose size doubles in the middle, with the limits of a fixed interval (orange) and of the adaptive method (blue). Below: the coverage over the last 100 steps. The fixed interval never recovers. (Simulated data.)*
+
+A first remedy is a **sliding calibration window** with the last errors, for example the last 200. Old errors are forgotten,
+and the width follows slow changes.
+
+```python
+n = 2000; sigma = np.where(np.arange(n) < 1000, 1.0, 2.0); e = sigma * rng.normal(size=n)
+fixed = np.full(n, conformal_width(np.abs(e[:300]), 0.1))
+window = np.array([conformal_width(np.abs(e[max(0, t - 200):t]), 0.1) if t >= 50 else np.inf for t in range(n)])
+def report(name, w): print(f"{name:<23}" + "".join(f"{np.mean(np.abs(e[a:b]) <= w[a:b]):9.0%}" for a, b in ((300, 1000), (1000, 1200), (1200, 2000))))
+print("coverage in the steps   300-1000 1000-1200 1200-2000"); report("fixed calibration", fixed); report("window of 200", window)
+```
+
+```output
+coverage in the steps   300-1000 1000-1200 1200-2000
+fixed calibration            91%      62%      55%
+window of 200                90%      78%      90%
+```
+
+## Adaptive conformal inference
+
+Gibbs and Candès proposed a control of the level itself [2]. The method works with a level $\alpha_t$ that changes at each
+step. If the true value was outside the interval, $\alpha_t$ is lowered, and the next interval becomes wider. If it was
+inside, $\alpha_t$ is raised a little,
+
+$$
+\alpha_{t+1} = \alpha_t + \gamma\,\bigl(\alpha - \text{err}_t\bigr), \qquad \text{err}_t = \begin{cases}1 & \text{if } y_t \text{ was outside},\\ 0 & \text{otherwise}.\end{cases} \tag{3}
+$$
+
+After a miss the level falls by $\gamma(1 - \alpha)$, and after a hit it rises by $\gamma\alpha$. In equilibrium nine hits
+balance one miss for $\alpha = 0.1$. The long-term share of misses therefore approaches $\alpha$ for every sequence of data,
+even for one chosen by an opponent. The parameter $\gamma$ determines the speed. Values near 0.01 to 0.05 are usual.
+
+```python
+def adaptive(s, alpha, gamma, window=200, start=50):
+    a, width, level = alpha, np.full(len(s), np.inf), np.full(len(s), alpha)
+    for t in range(start, len(s)):
+        past = s[max(0, t - window):t]; width[t] = np.inf if a <= 0 else (0.0 if a >= 1 else np.quantile(past, 1 - a))
+        a += gamma * (alpha - (s[t] > width[t])); level[t] = a
+    return width, level
+
+w, level = adaptive(np.abs(e), 0.1, 0.02)
+print("coverage in the steps   300-1000 1000-1200 1200-2000"); report("window of 200", window); report("adaptive, window of 200", w)
+print("level used in the steps 990, 1050, 1100, 1900:", level[[990, 1050, 1100, 1900]].round(3))
+```
+
+```output
+coverage in the steps   300-1000 1000-1200 1200-2000
+window of 200                90%      78%      90%
+adaptive, window of 200      90%      89%      90%
+level used in the steps 990, 1050, 1100, 1900: [0.062 0.042 0.062 0.082]
+```
+
+After the change the adaptive method recovers faster, because it reacts to the misses in addition to the new errors in the
+window.
+
+## Intervals that know the situation
+
+A constant width ignores what the model knows about the difficulty. If a second model predicts the typical size
+$\hat\sigma_t$ of the error, the score is divided by it, and the interval is $\hat y_t \pm \hat q\,\hat\sigma_t$. Calm
+situations receive narrow intervals and difficult ones wide intervals.
+
+Predicted quantiles $\hat l$ and $\hat u$ can be corrected in the same spirit. The score
+
+$$
+s_i = \max(\hat l_i - y_i,\ y_i - \hat u_i) \tag{4}
+$$
+
+is positive outside the interval and negative inside. Its quantile $\hat q$ is added on both sides, and the interval is
+$[\hat l - \hat q, \hat u + \hat q]$. A negative $\hat q$ makes intervals narrower that were too wide. This is
+**conformalized quantile regression**.
+
+We apply it to the demand for electricity of the last chapter. This time the model is more flexible, with more and larger
+trees. It follows the training data closely, and its 90% intervals are too narrow.
+
+```python
+from pathlib import Path
+import pandas as pd
+import statsmodels.api as sm
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv", index_col="ds", parse_dates=True)["y"] / 1000
+d = y.index.normalize(); daily = y.groupby(d).mean()
+base = y.shift(168) + 0.5 * (daily.shift(1) - daily.shift(8)).reindex(d).to_numpy()
+X = pd.DataFrame({"hour": y.index.hour, "weekday": y.index.dayofweek, "level": daily.shift(1).reindex(d).to_numpy() - 9}, index=y.index)
+for k in (24, 48, 336): X[f"lag_{k}"] = y.shift(k) - base
+train = X.notna().all(axis=1) & (y.index < "2012-03-14"); rest = y.index >= "2012-03-14"
+def quantile(tau):
+    m = HistGradientBoostingRegressor(loss="quantile", quantile=tau, max_iter=300, learning_rate=0.1, max_leaf_nodes=31, random_state=0)
+    return (base[rest] + m.fit(X[train], (y - base)[train]).predict(X[rest])).to_numpy()
+
+l, u, v = quantile(0.05), quantile(0.95), y[rest].to_numpy(); s = np.maximum(l - v, v - u); N = len(v); test = np.arange(N) >= 24 * 28
+days = np.arange(N) // 24 * 24                                                     # the forecast for a day is made at midnight
+fixed = np.full(N, conformal_width(s[~test], 0.1))
+recent = np.array([conformal_width(s[max(0, o - 24 * 28):o], 0.1) if o >= 24 * 14 else np.nan for o in days])
+score = lambda q: np.mean((u - l + 2 * q)[test] + 20 * np.maximum(s - q, 0)[test])
+for name, q in (("without correction", np.zeros(N)), ("calibrated once", fixed), ("last four weeks", recent)):
+    print(f"{name:<19} coverage {np.mean(s[test] <= q[test]):.0%}, mean width {np.mean((u - l + 2 * q)[test]):.2f} GW, interval score {score(q):.2f}")
+```
+
+```output
+without correction  coverage 57%, mean width 0.89 GW, interval score 3.37
+calibrated once     coverage 95%, mean width 2.11 GW, interval score 2.60
+last four weeks     coverage 90%, mean width 1.73 GW, interval score 2.55
+```
+
+Without the correction only 57% of the values lie inside the intervals. The calibration with the first four weeks widens them
+too much, since these weeks in March were more turbulent than the following ones. The sliding calibration reaches the
+promised 90% with narrower intervals and the best score.
+
+The calibration uses only the errors of completed days, as the forecast for the next 24 hours is made at midnight. Otherwise
+the errors of the same day would leak into the interval.
+
+## Several steps ahead
+
+Errors grow with the horizon, and each horizon therefore needs its own calibration. For the horizon $h$ the scores of the
+forecasts $h$ steps ahead are collected. At the origin $T$ only those are known whose target time is not later than $T$. With
+$H$ horizons there are $H$ separate widths.
+
+For a statement about the whole path the score is the largest relative error over all horizons, $\max_h|e_h|/\hat\sigma_h$.
+Its quantile gives a band that contains complete paths with the desired probability (Chapter 29).
+
+## What the guarantee does not say
+
+The coverage of conformal methods is an average over time. It may be 99% in calm periods and 70% in turbulent ones and still
+be correct on average. The adaptive method narrows this gap but cannot close it, since it learns of a change only through the
+misses. On the first day of a crisis every method fails.
+
+The width depends on the model. Conformal prediction makes the intervals honest, and it does not make them narrow. A better
+model remains the only way to narrower intervals with the same coverage.
+
+**Example 1.** A provider of cloud servers predicts the load for each hour and reserves the upper limit of a 99% interval.
+After the introduction of a new product the load becomes more irregular, and the limit is exceeded in 4% of the hours. With
+the adaptive method the reserve rises within a week, and the share returns to 1%. Some months later the load has become
+regular again. The reserve shrinks by itself and saves a fifth of the servers.
+
+## Summary
+
+Conformal prediction computes the width of an interval from the errors on calibration data. If the data are exchangeable, the
+coverage is guaranteed for every model and every distribution.
+
+Time series violate this assumption. Sliding windows and the adaptive control of the level restore the coverage in the long
+run. Scores relative to predicted quantiles or to a predicted error size let the width depend on the situation. The guarantee
+concerns averages over time and says nothing about a single critical moment.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import arch.data.sp500
+
+r = 100 * np.log(arch.data.sp500.load()["Adj Close"]).diff().dropna(); s = np.abs(r.to_numpy()); year = r.index.year
+def adaptive(s, alpha, gamma, window=250):
+    a, w = alpha, np.full(len(s), np.nan)
+    for t in range(window, len(s)):
+        w[t] = np.inf if a <= 0 else np.quantile(s[t - window:t], 1 - min(a, 1)); a += gamma * (alpha - (s[t] > w[t]))
+    return w
+for gamma in (0.0, 0.01, 0.05):
+    w = adaptive(s, 0.1, gamma); c = {y: f"{np.mean(s[year == y] <= w[year == y]):.0%}" for y in (2004, 2007, 2008, 2009, 2017)}
+    print(f"gamma {gamma:<4}: coverage overall {np.mean(s[250:] <= w[250:]):.1%}, by year {c}")
+```
+
+```output
+gamma 0.0 : coverage overall 89.1%, by year {2004: '92%', 2007: '81%', 2008: '79%', 2009: '97%', 2017: '93%'}
+gamma 0.01: coverage overall 89.9%, by year {2004: '87%', 2007: '87%', 2008: '90%', 2009: '99%', 2017: '88%'}
+gamma 0.05: coverage overall 90.0%, by year {2004: '90%', 2007: '89%', 2008: '90%', 2009: '92%', 2017: '88%'}
+```
+
+The value $\gamma = 0$ is the sliding window alone. Which price is paid for a large $\gamma$? Examine how often the width is
+infinite.
+
+## Exercise
+
+### 1. By hand
+
+The scores of nine calibration points are 1, 2, 2, 3, 4, 5, 6, 8, 12. Which $\hat q$ belongs to a coverage of 80%, and which
+to 90%? What happens for 95%?
+
+<details>
+<summary>Solution</summary>
+
+$\lceil 10 \cdot 0.8\rceil = 8$, the eighth smallest score, 8. $\lceil 10 \cdot 0.9\rceil = 9$, which gives 12. For 95% the
+rank would be 10, and there are only nine scores. The interval is infinite, as nine points cannot guarantee 95%.
+</details>
+
+### 2. The balance of the adaptive rule
+
+Show from (3) that the mean of $\text{err}_t$ over $n$ steps differs from $\alpha$ by $(\alpha_1 - \alpha_{n+1})/(n\gamma)$.
+
+<details>
+<summary>Solution</summary>
+
+Summing (3) over $t = 1, \dots, n$ gives $\alpha_{n+1} - \alpha_1 = \gamma\bigl(n\alpha - \sum\text{err}_t\bigr)$. Hence
+$\frac1n\sum\text{err}_t = \alpha + (\alpha_1 - \alpha_{n+1})/(n\gamma)$. As $\alpha_t$ stays between $-\gamma$ and
+$1 + \gamma$, the difference disappears for large $n$.
+</details>
+
+### 3. Relative scores
+
+Simulate errors whose size depends on a known variable, $\sigma(x) = 0.2 + x$ with uniform $x$. Compare the coverage for
+small and large $x$ for a constant width and for scores divided by $\sigma(x)$.
+
+```
+q1 = conformal_width(np.abs(e[cal]), 0.1)
+q2 = conformal_width(np.abs(e[cal]) / sigma[cal], 0.1)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); x = rng.random(40000); sigma = 0.2 + x; e = sigma * rng.normal(size=40000); cal, test = slice(0, 1000), slice(1000, None)
+width = lambda s, a: np.sort(s)[int(np.ceil((len(s) + 1) * (1 - a))) - 1]
+q1, q2 = width(np.abs(e[cal]), 0.1), width(np.abs(e[cal]) / sigma[cal], 0.1); xt, et, st = x[test], np.abs(e[test]), sigma[test]
+for name, w in (("constant width", np.full(len(et), q1)), ("relative scores", q2 * st)):
+    print(f"{name:<16} coverage {np.mean(et <= w):.1%}, for small x {np.mean((et <= w)[xt < 0.2]):.1%}, for large x {np.mean((et <= w)[xt > 0.8]):.1%}, mean width {2 * w.mean():.2f}")
+```
+
+```output
+constant width   coverage 91.8%, for small x 100.0%, for large x 78.6%, mean width 2.70
+relative scores  coverage 90.8%, for small x 90.8%, for large x 90.6%, mean width 2.36
+```
+
+Both have the correct average. Only the relative scores are correct in every region, and they are narrower as well.
+</details>
+
+### 4. Choosing the speed
+
+For the errors with the sudden change compute the coverage in the 200 steps after the change, and the standard deviation of
+the width in the last 500 steps, for $\gamma = 0, 0.005, 0.02, 0.1$.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); res = {g: [] for g in (0, 0.005, 0.02, 0.1)}
+for _ in range(10):
+    s = np.abs(np.where(np.arange(1600) < 800, 1.0, 2.0) * rng.normal(size=1600))
+    for g in res:
+        a, w = 0.1, np.full(1600, np.nan)
+        for t in range(200, 1600): w[t] = 20 if a <= 0 else np.quantile(s[t - 200:t], 1 - min(a, 1)); a += g * (0.1 - (s[t] > w[t]))
+        res[g].append((np.mean(s[800:1000] <= w[800:1000]), np.std(w[1100:])))
+for g, v in res.items(): print(f"gamma {g:<5}: coverage after the change {np.mean(v, axis=0)[0]:.0%}, fluctuation of the width {np.mean(v, axis=0)[1]:.2f}")
+```
+
+```output
+gamma 0    : coverage after the change 78%, fluctuation of the width 0.12
+gamma 0.005: coverage after the change 85%, fluctuation of the width 0.22
+gamma 0.02 : coverage after the change 89%, fluctuation of the width 0.39
+gamma 0.1  : coverage after the change 89%, fluctuation of the width 4.19
+```
+
+A fast control recovers quickly and makes the width restless in quiet times. Infinite widths were replaced by 20 in this
+calculation.
+</details>
+
+## References
+
+1. A. N. Angelopoulos and S. Bates, "A gentle introduction to conformal prediction and distribution-free uncertainty
+   quantification" (2021), [arXiv:2107.07511](https://arxiv.org/abs/2107.07511). The best start, with code. Free.
+2. I. Gibbs and E. Candès, "Adaptive conformal inference under distribution shift", *Advances in Neural Information
+   Processing Systems* 34 (2021), [arXiv:2106.00170](https://arxiv.org/abs/2106.00170). The rule (3) and its guarantee. Free.
+3. C. Xu and Y. Xie, "Conformal prediction interval for dynamic time-series", *International Conference on Machine Learning*
+   (2021), [arXiv:2010.09107](https://arxiv.org/abs/2010.09107). The method EnbPI, which uses ensembles and a sliding window.
+   Free.

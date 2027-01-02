@@ -1,0 +1,335 @@
+---
+course: time-series-forecasting
+chapter: 19-dynamic-regression
+title: "Regression With Time Series Errors"
+order: 19
+---
+
+## Causes besides the past
+
+The sales of ice cream depend on the weather, those of a supermarket on its promotions, and the demand for electricity on
+holidays. An ARIMA model sees none of this. It knows only the series itself. A regression uses such inputs, but it assumes
+independent errors, which time series rarely have. The **regression with ARIMA errors** combines both,
+
+$$
+y_t = \beta_0 + \beta_1x_{1t} + \dots + \beta_kx_{kt} + n_t , \tag{1}
+$$
+
+where the $x_{jt}$ are the external inputs and $n_t$ is not white noise but follows an ARIMA model. The coefficients keep
+their usual meaning. $\beta_1$ is the change of $y$ when $x_1$ rises by one and the other inputs stay the same.
+
+## Why the errors matter
+
+If the errors are correlated and the regression ignores it, three things go wrong. The estimates are still unbiased, but not
+as precise as possible. The standard errors are too small, so that irrelevant inputs appear significant. And the forecast
+gives away the information in the last residuals.
+
+```python
+import warnings
+import numpy as np
+import statsmodels.api as sm
+from statsmodels.tsa.arima.model import ARIMA
+
+warnings.simplefilter("ignore"); rng = np.random.default_rng(0)
+
+def ar1(n, phi, sigma=1.0):
+    e = rng.normal(0, sigma, n + 50); y = np.zeros(n + 50)
+    for t in range(1, n + 50): y[t] = phi * y[t - 1] + e[t]
+    return y[50:]
+
+ols = arma = 0
+for _ in range(200):                                            # input and series have nothing to do with each other
+    x, y = ar1(100, 0.8), ar1(100, 0.8)
+    ols += sm.OLS(y, sm.add_constant(x)).fit().pvalues[1] < 0.05
+    arma += ARIMA(y, exog=x, order=(1, 0, 0)).fit().pvalues[1] < 0.05
+print(f"irrelevant input declared significant at 5%: ordinary regression {ols / 200:.0%}, with AR(1) errors {arma / 200:.0%}")
+```
+
+```output
+irrelevant input declared significant at 5%: ordinary regression 36%, with AR(1) errors 4%
+```
+
+Ordinary regression finds a relation in far more than 5% of the cases, although none exists. With an AR model for the errors
+the rate is close to what it should be. For series with a unit root the effect is even stronger (Chapter 26).
+
+## A daily series with known causes
+
+As an example we construct three years of daily sales with a weekly pattern, promotions, and a peak before Easter. The true
+effects are known, so that the estimates can be judged.
+
+```python
+import pandas as pd
+from dateutil.easter import easter
+
+day = pd.date_range("2023-01-01", "2025-12-31"); n = len(day)
+promo = np.zeros(n)
+for s in rng.choice(np.arange(20, n - 20), 24, replace=False): promo[s:s + 5] = 1
+before_easter = np.zeros(n)
+for year in (2023, 2024, 2025):
+    e = pd.Timestamp(easter(year)); before_easter[(day >= e - pd.Timedelta(days=7)) & (day < e)] = 1
+week = np.array([0, -2, -1, 1, 8, 12, -18])[day.dayofweek]
+sales = 100 + week + 20 * promo + 15 * before_easter + ar1(n, 0.7, 4.0)
+weekday = pd.get_dummies(day.dayofweek, drop_first=True).to_numpy(float)
+X = np.column_stack([promo, before_easter, weekday])
+m = ARIMA(sales, exog=X, order=(1, 0, 0)).fit()
+for i, name, true in ((1, "promotion", 20), (2, "week before Easter", 15), (9, "AR coefficient", 0.7)):
+    print(f"{name:<19} estimate {m.params[i]:6.2f} with standard error {m.bse[i]:.2f}   (true {true})")
+```
+
+```output
+promotion           estimate  20.15 with standard error 0.62   (true 20)
+week before Easter  estimate  15.24 with standard error 1.45   (true 15)
+AR coefficient      estimate   0.68 with standard error 0.02   (true 0.7)
+```
+
+![Daily sales with promotions, the week before Easter, and the forecast with and without these inputs](/figures/time-series-forecasting/dynamic-regression.png)
+*Figure 1. Sales in spring with a forecast for four weeks. The model with the inputs foresees the promotion and the week before Easter, and the seasonal model without them does not. (Simulated data.)*
+
+Holidays like Easter move through the calendar, and no seasonal model can find them. A variable that marks the days is the
+only way. For public holidays one usually needs several, since the day itself, the day before and the days between a holiday
+and the weekend have different effects.
+
+## Future values of the inputs
+
+To forecast $y$, the inputs must be known for the future. Three kinds are to be distinguished.
+
+1. *Known exactly.* Weekdays, holidays, planned promotions and planned prices can be used without reservation.
+2. *Predictable.* For the weather there are forecasts. Their error adds to that of the model, and a backtest must use the
+   archived forecasts.
+3. *Unknown.* The sales of a competitor or the exchange rate would have to be predicted themselves. Such inputs improve the
+   explanation of the past and often nothing in the forecast.
+
+A lagged input avoids the problem. If the orders of today determine the deliveries in three weeks, the orders are known for a
+horizon of up to three weeks.
+
+```python
+temperature = 10 + ar1(900, 0.8, 2.0); demand = 50 - 2 * temperature + ar1(900, 0.6, 2.0)
+error = {"perfect weather forecast": [], "weather forecast with an error of 2 degrees": [], "no weather": []}
+for end in range(600, 890, 10):
+    m = ARIMA(demand[:end], exog=temperature[:end], order=(1, 0, 0)).fit(); future = temperature[end:end + 7]
+    error["perfect weather forecast"].append(demand[end:end + 7] - m.forecast(7, exog=future))
+    error["weather forecast with an error of 2 degrees"].append(demand[end:end + 7] - m.forecast(7, exog=future + rng.normal(0, 2, 7)))
+    error["no weather"].append(demand[end:end + 7] - ARIMA(demand[:end], order=(1, 0, 0)).fit().forecast(7))
+for k, e in error.items(): print(f"{k:<44} mean absolute error {np.abs(e).mean():.2f}")
+```
+
+```output
+perfect weather forecast                     mean absolute error 1.87
+weather forecast with an error of 2 degrees  mean absolute error 3.49
+no weather                                   mean absolute error 4.64
+```
+
+Even an imprecise weather forecast is useful here. The evaluation with the true temperatures would, however, promise a
+quality that is never reached in use.
+
+## Smooth seasons with Fourier terms
+
+A yearly pattern of daily data would need 364 constants. A smooth curve is described by a few pairs of sines and cosines,
+
+$$
+s_t = \sum_{k=1}^{K}\Bigl(a_k\sin\frac{2\pi kt}{m} + b_k\cos\frac{2\pi kt}{m}\Bigr) . \tag{2}
+$$
+
+The term with $k = 1$ is one wave per period, and larger $k$ add details. These columns are ordinary inputs of the
+regression. The period $m$ need not be an integer, for example 365.25 days, and several seasons are added side by side. The
+number $K$ is chosen by the AICc or by a backtest.
+
+```python
+from pathlib import Path
+
+power = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv", index_col="ds", parse_dates=True)["y"].to_numpy() / 1000
+t = np.arange(len(power))
+def fourier(t, period, K):
+    a = 2 * np.pi * np.outer(t, np.arange(1, K + 1)) / period
+    return np.hstack([np.sin(a), np.cos(a)])
+
+train = t < 24 * 7 * 10; test = (t >= 24 * 7 * 10) & (t < 24 * 7 * 12)
+print("pairs per day, per week   columns   error in GW on the next two weeks")
+for Kd, Kw in ((1, 0), (4, 0), (4, 3), (10, 0), (10, 10), (10, 40)):
+    F = np.hstack([np.ones((len(t), 1)), fourier(t, 24, Kd)] + ([fourier(t, 168, Kw)[:, [i for i in range(2 * Kw) if (i % Kw + 1) % 7]]] if Kw else []))
+    b = np.linalg.lstsq(F[train], power[train], rcond=None)[0]
+    print(f"{Kd:>8} {Kw:>12} {F.shape[1]:>14} {np.abs(power[test] - F[test] @ b).mean():>12.3f}")
+```
+
+```output
+pairs per day, per week   columns   error in GW on the next two weeks
+       1            0              3        1.104
+       4            0              9        1.047
+       4            3             15        0.922
+      10            0             21        1.038
+      10           10             39        0.874
+      10           40             91        0.857
+```
+
+The weekly terms matter because of the weekend. Waves of the week whose number is a multiple of 7 are left out, since they
+are identical with waves of the day.
+
+Regression with Fourier terms and ARMA errors is called **harmonic regression**. The pattern is the same in every year. If it
+changes, the terms can be fitted to the recent years only.
+
+## Effects with a delay
+
+Advertising works for some days after it has appeared. Such effects are modelled by lagged copies of the input,
+$\beta_0x_t + \beta_1x_{t-1} + \dots + \beta_rx_{t-r}$. The sum of the coefficients is the total effect.
+
+```python
+ads = (rng.random(700) < 0.15).astype(float); effect = [10, 6, 3, 1]
+y = 50 + np.convolve(ads, effect)[:700] + ar1(700, 0.5, 2.0)
+L = np.column_stack([np.r_[np.zeros(k), ads[:700 - k]] for k in range(6)])
+m = ARIMA(y[6:], exog=L[6:], order=(1, 0, 0)).fit()
+print("estimated effect after 0 to 5 days:", m.params[1:7].round(1), "  total", m.params[1:7].sum().round(1), "(true 20)")
+```
+
+```output
+estimated effect after 0 to 5 days: [10.2  5.6  2.7  1.   0.4  0.3]   total 20.1 (true 20)
+```
+
+**Example 1.** A chain of bakeries estimates the effect of a promotion of five days for croissants as +35% per day, from a
+regression with weekday, temperature and holidays. An analyst adds the five days after each promotion as a further variable
+and finds −12%. Customers had filled their freezers. The net effect of the promotion is only about two thirds of what the
+first regression had suggested.
+
+## Summary
+
+A regression with ARIMA errors combines external inputs with the memory of the series. If the autocorrelation of the errors
+is ignored, the significance of the inputs is exaggerated and information for the forecast is lost.
+
+Inputs must be known or predicted for the future, and the backtest must use what was known. Holidays need their own
+variables. Fourier terms describe smooth seasons of any length with few columns, and lagged inputs describe effects with a
+delay.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import statsmodels.api as sm
+import warnings
+from statsmodels.datasets import macrodata
+from statsmodels.tsa.arima.model import ARIMA
+
+warnings.simplefilter("ignore")
+d = macrodata.load_pandas().data
+growth = 100 * np.diff(np.log(d["realcons"])); income = 100 * np.diff(np.log(d["realdpi"])); change = np.diff(d["unemp"])
+X = np.column_stack([income, change])
+plain = sm.OLS(growth, sm.add_constant(X)).fit(); arma = ARIMA(growth, exog=X, order=(1, 0, 1)).fit()
+print("ordinary regression: ", plain.params.round(2), " standard errors", plain.bse.round(3))
+print("with ARMA(1,1) errors:", arma.params[:3].round(2), " standard errors", arma.bse[:3].round(3))
+print("Durbin-Watson statistic of the first:", sm.stats.stattools.durbin_watson(plain.resid).round(2))
+```
+
+```output
+ordinary regression:  [ 0.65  0.25 -0.84]  standard errors [0.056 0.046 0.12 ]
+with ARMA(1,1) errors: [ 0.61  0.29 -0.82]  standard errors [0.053 0.044 0.089]
+Durbin-Watson statistic of the first: 2.12
+```
+
+Interpret the coefficients of the growth of income and of the change of the unemployment rate. The Durbin–Watson statistic is
+near 2 if neighbouring residuals are uncorrelated. Was the second model necessary here? Could this model be used for a
+forecast of the next quarter?
+
+## Exercise
+
+### 1. Inputs of a forecast
+
+Which of these inputs can be used for a forecast of the sales two weeks ahead: the weekday, the price of the product, the
+temperature, the sales of the day before, a school holiday, the number of visitors?
+
+<details>
+<summary>Solution</summary>
+
+The weekday, the school holiday and the planned price are known. For the temperature only a weak forecast exists two weeks
+ahead, and the average of the season is a good substitute. The sales of the day before and the number of visitors are unknown
+at the time of the forecast. They can be used with a lag of at least 14 days.
+</details>
+
+### 2. Number of columns
+
+How many columns do Fourier terms with $K = 3$ for the week and $K = 5$ for the year need for daily data? Why is $K = 3$ the
+maximum for the week?
+
+<details>
+<summary>Solution</summary>
+
+$2 \cdot 3 + 2 \cdot 5 = 16$. With 7 values per week there are only 6 free deviations from the mean, which three pairs
+describe completely.
+</details>
+
+### 3. Cochrane–Orcutt by hand
+
+For AR(1) errors one can estimate $\beta$ by regressing $y_t - \phi y_{t-1}$ on $x_t - \phi x_{t-1}$ and $\phi$ from the
+residuals, in turn. Implement this.
+
+```
+phi = 0.0
+for _ in range(20):
+    b = slope of (y[1:] - phi * y[:-1]) on (x[1:] - phi * x[:-1])
+    r = y - b * x - ...
+    phi = ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from statsmodels.tsa.arima.model import ARIMA
+
+rng = np.random.default_rng(4); n = 400; e = rng.normal(size=n); u = np.zeros(n); x = rng.normal(size=n).cumsum() * 0.2
+for t in range(1, n): u[t] = 0.8 * u[t - 1] + e[t]
+y = 3 + 1.5 * x + u; phi = 0.0
+for _ in range(20):
+    b, a = np.polyfit(x[1:] - phi * x[:-1], y[1:] - phi * y[:-1], 1)
+    r = y - b * x - a / (1 - phi); phi = (r[1:] @ r[:-1]) / (r[:-1] @ r[:-1])
+m = ARIMA(y, exog=x, order=(1, 0, 0)).fit()
+print(f"by hand: slope {b:.3f}, phi {phi:.3f};  library: slope {m.params[1]:.3f}, phi {m.params[2]:.3f};  true 1.5, 0.8")
+```
+
+```output
+by hand: slope 1.769, phi 0.812;  library: slope 1.756, phi 0.809;  true 1.5, 0.8
+```
+
+</details>
+
+### 4. Choosing K
+
+Simulate three years of daily data with a yearly pattern that has a sharp peak of two weeks in December. Choose $K$ by the
+error on the third year, and compare with $K = 3$ plus a variable for the two weeks.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); t = np.arange(1095); doy = t % 365
+peak = ((doy >= 345) & (doy < 359)).astype(float); y = 10 * np.cos(2 * np.pi * doy / 365) + 30 * peak + rng.normal(0, 4, 1095); a = t < 730
+def design(K, extra):
+    w = 2 * np.pi * np.outer(t, np.arange(1, K + 1)) / 365
+    return np.column_stack([np.ones(1095), np.sin(w), np.cos(w)] + ([peak] if extra else []))
+for K, extra in ((3, False), (10, False), (30, False), (80, False), (3, True)):
+    X = design(K, extra); b = np.linalg.lstsq(X[a], y[a], rcond=None)[0]
+    print(f"K = {K:>2}, variable for the peak {extra!s:<5}: {X.shape[1]:>3} columns, RMSE {np.sqrt(np.mean((y[~a] - X[~a] @ b)**2)):.2f}")
+```
+
+```output
+K =  3, variable for the peak False:   7 columns, RMSE 6.26
+K = 10, variable for the peak False:  21 columns, RMSE 4.83
+K = 30, variable for the peak False:  61 columns, RMSE 4.32
+K = 80, variable for the peak False: 161 columns, RMSE 4.33
+K =  3, variable for the peak True :   8 columns, RMSE 3.86
+```
+
+Waves describe a sudden peak badly. One variable that names the cause does better than many of them.
+</details>
+
+## References
+
+1. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*,
+   [Chapter 10, Dynamic regression models](https://otexts.com/fpp3/dynamic.html) and
+   [Section 10.5, Dynamic harmonic regression](https://otexts.com/fpp3/dhr.html). Free online.
+2. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*,
+   [Section 7.4, Some useful predictors](https://otexts.com/fpp3/useful-predictors.html). Variables for holidays, trading
+   days and events. Free online.
+3. S. J. Taylor and B. Letham, "Forecasting at scale", *The American Statistician* 72 (2018), 37–45,
+   [doi:10.1080/00031305.2017.1380080](https://doi.org/10.1080/00031305.2017.1380080). Prophet, a regression with a trend,
+   Fourier terms and holidays.

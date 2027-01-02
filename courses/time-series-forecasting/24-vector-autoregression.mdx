@@ -1,0 +1,337 @@
+---
+course: time-series-forecasting
+chapter: 24-vector-autoregression
+title: "Vector Autoregression"
+order: 24
+---
+
+## Series that influence each other
+
+If unemployment rises, people spend less, companies produce less, and unemployment rises further. In a regression with
+external inputs one variable is explained and the others are given. Here each variable is at the same time a cause and an
+effect. A model for such a group must predict all variables together.
+
+The **vector autoregression** extends the autoregressive model to several series. Each variable is explained by the past
+values of all of them, its own included. Christopher Sims introduced it into economics in 1980 [1].
+
+## The model
+
+Let $y_t$ be the vector of the $k$ variables at the time $t$. The model VAR($p$) is
+
+$$
+y_t = c + A_1y_{t-1} + A_2y_{t-2} + \dots + A_py_{t-p} + e_t , \tag{1}
+$$
+
+where $c$ is a vector of constants, each $A_i$ is a $k \times k$ matrix, and $e_t$ is a vector of errors with the covariance
+matrix $\Sigma$. The entry of $A_1$ in the row $i$ and the column $j$ is the effect of the variable $j$ on the variable $i$
+one step later.
+
+The errors of the same time may be correlated with each other, since the same event can move several variables. They must be
+uncorrelated in time.
+
+We use four quarterly series of the United States: the growth of the gross domestic product, the change of the unemployment
+rate, the inflation, and the change of the interest rate on short government bonds. Differences were taken where the levels
+are not stationary.
+
+```python
+import numpy as np
+import pandas as pd
+from statsmodels.datasets import macrodata
+
+d = macrodata.load_pandas().data
+Y = pd.DataFrame({"growth": 400 * np.log(d["realgdp"]).diff(), "unemployment": d["unemp"].diff(),
+                  "inflation": 400 * np.log(d["cpi"]).diff(), "interest": d["tbilrate"].diff()}).dropna().reset_index(drop=True)
+print(Y.describe().loc[["mean", "std"]].round(2).to_string()); print("quarters:", len(Y))
+```
+
+```output
+      growth  unemployment  inflation  interest
+mean    3.10          0.02       3.98     -0.01
+std     3.52          0.34       3.25      0.87
+quarters: 202
+```
+
+## Estimation
+
+All equations have the same inputs. In this case the least squares estimate for each equation separately is also the best
+joint estimate. The whole model is fitted by a single regression with several targets.
+
+```python
+from statsmodels.tsa.api import VAR
+
+def fit_var(Y, p):
+    Y = np.asarray(Y); n = len(Y)
+    X = np.column_stack([np.ones(n - p)] + [Y[p - i:n - i] for i in range(1, p + 1)])
+    B = np.linalg.lstsq(X, Y[p:], rcond=None)[0]; E = Y[p:] - X @ B
+    return B, E, E.T @ E / (n - p - X.shape[1])
+
+B, E, Sigma = fit_var(Y, 1); lib = VAR(Y).fit(1)
+print("largest difference from statsmodels:", np.abs(B - lib.params.to_numpy()).max().round(10))
+print("effects of the last quarter (row: influence of, column: on)"); print(pd.DataFrame(B[1:], Y.columns, Y.columns).round(2).to_string())
+```
+
+```output
+largest difference from statsmodels: 0.0
+effects of the last quarter (row: influence of, column: on)
+              growth  unemployment  inflation  interest
+growth          0.08         -0.02      -0.04      0.01
+unemployment   -2.52          0.48      -0.02     -0.38
+inflation      -0.19          0.01       0.62     -0.01
+interest        0.63         -0.03       0.35     -0.02
+```
+
+The column "unemployment" can be read as follows. An additional percentage point of growth in the last quarter lowers the
+unemployment rate by a few hundredths, and a past rise of the unemployment continues to some extent. Single coefficients are
+hard to interpret, since the variables are related to each other. The model should be judged as a whole.
+
+## The number of parameters
+
+A VAR($p$) with $k$ variables has $k(kp + 1)$ coefficients. For $k = 4$ and $p = 4$ these are 68, and for $k = 10$ and
+$p = 4$ already 410, with perhaps 200 observations of each variable. A VAR is therefore limited to few variables and lags,
+unless the coefficients are shrunk. In Bayesian versions they are pulled towards simple values, for example towards a random
+walk for each variable. Ridge regression and the lasso serve the same purpose.
+
+The number of lags is chosen by an information criterion. The BIC punishes parameters more strongly and prefers short models.
+
+```python
+from statsmodels.stats.diagnostic import acorr_ljungbox
+
+order = VAR(Y).select_order(6)
+print("lags:", list(range(7))); print("AIC ", np.round(order.ics["aic"], 2)); print("BIC ", np.round(order.ics["bic"], 2))
+for p in (1, 2, 3):
+    r = VAR(Y).fit(p); print(f"{p} lags, {r.params.size} coefficients: smallest Ljung-Box p-value of the four residual series {min(acorr_ljungbox(r.resid[c], lags=[8])['lb_pvalue'].iloc[0] for c in Y):.3f}")
+```
+
+```output
+lags: [0, 1, 2, 3, 4, 5, 6]
+AIC  [1.6  0.39 0.19 0.09 0.18 0.12 0.19]
+BIC  [1.67 0.72 0.79 0.96 1.31 1.52 1.86]
+1 lags, 20 coefficients: smallest Ljung-Box p-value of the four residual series 0.000
+2 lags, 36 coefficients: smallest Ljung-Box p-value of the four residual series 0.001
+3 lags, 52 coefficients: smallest Ljung-Box p-value of the four residual series 0.046
+```
+
+The two criteria disagree. The AIC prefers three lags and the BIC one. With one lag the residuals still contain
+autocorrelation, and with three almost none.
+
+## Stability and forecasts
+
+As for a single series, the model is stationary if shocks fade. For $p = 1$ all eigenvalues of $A_1$ must have an absolute
+value below 1, since the influence of a shock after $h$ steps is $A_1^h$. For larger $p$ the matrices are combined into one
+large matrix, and the same condition applies to it.
+
+Forecasts are computed recursively, all variables together.
+
+```python
+def forecast(Y, B, p, h):
+    past = list(np.asarray(Y)[-p:])
+    for _ in range(h): past.append(B[0] + np.concatenate(past[:-p - 1:-1]) @ B[1:])
+    return np.array(past[p:])
+
+print("absolute eigenvalues:", np.sort(np.abs(np.linalg.eigvals(B[1:].T)))[::-1].round(2))
+errors = {"mean": [], "AR for each series": [], "VAR(1)": [], "VAR(4)": []}
+for end in range(100, len(Y) - 3, 2):
+    a, b = Y.to_numpy()[:end], Y.to_numpy()[end:end + 4]
+    errors["mean"].append(b - a.mean(axis=0))
+    errors["AR for each series"].append(b - np.column_stack([forecast(a[:, [j]], fit_var(a[:, [j]], 2)[0], 2, 4)[:, 0] for j in range(4)]))
+    for p in (1, 4): errors[f"VAR({p})"].append(b - forecast(a, fit_var(a, p)[0], p, 4))
+for h in (0, 3):
+    print(f"RMSE, {h + 1} quarter(s) ahead"); print(pd.DataFrame({k: np.sqrt(np.mean(np.square(e), axis=0))[h] for k, e in errors.items()}, index=Y.columns).T.round(2).to_string())
+```
+
+```output
+absolute eigenvalues: [0.62 0.62 0.06 0.06]
+RMSE, 1 quarter(s) ahead
+                    growth  unemployment  inflation  interest
+mean                  2.40          0.26       2.72      0.57
+AR for each series    2.13          0.19       2.33      0.62
+VAR(1)                2.32          0.19       2.41      0.55
+VAR(4)                2.44          0.21       2.37      0.65
+RMSE, 4 quarter(s) ahead
+                    growth  unemployment  inflation  interest
+mean                  2.56          0.27       2.75      0.48
+AR for each series    2.53          0.26       2.66      0.48
+VAR(1)                2.61          0.27       2.72      0.48
+VAR(4)                2.81          0.29       2.67      0.52
+```
+
+The joint model brings no advantage here. Only the interest rate one quarter ahead is predicted better by the VAR(1) than by
+its own past, and the large model with four lags is mostly worse than the separate autoregressions. For a whole year ahead
+none of the models is much better than the mean. Additional variables help only if they contain information about the future
+that the series itself does not have, and if the data suffice to estimate the relation.
+
+## Impulse responses
+
+The coefficients say little, and the reaction of the whole system to a shock says more. An **impulse response** shows how all
+variables develop if one of them is shifted by one unit at the time 0 and nothing else happens. For a VAR(1) the response
+after $h$ steps is the matrix power $A_1^h$.
+
+There is a difficulty. The errors of the variables are correlated, and a shock to one alone does not occur in the data. A
+common solution orders the variables. A shock to the first one may influence all others in the same quarter, a shock to the
+second one all but the first, and so on. Mathematically this is the Cholesky decomposition of $\Sigma$ (Math & Optimization,
+Chapter 15). The result depends on the order, which must be justified by knowledge about the subject.
+
+![Responses of growth, unemployment, inflation and interest rate to a shock in growth](/figures/time-series-forecasting/impulse-responses.png)
+*Figure 1. Responses to a shock in growth of one standard deviation, with 95% bands. Unemployment falls at once and for some quarters, and the interest rate rises.*
+
+```python
+L = np.linalg.cholesky(Sigma); A = B[1:].T; response = [L[:, 0]]
+for _ in range(8): response.append(A @ response[-1])
+print("response to a shock in growth, after 0, 1, 2, 4, 8 quarters"); print(pd.DataFrame(response, columns=Y.columns).iloc[[0, 1, 2, 4, 8]].round(2).to_string())
+print("correlation of the errors of growth and unemployment:", (Sigma[0, 1] / np.sqrt(Sigma[0, 0] * Sigma[1, 1])).round(2))
+```
+
+```output
+response to a shock in growth, after 0, 1, 2, 4, 8 quarters
+   growth  unemployment  inflation  interest
+0    3.20         -0.15       0.09      0.22
+1    0.76         -0.14       0.03      0.08
+2    0.46         -0.09       0.02      0.06
+4    0.17         -0.03       0.01      0.02
+8    0.02         -0.00       0.00      0.00
+correlation of the errors of growth and unemployment: -0.62
+```
+
+The related **decomposition of the variance** shows which share of the forecast error of each variable comes from the shocks
+of each of the others.
+
+**Example 1.** A brewery models the sales of beer and of its own advertising with a VAR. The advertising reacts to the sales,
+as the marketing department spends more in weak months. A simple regression therefore finds a negative effect of advertising.
+In the VAR the response of the sales to an advertising shock is positive for four weeks and then fades, and the response of
+the advertising to a sales shock is negative. The two directions are separated by the delay.
+
+## When to use it
+
+A VAR is useful for the analysis of a small system, for scenarios and for impulse responses. For the forecast of one single
+target, a regression with lags of the other variables or boosting is often simpler. If the levels of the series are not
+stationary but move together, the differences discard information, and the model of Chapter 26 should be used.
+
+## Summary
+
+A vector autoregression explains each of several series by the past of all of them. It is estimated by least squares for each
+equation. The number of coefficients grows with the square of the number of variables, so that the model must remain small or
+be regularized.
+
+Forecasts are made jointly and recursively. Impulse responses describe the reaction of the system to a shock and require an
+assumption about the order of effects within a period. An advantage over separate models appears only if the other series
+contain information of their own about the future.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from statsmodels.tsa.api import VAR
+
+rng = np.random.default_rng(0); n = 400; y = np.zeros((n, 2))      # the first series leads the second by one step
+for t in range(1, n): y[t] = [0.5 * y[t - 1, 0], 0.8 * y[t - 1, 0] + 0.3 * y[t - 1, 1]] + rng.normal(size=2)
+r = VAR(y[:300]).fit(1)
+print("estimated matrix (row: equation)"); print(r.params[1:].T.round(2))
+e_var = e_ar = 0
+for t in range(300, n):
+    e_var += (y[t, 1] - r.forecast(y[t - 1:t], 1)[0, 1])**2
+    e_ar += (y[t, 1] - np.polyval(np.polyfit(y[:299, 1], y[1:300, 1], 1), y[t - 1, 1]))**2
+print(f"RMSE for the second series: VAR {np.sqrt(e_var / 100):.2f}, own past only {np.sqrt(e_ar / 100):.2f}")
+```
+
+```output
+estimated matrix (row: equation)
+[[ 0.54 -0.03]
+ [ 0.81  0.31]]
+RMSE for the second series: VAR 1.02, own past only 1.45
+```
+
+Set the coefficient 0.8 to 0. What happens to the two errors? Then add three irrelevant series to the VAR.
+
+## Exercise
+
+### 1. Counting
+
+How many coefficients has a VAR(2) with 6 variables? How many observations per coefficient of one equation are available with
+120 months?
+
+<details>
+<summary>Solution</summary>
+
+$6 \cdot (6 \cdot 2 + 1) = 78$, and 13 for each equation. With 118 usable rows there are about 9 observations per
+coefficient.
+</details>
+
+### 2. One step by hand
+
+$A_1 = \begin{pmatrix}0.5 & 0.2\\ 0 & 0.4\end{pmatrix}$, $c = (1, 0)$ and $y_T = (2, 5)$. Compute the forecasts for two
+steps. Does the first variable influence the second?
+
+<details>
+<summary>Solution</summary>
+
+$y_{T+1} = (1 + 1 + 1,\ 2) = (3, 2)$ and $y_{T+2} = (1 + 1.5 + 0.4,\ 0.8) = (2.9, 0.8)$. The entry in the second row and
+first column is 0, so that the first variable has no influence on the second.
+</details>
+
+### 3. The long-term mean
+
+Derive the mean of a stationary VAR(1) and compute it for the matrix of the last exercise. Check it by iteration.
+
+```
+mu = np.linalg.solve(np.eye(2) - A, c)
+```
+
+<details>
+<summary>Solution</summary>
+
+Taking expectations in (1) gives $\mu = c + A\mu$ and thus $\mu = (I - A)^{-1}c$.
+
+```python
+import numpy as np
+
+A = np.array([[0.5, 0.2], [0.0, 0.4]]); c = np.array([1.0, 0.0]); y = np.array([2.0, 5.0])
+for _ in range(50): y = c + A @ y
+print(np.linalg.solve(np.eye(2) - A, c), y.round(6))
+```
+
+```output
+[2. 0.] [2. 0.]
+```
+
+</details>
+
+### 4. Too many variables
+
+Simulate one AR(1) series with $\phi = 0.6$ and $k - 1$ irrelevant white noise series, with 80 observations. How does the
+one-step error for the first series in a VAR(2) grow with $k = 1, 3, 6, 12$?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+for k in (1, 3, 6, 12):
+    e = []
+    for _ in range(1000):
+        Y = rng.normal(size=(131, k)); u = Y[:, 0].copy()
+        for t in range(1, 131): Y[t, 0] = 0.6 * Y[t - 1, 0] + u[t]
+        Y = Y[50:]; X = np.column_stack([np.ones(79), Y[1:-1], Y[:-2]])
+        b = np.linalg.lstsq(X[:-1], Y[2:-1, 0], rcond=None)[0]; e.append(Y[-1, 0] - X[-1] @ b)
+    print(f"{k:>2} variables, {2 * k + 1:>2} coefficients per equation: RMSE {np.sqrt(np.mean(np.square(e))):.3f}")
+```
+
+```output
+ 1 variables,  3 coefficients per equation: RMSE 0.990
+ 3 variables,  7 coefficients per equation: RMSE 1.045
+ 6 variables, 13 coefficients per equation: RMSE 1.112
+12 variables, 25 coefficients per equation: RMSE 1.188
+```
+
+With 25 coefficients for 78 rows a good part of the predictive power is lost in noise.
+</details>
+
+## References
+
+1. C. A. Sims, "Macroeconomics and reality", *Econometrica* 48 (1980), 1–48,
+   [doi:10.2307/1912017](https://doi.org/10.2307/1912017). The paper that introduced the method into economics.
+2. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*,
+   [Section 12.3, Vector autoregressions](https://otexts.com/fpp3/VAR.html). Free online.
+3. statsmodels, [Vector autoregressions](https://www.statsmodels.org/stable/vector_ar.html). Estimation, impulse responses
+   and tests in Python. Free.

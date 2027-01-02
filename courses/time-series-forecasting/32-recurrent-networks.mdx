@@ -1,0 +1,333 @@
+---
+course: time-series-forecasting
+chapter: 32-recurrent-networks
+title: "Recurrent Networks and DeepAR"
+order: 32
+---
+
+## A network with a memory
+
+Boosting needs a table whose features summarize the past. The forecaster decides which lags and windows are useful. A
+**recurrent neural network** reads the series step by step instead, and it keeps a summary of what it has read, the **hidden
+state**. What the state should contain is learned from the data.
+
+The idea is close to the Kalman filter of Chapter 14. There, too, a state is updated with each observation and then used for
+the forecast. In the network the update rule is not given by a model. It has hundreds or thousands of adjustable weights.
+This chapter uses such networks as a tool. Their inner workings are treated in the course Sequences & Transformers.
+
+## The recurrent cell
+
+In its simplest form the state $h_t$ is computed from the previous state and the new input $x_t$,
+
+$$
+h_t = \tanh(W h_{t-1} + U x_t + b) , \tag{1}
+$$
+
+with the matrices $W$ and $U$ and the vector $b$ as weights. The same weights are used at every step, so that the network can
+read series of any length. The forecast is a function of $h_t$.
+
+Plain cells of this form forget quickly, because the influence of an early input is multiplied by $W$ again and again. The
+cells **LSTM** and **GRU** contain gates, which are numbers between 0 and 1 that decide how much of the old state is kept and
+how much of the new input is added. If a gate stays near 1, information survives for many steps. In the one-dimensional case
+this resembles exponential smoothing with a parameter $\alpha$ that changes with the situation.
+
+```python
+import numpy as np
+import torch
+from torch import nn
+
+torch.manual_seed(0); torch.set_num_threads(2)
+cell = nn.GRU(input_size=3, hidden_size=8, batch_first=True)
+x = torch.randn(5, 20, 3)                                         # 5 series, 20 steps, 3 inputs per step
+states, last = cell(x)
+print("states:", tuple(states.shape), "  last state:", tuple(last.shape), "  weights:", sum(p.numel() for p in cell.parameters()))
+_, a = cell(x[:, :12]); _, b = cell(x[:, 12:], a); print("reading in two parts gives the same state:", torch.allclose(b, last, atol=1e-6))
+```
+
+```output
+states: (5, 20, 8)   last state: (1, 5, 8)   weights: 312
+reading in two parts gives the same state: True
+```
+
+The last line is useful in practice. After new data have arrived, the network continues from the stored state and does not
+have to read the whole past again.
+
+## Predicting a distribution
+
+**DeepAR**, published by researchers at Amazon, combines a recurrent network with three ideas that we already know [1]. It is
+a global model for many series. Each series is scaled by its own level. And its output is not a number but the parameters of
+a distribution.
+
+For counts such as sales a **negative binomial distribution** is used. It has the mean $\mu$ and the variance $\mu + a\mu^2$,
+where $a \ge 0$ measures how much more the data vary than a Poisson distribution. At each step the network receives the last
+value, the known inputs of the step and its state, and it computes
+
+$$
+\begin{aligned}
+h_t &= \operatorname{GRU}\Bigl(h_{t-1}, \bigl[\tfrac{y_{t-1}}{\nu}, x_t\bigr]\Bigr),\\
+\mu_t &= \nu\,\operatorname{softplus}(w_\mu^\top h_t),\\
+a_t &= \operatorname{softplus}(w_a^\top h_t)/\sqrt\nu .
+\end{aligned} \tag{2}
+$$
+
+Here $\nu$ is the level of the series, and $\operatorname{softplus}(z) = \ln(1 + e^z)$ makes the values positive. The loss is
+the negative logarithm of the likelihood, summed over all steps and series,
+
+$$
+-\sum_i\sum_t\ln p\bigl(y_{i,t} \mid \mu_{i,t}, a_{i,t}\bigr) . \tag{3}
+$$
+
+## The data
+
+We use the simulated products of Chapter 22 again, with 200 products, 117 weeks, and promotions whose effect depends on the
+category. The results can then be compared with those of boosting.
+
+```python
+rng = np.random.default_rng(0); N, T = 200, 117
+level = np.exp(rng.normal(3, 1, N)); category = rng.integers(0, 4, N); uplift = np.array([0.2, 0.5, 0.8, 1.2])[category]
+phase, size = rng.choice([0, 26], N), rng.uniform(0, 0.4, N); t = np.arange(T)
+promo = rng.random((N, T)) < 0.1; drift = rng.normal(0, 0.04, (N, T)).cumsum(axis=1)
+rate = level[:, None] * np.exp(size[:, None] * np.cos(2 * np.pi * (t - phase[:, None]) / 52) + np.log1p(uplift)[:, None] * promo + drift)
+sales = rng.poisson(rate).astype(float)
+
+season = np.stack([np.sin(2 * np.pi * t / 52), np.cos(2 * np.pi * t / 52)], axis=1)
+inputs = np.concatenate([promo[:, :, None], np.tile(season, (N, 1, 1)), np.repeat(np.eye(4)[category][:, None], T, axis=1)], axis=2)
+X, Y = torch.tensor(inputs, dtype=torch.float32), torch.tensor(sales, dtype=torch.float32)
+print("inputs (products, weeks, features):", tuple(X.shape))
+```
+
+```output
+inputs (products, weeks, features): (200, 117, 7)
+```
+
+## The network
+
+```python
+class DeepAR(nn.Module):
+    def __init__(self, features=7, hidden=40):
+        super().__init__()
+        self.rnn = nn.GRU(1 + features + 1, hidden, batch_first=True); self.out = nn.Linear(hidden, 2)
+
+    def forward(self, previous, x, scale, state=None):
+        log_scale = scale.log()[:, None, None].expand(-1, x.shape[1], 1) / 3
+        h, state = self.rnn(torch.cat([previous[..., None] / scale[:, None, None], x, log_scale], dim=2), state)
+        p = nn.functional.softplus(self.out(h))
+        return p[..., 0] * scale[:, None] + 1e-3, p[..., 1] / scale[:, None].sqrt() + 1e-3, state
+
+def negative_binomial(mu, a):
+    return torch.distributions.NegativeBinomial(total_count=1 / a, logits=torch.log(mu * a))
+
+d = negative_binomial(torch.tensor(20.0), torch.tensor(0.1)); z = d.sample((200000,))
+print(f"mean {z.mean():.1f} (20), variance {z.var():.0f} (20 + 0.1 * 400 = 60)")
+```
+
+```output
+mean 20.0 (20), variance 60 (20 + 0.1 * 400 = 60)
+```
+
+Training takes random windows of 52 weeks from random products. The true previous value is used as the input at every step,
+and all steps of a window are predicted in one pass. This is called **teacher forcing**. Only the weeks before the test
+period are used.
+
+```python
+net = DeepAR(); optimizer = torch.optim.Adam(net.parameters(), lr=0.01); steps = 400
+schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps); losses = []
+for step in range(steps):
+    i = torch.randint(0, N, (64,))[:, None]; k = torch.randint(1, 104 - 52, (64,))[:, None] + torch.arange(52)
+    scale = Y[i, k - 1][:, :8].mean(dim=1) + 1
+    mu, a, _ = net(Y[i, k - 1], X[i, k], scale)
+    loss = -negative_binomial(mu, a).log_prob(Y[i, k])[:, 8:].mean()               # the first weeks only warm up the state
+    optimizer.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(net.parameters(), 1.0); optimizer.step(); schedule.step()
+    losses.append(loss.item())
+print("mean loss in the steps 1-20, 101-200, 301-400:", [round(float(np.mean(losses[a:b])), 2) for a, b in ((0, 20), (100, 200), (300, 400))])
+```
+
+```output
+mean loss in the steps 1-20, 101-200, 301-400: [3.65, 3.09, 3.08]
+```
+
+## Forecasting by sampling
+
+For the forecast the network first reads the last 51 weeks. Then it continues alone. At each step a value is drawn from the
+predicted distribution and given to the network as the next input. Repeating this a hundred times gives a hundred possible
+futures, as in Chapter 21. The known promotions of the future weeks are part of the inputs.
+
+```python
+@torch.no_grad()
+def sample(origin, H, n=100):
+    k = torch.arange(origin - 51, origin); scale = Y[:, origin - 8:origin].mean(dim=1) + 1
+    _, _, state = net(Y[:, k - 1], X[:, k], scale)                                # read the past
+    state, scale = state.repeat_interleave(n, dim=1), scale.repeat_interleave(n); previous = Y[:, origin - 1].repeat_interleave(n)[:, None]; path = []
+    for j in range(H):
+        mu, a, state = net(previous, X[:, origin + j:origin + j + 1].repeat_interleave(n, dim=0), scale, state)
+        previous = negative_binomial(mu, a).sample(); path.append(previous)
+    return torch.cat(path, dim=1).reshape(N, n, H).numpy()
+
+error = base = total = 0; inside = []
+for origin in (104, 106, 108, 110, 112):
+    p = sample(origin, 4); y = sales[:, origin:origin + 4]; f = np.median(p, axis=1); lo, hi = np.quantile(p, [0.05, 0.95], axis=1)
+    error += np.abs(y - f)[:, 3].sum(); base += np.abs(y[:, 3] - sales[:, origin - 8:origin].mean(axis=1)).sum(); total += y[:, 3].sum(); inside.append((y >= lo) & (y <= hi))
+inside = np.array(inside); big = level > np.median(level)
+print(f"four weeks ahead: WAPE {100 * error / total:.1f}%, mean of 8 weeks {100 * base / total:.1f}%")
+print(f"coverage of the 90% intervals: {inside.mean():.0%};  small products {inside[:, ~big].mean():.0%}, large products {inside[:, big].mean():.0%};  weeks 1 to 4:", inside.mean(axis=(0, 1)).round(2))
+```
+
+```output
+four weeks ahead: WAPE 17.0%, mean of 8 weeks 22.3%
+coverage of the 90% intervals: 90%;  small products 92%, large products 88%;  weeks 1 to 4: [0.91 0.9  0.91 0.89]
+```
+
+![Forecasts of the network for four products with 90 percent bands](/figures/time-series-forecasting/deepar-forecasts.png)
+*Figure 1. Forecasts for twelve weeks for four products, with the median and the 90% band of 200 sampled paths. The peaks belong to planned promotions, which the network knows. (Simulated data.)*
+
+The error for the fourth week is about the same as that of the boosted model in Chapter 22. The network received no lags, no
+windows and no ratios. It learned from the raw sequence to estimate the level and the effect of the promotions in each
+category. In addition it provides complete distributions, whose coverage is close to the nominal value.
+
+## The choice of the distribution
+
+The output distribution must fit the kind of the data. For counts the negative binomial or the Poisson distribution is
+suitable, for real numbers the normal or the Student distribution, and for shares the beta distribution. A wrong choice
+appears in the calibration. If a normal distribution is used for small counts, it assigns probability to negative sales.
+
+Instead of a parametric distribution the network can be trained with the pinball loss for several quantiles (Chapter 30).
+This needs no assumption about the shape. Sampling of paths is then not possible directly, and all horizons are usually
+predicted at once.
+
+## Practical points
+
+**Number of series.** A recurrent network has thousands of weights, and for one series of 200 values it is unsuitable. With
+some hundred series it can keep up with boosting, and with many thousands it can be better.
+
+**Scaling.** Without the division by the level the network would have to work with inputs between 1 and 10,000, and the
+training would fail.
+
+**Randomness.** Two trainings with different seeds give different forecasts. Averaging several networks reduces the errors
+and is standard in practice (Chapter 23).
+
+**Speed.** The steps must be computed one after the other. For long series this is slow in comparison with the networks of
+the next two chapters, which process a whole window at once.
+
+**Example 1.** An online shop replaces boosting by DeepAR for 60,000 products. The WAPE falls from 41% to 39%. The larger
+gain comes from the stock. The former intervals were the same percentage of the forecast for all products. The network gives
+wide distributions for new and irregular products and narrow ones for steady ones. With the same level of service the stock
+is reduced by 8%.
+
+## Summary
+
+A recurrent network reads a series step by step and keeps its knowledge in a hidden state. DeepAR uses it as a global model
+whose output is a probability distribution at each step. It is trained by maximum likelihood with the true previous values as
+inputs.
+
+Forecasts are made by sampling paths. The scaling by the level of each series is essential, and known inputs such as
+promotions enter at each step. Such networks need many series, and they compete with boosting without features made by hand.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import torch
+from torch import nn
+
+torch.manual_seed(0); rng = np.random.default_rng(0)
+def waves(n, L=60):                                              # waves whose speed differs from series to series
+    w = rng.uniform(0.2, 0.9, (n, 1)); return torch.tensor(np.sin(w * np.arange(L) + rng.uniform(0, 6, (n, 1))) + rng.normal(0, 0.1, (n, L)), dtype=torch.float32)
+class Net(nn.Module):
+    def __init__(self, hidden=32): super().__init__(); self.rnn = nn.GRU(1, hidden, batch_first=True); self.out = nn.Linear(hidden, 1)
+    def forward(self, x): return self.out(self.rnn(x[..., None])[0])[..., 0]
+net = Net(); opt = torch.optim.Adam(net.parameters(), 0.01)
+for step in range(300):
+    y = waves(64); loss = ((net(y[:, :-1]) - y[:, 1:])**2).mean(); opt.zero_grad(); loss.backward(); opt.step()
+y = waves(1000); e = (net(y[:, :-1]) - y[:, 1:]).detach()**2
+print("error of the next value after reading 1, 3, 10, 50 values:", [round(float(e[:, k - 1].mean().sqrt()), 2) for k in (1, 3, 10, 50)], "  noise 0.1")
+```
+
+```output
+error of the next value after reading 1, 3, 10, 50 values: [0.39, 0.24, 0.14, 0.12]   noise 0.1
+```
+
+The network has to find out the speed of each wave from its first values. Replace `nn.GRU` by `nn.RNN` and compare. What does
+a linear AR(2) model achieve?
+
+## Exercise
+
+### 1. Counting weights
+
+How many weights has the simple cell (1) with 10 inputs and 20 hidden units? Does the number depend on the length of the
+series?
+
+<details>
+<summary>Solution</summary>
+
+$20 \cdot 20 + 20 \cdot 10 + 20 = 620$. No, the weights are shared by all steps.
+</details>
+
+### 2. Smoothing as a recurrent network
+
+Show that simple exponential smoothing is a recurrent network with one hidden unit and without the function $\tanh$. Which
+weights does it have?
+
+<details>
+<summary>Solution</summary>
+
+$\ell_t = (1 - \alpha)\ell_{t-1} + \alpha y_t$ has the form (1) with $W = 1 - \alpha$, $U = \alpha$, $b = 0$ and the identity
+instead of $\tanh$. The forecast is the state itself.
+</details>
+
+### 3. The likelihood of counts
+
+Write the logarithm of the negative binomial probability with the mean $\mu$ and the parameter $a$ using
+`scipy.special.gammaln`, and compare it with PyTorch.
+
+```
+def log_nb(y, mu, a):
+    r = 1 / a
+    return gammaln(y + r) - gammaln(r) - gammaln(y + 1) + ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import torch
+from scipy.special import gammaln
+
+def log_nb(y, mu, a):
+    r = 1 / a
+    return gammaln(y + r) - gammaln(r) - gammaln(y + 1) + r * np.log(r / (r + mu)) + y * np.log(mu / (r + mu))
+
+y = np.array([0.0, 3.0, 20.0, 50.0]); d = torch.distributions.NegativeBinomial(torch.tensor(1 / 0.1), logits=torch.log(torch.tensor(20.0 * 0.1)))
+print(log_nb(y, 20.0, 0.1).round(4)); print(d.log_prob(torch.tensor(y)).numpy().round(4))
+```
+
+```output
+[-10.9861  -6.8089  -2.9758  -8.0051]
+[-10.9861  -6.8089  -2.9758  -8.0051]
+```
+</details>
+
+### 4. Sampling and the mean
+
+In the forecast one could feed the mean $\mu_t$ instead of a sample to the next step. Which advantage and which two
+disadvantages would this have?
+
+<details>
+<summary>Solution</summary>
+
+One pass would be sufficient instead of a hundred. The uncertainty of the earlier steps would not be passed on, so that the
+distributions of later steps would be too narrow. For a nonlinear network the result would also be biased, as the function of
+the mean is not the mean of the function (Chapter 21).
+</details>
+
+## References
+
+1. D. Salinas, V. Flunkert, J. Gasthaus and T. Januschowski, "DeepAR: probabilistic forecasting with autoregressive recurrent
+   networks", *International Journal of Forecasting* 36 (2020), 1181–1191,
+   [doi:10.1016/j.ijforecast.2019.07.001](https://doi.org/10.1016/j.ijforecast.2019.07.001). Free version at
+   [arXiv:1704.04110](https://arxiv.org/abs/1704.04110).
+2. PyTorch, [GRU](https://docs.pytorch.org/docs/stable/generated/torch.nn.GRU.html). The equations of the cell and the shapes
+   of inputs and outputs. Free.
+3. A. Alexandrov and others, "GluonTS: probabilistic and neural time series modeling in Python", *Journal of Machine Learning
+   Research* 21 (2020), [jmlr.org/papers/v21/19-820.html](https://jmlr.org/papers/v21/19-820.html). A library with DeepAR and
+   many other models. Free.

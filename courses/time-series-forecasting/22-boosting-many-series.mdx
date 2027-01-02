@@ -1,0 +1,326 @@
+---
+course: time-series-forecasting
+chapter: 22-boosting-many-series
+title: "One Model for Many Series"
+order: 22
+---
+
+## Local and global
+
+A retailer has 20,000 products in 50 shops, that is, a million series. The methods of Chapters 11 to 18 fit one model for
+each of them. They are called **local**, since each model sees only its own series. Many of these series are short, noisy or
+full of zeros, and a model for a single one of them learns little.
+
+The series have much in common. Promotions raise the sales of most products in a similar way, and Saturdays are strong
+everywhere. A **global** model is trained on all series together and learns such regularities from a million examples instead
+of a hundred. In the last years global models have won the large competitions [1, 2].
+
+## Why it works
+
+A local model with $k$ parameters for each of $N$ series has $Nk$ parameters in total. A global model has one set of
+parameters for all. It may be much more complex than each local one and still have fewer parameters in total, so that its
+variance is small. The price would be a bias if the series followed different rules. Montero-Manso and Hyndman showed that
+this price is smaller than one would think [3]. A sufficiently flexible global model with enough lags can represent any set
+of local models, even if the series have nothing to do with each other.
+
+## A small retailer
+
+We simulate the weekly sales of 200 products over two years. Each has its own level and its own strength of the season.
+Promotions have an effect that depends on the category.
+
+```python
+import numpy as np
+import pandas as pd
+
+rng = np.random.default_rng(0); N, T = 200, 117
+level = np.exp(rng.normal(3, 1, N)); category = rng.integers(0, 4, N); uplift = np.array([0.2, 0.5, 0.8, 1.2])[category]
+phase, size = rng.choice([0, 26], N), rng.uniform(0, 0.4, N); t = np.arange(T)
+promo = rng.random((N, T)) < 0.1
+drift = rng.normal(0, 0.04, (N, T)).cumsum(axis=1)
+rate = level[:, None] * np.exp(size[:, None] * np.cos(2 * np.pi * (t - phase[:, None]) / 52) + np.log1p(uplift)[:, None] * promo + drift)
+sales = rng.poisson(rate).astype(float)
+print("sales per week of the smallest and largest product:", sales.mean(axis=1).min().round(1), sales.mean(axis=1).max().round(0))
+print("share of weeks without a sale:", (sales == 0).mean().round(3))
+```
+
+```output
+sales per week of the smallest and largest product: 1.3 200.0
+share of weeks without a sale: 0.008
+```
+
+![Six simulated products with very different levels, and the same series after scaling](/figures/time-series-forecasting/many-series.png)
+*Figure 1. Six of the products. On the left the sales with their different levels, and on the right the same series divided by their recent mean. After the scaling they are comparable. (Simulated data.)*
+
+## Bringing the series to one scale
+
+A product with 500 sales per week and one with 5 cannot be treated alike in units. The errors of the large one would dominate
+the training. Each row is therefore divided by a level that is known at the origin, such as the mean of the last weeks. The
+model learns ratios, and the forecasts are multiplied by the level again. The logarithm is an alternative.
+
+This scaling is the most important step for global models. It also solves the problem that trees do not extrapolate (Chapter 20).
+
+```python
+H = 4                                                                       # four weeks ahead
+def rows(T0):
+    """Features at the origin T0 (the last known week is T0 - 1); target in the week T0 + H - 1."""
+    past = sales[:, :T0]; base = past[:, -8:].mean(axis=1) + 0.5; w = T0 + H - 1
+    d = {f"ratio_{k}": past[:, -k] / base for k in (1, 2, 3, 4)}
+    d |= {f"promo_{k}": promo[:, T0 - k].astype(int) for k in (1, 2, 3, 4)}
+    d |= {"mean_26": past[:, -26:].mean(axis=1) / base, "promos_8": promo[:, T0 - 8:T0].sum(axis=1), "year_ago": (sales[:, w - 53:w - 50].mean(axis=1) + 0.5) / (sales[:, T0 - 60:T0 - 52].mean(axis=1) + 0.5)}
+    d |= {"promo": promo[:, w].astype(int), "category": category, "log_level": np.log(base), "week": np.full(N, w % 52)}
+    return pd.DataFrame(d).assign(base=base, origin=T0, product=np.arange(N), y=sales[:, w])
+
+data = pd.concat([rows(T0) for T0 in range(60, T - H + 1)], ignore_index=True)
+features = [c for c in data if c not in ("base", "origin", "product", "y")]
+train, test = data[data["origin"] + H - 1 < 104], data[data["origin"] >= 104]
+print("training rows", len(train), "  test rows", len(test), "  features", len(features))
+```
+
+```output
+training rows 8200   test rows 2000   features 15
+```
+
+The value of a year ago enters as a ratio, too. It compares the same week of the last year with the mean of the eight weeks
+at the corresponding origin a year earlier.
+
+## Training and comparison
+
+Sales are counts, and the Poisson loss suits them (Classical ML, Chapter 2). With ratios as targets each row gets its base as
+a weight, so that large products count more, as their relative noise is smaller.
+
+```python
+from lightgbm import LGBMRegressor
+
+def fit(d, columns=features):
+    m = LGBMRegressor(objective="poisson", n_estimators=200, learning_rate=0.05, num_leaves=15, min_child_samples=40, random_state=0, verbose=-1, n_jobs=2)
+    return m.fit(d[columns], d["y"] / d["base"], sample_weight=d["base"])
+
+def wape(d, f): return 100 * np.abs(d["y"] - f).sum() / d["y"].sum()
+def mean_scaled(d, f): return (np.abs(d["y"] - f) / (d["base"] + 1)).mean()
+
+globally = fit(train); g = globally.predict(test[features]) * test["base"]
+last = sales[test["product"], test["origin"] - 1]
+def smooth(a=0.3):
+    l = sales[:, :8].mean(axis=1); out = np.empty((N, T))
+    for k in range(T): out[:, k] = l; l = l + a * (sales[:, k] - l)
+    return out
+ses = smooth()[test["product"], test["origin"]]
+print("forecast for four weeks ahead     WAPE %   mean scaled error")
+for name, f in (("last value", last), ("mean of 8 weeks", test["base"] - 0.5), ("exponential smoothing", ses), ("global boosting", g)):
+    print(f"{name:<32} {wape(test, f):7.1f} {mean_scaled(test, f):12.3f}")
+```
+
+```output
+forecast for four weeks ahead     WAPE %   mean scaled error
+last value                          25.3        0.306
+mean of 8 weeks                     22.5        0.256
+exponential smoothing               21.7        0.251
+global boosting                     16.8        0.217
+```
+
+The global model is clearly better, because it knows the promotions and has learned their effect from all the products. A
+single product has about ten promotions in its history, which is not enough to estimate the effect reliably.
+
+![Estimated effect of a promotion for each product from a local and a global model](/figures/time-series-forecasting/local-global-effect.png)
+*Figure 2. Effect of a promotion, estimated separately for each product (left) and by the global model (right), for the four categories. The black lines are the true effects. The single estimates scatter widely, above all for small products. (Simulated data.)*
+
+## How many series are needed
+
+The advantage grows with the number of series. We train on subsets and always test on the same 50 products.
+
+```python
+check = test[test["product"] >= 150]
+print("training products     WAPE % on 50 other products")
+for n in (5, 20, 50, 150):
+    m = fit(train[train["product"] < n]); print(f"{n:>17} {wape(check, m.predict(check[features]) * check['base']):>12.1f}")
+print(f"{'smoothing, local':>17} {wape(check, ses[(test['product'] >= 150).to_numpy()]):>12.1f}")
+```
+
+```output
+training products     WAPE % on 50 other products
+                5         24.7
+               20         21.5
+               50         19.3
+              150         18.0
+ smoothing, local         24.3
+```
+
+With five products the model is not better than the smoothing of each series, and with 150 it is far better. The products in
+this test were not in the training data at all. A global model can thus forecast new series, provided that they have some
+weeks of history for the base. For a product without any history the level itself must be predicted from its attributes, such
+as the category and the price, or taken from a similar product.
+
+## Identity of the series
+
+Should the number of the product be a feature? With it the model can learn peculiarities of single products. It can also
+memorize them, and it fails for new products. Attributes such as the category, the price range or the shop are safer. If
+identities are used, they should be encoded with the means of the target from earlier periods (Data Wrangling, Chapter 23).
+
+The features of the series' own past already contain much of the identity. Lags over a year, the strength of the season or
+the share of zeros describe what kind of series it is.
+
+## Evaluation across series
+
+One number for thousands of series hides much. The WAPE is dominated by the large products, and the mean of scaled errors
+gives each product the same weight. Both should be reported, and the errors should be examined by groups, for example by
+size, by category and by horizon. Often a global model is much better on average and worse for a few important series. For
+these a local model or a combination can be used.
+
+**Example 1.** A chain of pharmacies replaces 9,000 local Holt–Winters models by one boosted model. The WAPE falls from 31%
+to 26%. The planners report that sunscreen is now predicted badly in the first hot week of the year. The global model had
+learned that high sales in one week are usually followed by normal ones. A feature with the weather forecast and the category
+"seasonal" is added, and the error of this group falls below that of the old models.
+
+## Series with many zeros
+
+Spare parts and slow-moving products are sold on a few days only. Such a demand is called **intermittent**. The mean per week
+is then the relevant forecast, and Croston's method estimates it in two parts, the size of a demand and the time between
+demands [4]. In a global model the Poisson or the Tweedie loss serves the same purpose. The MAE must not be used here, since
+its best forecast is often zero (Chapter 9).
+
+## Summary
+
+A global model is trained on many series at once and learns their common rules. It has fewer parameters than all local models
+together and can use complex patterns and external inputs whose effect a single series does not reveal.
+
+The series must be brought to a common scale with a level known at the origin. Attributes are preferable to identities.
+Training rows are selected by the time of their target, and the evaluation should be made with weights by size, without them,
+and by groups.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)                                   # AR(1) series whose coefficients are similar, but not equal
+def simulate(N, n, spread):
+    phi = np.clip(0.6 + spread * rng.normal(size=N), -0.95, 0.95); e = rng.normal(size=(N, n + 50)); y = np.zeros((N, n + 50))
+    for t in range(1, n + 50): y[:, t] = phi * y[:, t - 1] + e[:, t]
+    return y[:, 50:]
+for n in (15, 50, 300):
+    for spread in (0.05, 0.3):
+        y = simulate(1000, n + 1, spread); a, b = y[:, :-2], y[:, 1:-1]
+        local = (a * b).sum(axis=1) / (a * a).sum(axis=1); common = (a * b).sum() / (a * a).sum()
+        print(f"{n:>3} values, spread {spread:<4}: local {np.sqrt(np.mean((y[:, -1] - local * y[:, -2])**2)):.3f}, global {np.sqrt(np.mean((y[:, -1] - common * y[:, -2])**2)):.3f}")
+```
+
+```output
+ 15 values, spread 0.05: local 1.046, global 1.001
+ 15 values, spread 0.3 : local 1.050, global 1.080
+ 50 values, spread 0.05: local 0.996, global 0.976
+ 50 values, spread 0.3 : local 1.043, global 1.083
+300 values, spread 0.05: local 0.996, global 0.997
+300 values, spread 0.3 : local 0.990, global 1.061
+```
+
+When is the global coefficient better and when the local one? Try the average of both as a third forecast.
+
+## Exercise
+
+### 1. Parameters
+
+5,000 series have local models with 4 parameters each. A boosted global model has 400 trees with 31 leaves. Compare the
+numbers of parameters, counting leaves only.
+
+<details>
+<summary>Solution</summary>
+
+20,000 against 12,400. The global model is far more flexible and has nevertheless fewer parameters in total.
+</details>
+
+### 2. The scale
+
+A global model is trained on the raw sales with the squared error. Two products have the means 1,000 and 10 and the relative
+error 20% each. By which factor do their contributions to the loss differ?
+
+<details>
+<summary>Solution</summary>
+
+$(200/2)^2 = 10{,}000$. The model is practically fitted to the large products only.
+</details>
+
+### 3. Shrinkage between local and global
+
+For the AR(1) series of the last section with a spread of 0.15 and 30 values, combine the local and the global coefficient as
+$w\hat\phi_i + (1 - w)\hat\phi$. Find the best $w$.
+
+```
+for w in np.linspace(0, 1, 11):
+    c = w * local + (1 - w) * common
+    ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); N, n = 20000, 30
+phi = np.clip(0.6 + 0.15 * rng.normal(size=N), -0.95, 0.95); e = rng.normal(size=(N, n + 51)); y = np.zeros((N, n + 51))
+for t in range(1, n + 51): y[:, t] = phi * y[:, t - 1] + e[:, t]
+y = y[:, 50:]; a, b = y[:, :-2], y[:, 1:-1]
+local = (a * b).sum(axis=1) / (a * a).sum(axis=1); common = (a * b).sum() / (a * a).sum()
+for w in (0, 0.25, 0.5, 0.75, 1): print(f"w = {w:<4} RMSE {np.sqrt(np.mean((y[:, -1] - (w * local + (1 - w) * common) * y[:, -2])**2)):.4f}")
+```
+
+```output
+w = 0    RMSE 1.0238
+w = 0.25 RMSE 1.0141
+w = 0.5  RMSE 1.0099
+w = 0.75 RMSE 1.0112
+w = 1    RMSE 1.0180
+```
+
+The best value lies between the extremes. The longer the series and the larger the spread, the more weight the local estimate
+deserves. This is the principle of hierarchical models.
+</details>
+
+### 4. Croston's method
+
+Simulate a product that is sold in 15% of the weeks with a mean size of 4. Implement Croston's method with $\alpha = 0.1$:
+smooth the sizes and the intervals separately, and only at weeks with a demand. Compare the mean forecast with the true mean
+per week.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); y = np.where(rng.random(20000) < 0.15, 1 + rng.poisson(3, 20000), 0)
+def croston(y, a=0.1):
+    z, p, gap, f = 4.0, 6.0, 1, []
+    for v in y:
+        f.append(z / p)
+        if v > 0: z += a * (v - z); p += a * (gap - p); gap = 1
+        else: gap += 1
+    return np.array(f)
+f = croston(y)
+print(f"true mean {0.15 * 4:.3f}, mean forecast {f.mean():.3f}, with the correction factor 1 - a/2: {0.95 * f.mean():.3f}")
+```
+
+```output
+true mean 0.600, mean forecast 0.614, with the correction factor 1 - a/2: 0.584
+```
+
+The method is slightly too high, because the mean of a quotient is not the quotient of the means. The factor $1 - \alpha/2$
+was proposed as a correction, and here it goes a little too far.
+</details>
+
+## References
+
+1. S. Makridakis, E. Spiliotis and V. Assimakopoulos, "M5 accuracy competition: results, findings, and conclusions",
+   *International Journal of Forecasting* 38 (2022), 1346–1364,
+   [doi:10.1016/j.ijforecast.2021.11.013](https://doi.org/10.1016/j.ijforecast.2021.11.013). The leading methods were global
+   boosted models. Free.
+2. S. Makridakis, E. Spiliotis and V. Assimakopoulos, "The M4 competition: 100,000 time series and 61 forecasting methods",
+   *International Journal of Forecasting* 36 (2020), 54–74,
+   [doi:10.1016/j.ijforecast.2019.04.014](https://doi.org/10.1016/j.ijforecast.2019.04.014). The winner combined smoothing
+   for each series with a common network. Free.
+3. P. Montero-Manso and R. J. Hyndman, "Principles and algorithms for forecasting groups of time series: locality and
+   globality", *International Journal of Forecasting* 37 (2021), 1632–1653,
+   [doi:10.1016/j.ijforecast.2021.03.004](https://doi.org/10.1016/j.ijforecast.2021.03.004). Why global models work even for
+   unrelated series. Free version at [arXiv:2008.00444](https://arxiv.org/abs/2008.00444).
+4. J. D. Croston, "Forecasting and stock control for intermittent demands", *Operational Research Quarterly* 23 (1972),
+   289–303, [doi:10.1057/jors.1972.50](https://doi.org/10.1057/jors.1972.50). The method for series with many zeros.

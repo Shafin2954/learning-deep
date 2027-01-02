@@ -64,7 +64,7 @@ All of them are live.
 | 3 | Probability & Statistics | Foundations | 35 | ✅ Live |
 | 4 | Data Wrangling & EDA | Foundations | 33 | ✅ Live |
 | 5 | Classical ML | Core ML | 41 | ✅ Live |
-| 6 | Time Series Forecasting | Core ML | 13 | ✅ Live |
+| 6 | Time Series Forecasting | Core ML | 35 | ✅ Live |
 | 7 | Deep Learning Foundations | Deep Learning | 14 | ✅ Live |
 | 8 | CNNs & Computer Vision | Deep Learning | 13 | ✅ Live |
 | 9 | Sequences & Transformers | Deep Learning | 13 | ✅ Live |

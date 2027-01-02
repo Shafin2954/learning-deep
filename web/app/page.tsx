@@ -51,9 +51,9 @@ const HOME_COURSES: Record<string, { tagline: string; chapters: number; badge: s
     badge: 'Ch 1 – 41',
   },
   'time-series-forecasting': {
-    tagline: '12 chapters: stationarity, ARIMA, backtesting, ML forecasting, GARCH, prediction intervals, deep models.',
-    chapters: 13,
-    badge: 'Ch 1 – 13',
+    tagline: '34 short chapters: decomposition, honest backtests, exponential smoothing, ARIMA, boosting, GARCH, prediction intervals, and neural networks, tested on real series.',
+    chapters: 35,
+    badge: 'Ch 1 – 35',
   },
   'deep-learning-foundations': {
     tagline: '13 chapters: backpropagation, autograd, PyTorch training loop, normalization, regularization, and mixed precision.',

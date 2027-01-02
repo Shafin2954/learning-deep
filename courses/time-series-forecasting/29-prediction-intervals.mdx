@@ -1,0 +1,328 @@
+---
+course: time-series-forecasting
+chapter: 29-prediction-intervals
+title: "Prediction Intervals"
+order: 29
+---
+
+## A forecast with a range
+
+"Tomorrow we will sell 120 loaves" is an incomplete statement. A baker who prepares 120 will be sold out on half of the days.
+More useful is the statement that the sales will lie between 95 and 148 with a probability of 90%. Such a range is called a
+**prediction interval**, and its probability the **coverage**.
+
+A prediction interval refers to a single future value. It must be distinguished from the confidence interval for a parameter
+or a mean (Probability & Statistics, Chapter 20). With more data the confidence interval of the mean becomes arbitrarily
+narrow. The prediction interval does not, as the next value itself varies.
+
+## Where the uncertainty comes from
+
+The error of a forecast has four sources.
+
+1. **Random shocks** in the future, which no model can know.
+2. **Estimated parameters**, which differ from the true ones.
+3. **The choice of the model**, which may be wrong.
+4. **Changes** of the process after the end of the data.
+
+The usual formulas contain only the first source. For large samples the second is small. The third and the fourth are often
+the largest, and no formula covers them. This is the main reason why prediction intervals in practice are too narrow.
+
+## The normal interval
+
+If the errors are normal with the standard deviation $\sigma_h$ at the horizon $h$, the interval with the coverage
+$1 - \alpha$ is
+
+$$
+\hat y_{T+h|T} \pm z_{1-\alpha/2}\,\sigma_h , \tag{1}
+$$
+
+with $z = 1.96$ for 95%, $1.64$ for 90% and $1.28$ for 80%. The growth of $\sigma_h$ with the horizon depends on the model.
+We have met these formulas in the earlier chapters.
+
+| Model | Variance $\sigma_h^2$ |
+|---|---|
+| Mean | $\sigma^2(1 + 1/T)$ |
+| Naive | $h\,\sigma^2$ |
+| Seasonal naive | $(k + 1)\,\sigma^2$, with $k$ complete periods in $h - 1$ |
+| Simple smoothing | $\sigma^2\bigl(1 + (h-1)\alpha^2\bigr)$ |
+| ARIMA | $\sigma^2(1 + \psi_1^2 + \dots + \psi_{h-1}^2)$ |
+
+```python
+import warnings
+import numpy as np
+from statsmodels.datasets import elec_equip
+from statsmodels.tsa.arima.model import ARIMA
+
+warnings.simplefilter("ignore")
+y = elec_equip.load_pandas().data.iloc[:, 0].to_numpy()
+m = ARIMA(y, order=(1, 1, 0), seasonal_order=(0, 1, 1, 12)).fit()
+f = m.get_forecast(12); low, high = f.conf_int(alpha=0.1).T
+for h in (1, 3, 6, 12): print(f"month {h:>2}: {f.predicted_mean[h - 1]:6.1f}, 90% interval from {low[h - 1]:6.1f} to {high[h - 1]:6.1f}, width {high[h - 1] - low[h - 1]:.1f}")
+```
+
+```output
+month  1:  110.5, 90% interval from  105.6 to  115.4, width 9.7
+month  3:   90.3, 90% interval from   82.6 to   97.9, width 15.3
+month  6:  108.9, 90% interval from   98.4 to  119.5, width 21.2
+month 12:   99.1, 90% interval from   84.3 to  113.9, width 29.6
+```
+
+## Checking the coverage
+
+An interval is a claim that can be tested. In a backtest one counts how often the true value lies inside. The share should be
+close to the nominal coverage, for each horizon separately.
+
+```python
+H = 12; origins = range(120, len(y) - H + 1, 3)
+def sarima(past): return ARIMA(past, order=(1, 1, 0), seasonal_order=(0, 1, 1, 12)).fit()
+F, L, U = [], [], []
+for o in origins:
+    f = sarima(y[:o]).get_forecast(H); F.append(f.predicted_mean); c = f.conf_int(alpha=0.1); L.append(c[:, 0]); U.append(c[:, 1])
+F, L, U = map(np.array, (F, L, U)); true = np.array([y[o:o + H] for o in origins]); inside = (true > L) & (true < U)
+print(f"{len(F)} origins, nominal coverage 90%"); print("horizon     1     3     6    12"); print("coverage" + "".join(f"{v:6.0%}" for v in inside.mean(axis=0)[[0, 2, 5, 11]]))
+years = np.array([1995 + o // 12 for o in origins]); print("coverage by year of the origin:", {int(k): f"{inside[years == k].mean():.0%}" for k in np.unique(years)})
+```
+
+```output
+42 origins, nominal coverage 90%
+horizon     1     3     6    12
+coverage   93%   90%   86%   79%
+coverage by year of the origin: {2005: '100%', 2006: '100%', 2007: '98%', 2008: '50%', 2009: '35%', 2010: '67%', 2011: '98%', 2012: '100%', 2013: '100%', 2014: '100%', 2015: '100%'}
+```
+
+![Coverage of the 90 percent intervals for different origins](/figures/time-series-forecasting/interval-coverage.png)
+*Figure 1. Forecasts for twelve months with 90% intervals from five origins. The forecast of October 2008 (orange) fails completely, since the crisis was not contained in the past of the series.*
+
+For one month ahead the coverage is as promised, and for a whole year it is only 79%. The failures are concentrated in a few
+periods. Of the forecasts made in 2009 only about a third of the values lie inside, and in quiet years almost all. An average
+of 90% says little about a single moment.
+
+## Intervals from past errors
+
+If the normal distribution is doubtful, the quantiles of the errors themselves can be used. The errors must come from a
+backtest and be separated by horizon. The interval from the quantiles of these errors,
+
+$$
+\bigl[\hat y_{T+h|T} + q_{\alpha/2}(e_h),\ \hat y_{T+h|T} + q_{1-\alpha/2}(e_h)\bigr] , \tag{2}
+$$
+
+needs no formula and works for every method, also for boosting. It may be asymmetric and contains the errors of the model as
+far as they occurred in the past. At least 50 to 100 errors for each horizon are needed for stable quantiles, and the extreme
+quantiles need more.
+
+Residuals of the training data must not be used. A flexible model fits them closely, and the intervals become far too narrow.
+
+```python
+from sklearn.ensemble import RandomForestRegressor
+
+rng = np.random.default_rng(0); n = 600; z = np.zeros(n); e = rng.normal(size=n)
+for t in range(2, n): z[t] = 0.9 * np.sin(2 * z[t - 1]) + 0.3 * z[t - 2] + 0.5 * e[t]
+X = np.column_stack([z[4 - k:n - k] for k in range(1, 5)]); t = z[4:]
+forest = RandomForestRegressor(200, random_state=0, n_jobs=2)
+a, b, c = slice(0, 300), slice(300, 420), slice(420, None)
+p = forest.fit(X[a], t[a]); cal = t[b] - p.predict(X[b]); res = t[a] - p.predict(X[a]); pred = p.predict(X[c])
+for name, err in (("training residuals", res), ("errors on later data", cal)):
+    lo, hi = np.quantile(err, [0.05, 0.95]); print(f"{name:<22} interval width {hi - lo:.2f}, coverage on the test data {np.mean((t[c] > pred + lo) & (t[c] < pred + hi)):.0%}")
+```
+
+```output
+training residuals     interval width 0.68, coverage on the test data 43%
+errors on later data   interval width 1.56, coverage on the test data 86%
+```
+
+## Simulated paths
+
+For recursive and nonlinear models one simulates many futures. At each step an error is drawn from the past residuals and
+added, and the model continues with the result (Chapter 21). The quantiles of the paths at each horizon give the interval.
+This is called a **bootstrap** forecast.
+
+Paths have a further advantage. They allow statements about quantities that depend on several steps, such as the sum of the
+next twelve months, the maximum of the week or the day on which the stock is used up.
+
+```python
+paths = m.simulate(12, repetitions=5000, anchor="end", rng=np.random.default_rng(0)).squeeze()
+paths = paths if paths.shape[0] == 12 else paths.T
+total = paths.sum(axis=0); lo, hi = np.quantile(paths, [0.05, 0.95], axis=1)
+print(f"sum of the next 12 months: {total.mean():.0f}, 90% interval {np.quantile(total, 0.05):.0f} to {np.quantile(total, 0.95):.0f}")
+print(f"adding the limits of the single months: {lo.sum():.0f} to {hi.sum():.0f};  as if the months were independent: {total.mean() - 1.645 * np.sqrt(paths.var(axis=1).sum()):.0f} to {total.mean() + 1.645 * np.sqrt(paths.var(axis=1).sum()):.0f}")
+```
+
+```output
+sum of the next 12 months: 1242, 90% interval 1130 to 1353
+adding the limits of the single months: 1113 to 1370;  as if the months were independent: 1204 to 1280
+```
+
+The limits of the sum are neither the sums of the limits nor those of independent months. The errors of neighbouring months
+are strongly correlated, so that they hardly cancel.
+
+## One month or all months
+
+An interval of 90% for each month does not mean that the whole path stays inside with 90%. The probability that at least one
+of twelve months lies outside is much larger than 10%. If a statement about the whole path is needed, the band must be
+widened.
+
+```python
+share = np.mean(((paths > lo[:, None]) & (paths < hi[:, None])).all(axis=0))
+center, sd = paths.mean(axis=1, keepdims=True), paths.std(axis=1, keepdims=True)
+factor = np.quantile((np.abs(paths - center) / sd).max(axis=0), 0.9)
+print(f"paths that stay inside all twelve 90% intervals: {share:.0%};  factor for a joint band of 90%: {factor:.2f} instead of 1.64")
+```
+
+```output
+paths that stay inside all twelve 90% intervals: 62%;  factor for a joint band of 90%: 2.35 instead of 1.64
+```
+
+## Transformed data
+
+If the model was fitted to the logarithm, the limits are transformed back with the exponential function. The coverage remains
+valid, as the order of the values does not change. The interval becomes asymmetric, with a longer upper part, which fits
+quantities that cannot be negative. The point forecast in the middle is the median and not the mean (Chapter 5).
+
+**Example 1.** A hospital plans the number of nurses for the next week. The forecast is 86 patients with a 90% interval from
+71 to 104. The management first plans for 86. In four of ten weeks nurses must be called in from their free days. A
+calculation of the costs shows that a missing nurse is three times as expensive as a superfluous one. The staff is then
+planned for the 75% quantile, which is 93 patients. The point forecast did not change, and the decision did.
+
+## Which coverage?
+
+Intervals of 95% are a habit from statistics. For planning, 80% or 90% are often more useful, because they are narrower and
+can be checked with fewer data. The number 95% requires at least 100 forecasts before a deviation is noticeable. Several
+levels can be shown together as shaded bands. This **fan chart** tells the reader that values near the centre are more
+probable.
+
+Every report should name the coverage and how it was tested. An interval that was never compared with real values is an
+assumption.
+
+## Summary
+
+A prediction interval contains a future value with a given probability. The usual formulas consider only the random shocks,
+and the intervals are therefore often too narrow. Empirical intervals use the errors of a backtest, separated by horizon, and
+never the residuals of the training data.
+
+Simulated paths give intervals for nonlinear models, for sums and for other functions of several steps. Intervals for single
+steps do not hold for the whole path. The coverage must be checked in a backtest and looked at over time.
+
+## Try it Yourself
+
+```python
+import numpy as np
+from statsmodels.datasets import sunspots
+
+y = sunspots.load_pandas().data["SUNACTIVITY"].to_numpy(); p = 9
+X = np.column_stack([np.ones(len(y) - p)] + [y[p - j:len(y) - j] for j in range(1, p + 1)]); t = y[p:]; n = 200
+b = np.linalg.lstsq(X[:n], t[:n], rcond=None)[0]; res = t[:n] - X[:n] @ b; f = X[n:] @ b
+for name, lo, hi in (("normal", -1.645 * res.std(), 1.645 * res.std()), ("quantiles of the residuals", *np.quantile(res, [0.05, 0.95]))):
+    inside = (t[n:] > f + lo) & (t[n:] < f + hi)
+    print(f"{name:<27} from {lo:.0f} to +{hi:.0f}, coverage {inside.mean():.0%}, at less than 50 predicted sunspots {inside[f < 50].mean():.0%}, above {inside[f >= 50].mean():.0%}")
+```
+
+```output
+normal                      from -23 to +23, coverage 84%, at less than 50 predicted sunspots 94%, above 73%
+quantiles of the residuals  from -20 to +23, coverage 82%, at less than 50 predicted sunspots 94%, above 69%
+```
+
+The errors are larger when the sun is active. How could the width of the interval depend on the forecast?
+
+## Exercise
+
+### 1. By hand
+
+A naive forecast of 200 has one-step errors with a standard deviation of 5. Give the 80% intervals for the horizons 1, 4 and 9.
+
+<details>
+<summary>Solution</summary>
+
+$200 \pm 1.28 \cdot 5\sqrt h$: $\pm6.4$, $\pm12.8$ and $\pm19.2$.
+</details>
+
+### 2. How precise is a measured coverage?
+
+In 60 independent forecasts 50 values lie inside a 90% interval. Is this compatible with a correct interval?
+
+<details>
+<summary>Solution</summary>
+
+The expected number is 54 with the standard deviation $\sqrt{60 \cdot 0.9 \cdot 0.1} \approx 2.3$. The observed 50 is 1.7
+standard deviations below it, which is a weak sign of intervals that are too narrow. With dependent errors the evidence is
+even weaker.
+</details>
+
+### 3. Empirical intervals by horizon
+
+Write a function that takes a method and a series, collects the errors of a backtest for each horizon, and returns the
+intervals for the next $H$ steps. Apply it to the naive rule on a random walk and compare the widths with
+$2 \cdot 1.645\sqrt h$.
+
+```
+def intervals(y, method, H, first, level=0.9):
+    e = np.array([y[o:o + H] - method(y[:o], H) for o in range(first, len(y) - H + 1)])
+    lo, hi = np.quantile(e, ..., axis=0)
+    return ...
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def intervals(y, method, H, first, level=0.9):
+    e = np.array([y[o:o + H] - method(y[:o], H) for o in range(first, len(y) - H + 1)])
+    lo, hi = np.quantile(e, [(1 - level) / 2, (1 + level) / 2], axis=0)
+    f = method(y, H); return f + lo, f + hi
+
+y = np.random.default_rng(0).normal(size=1500).cumsum()
+lo, hi = intervals(y, lambda p, h: np.full(h, p[-1]), 9, 100)
+for h in (1, 4, 9): print(f"horizon {h}: width {hi[h - 1] - lo[h - 1]:.2f}, theory {2 * 1.645 * np.sqrt(h):.2f}")
+```
+
+```output
+horizon 1: width 3.18, theory 3.29
+horizon 4: width 6.62, theory 6.58
+horizon 9: width 10.13, theory 9.87
+```
+</details>
+
+### 4. Uncertain parameters
+
+Simulate AR(1) series with $\phi = 0.8$ and lengths of 20, 50 and 200. Compute the coverage of the normal 90% interval for
+one step with estimated parameters.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+for T in (20, 50, 200):
+    hit = []
+    for _ in range(4000):
+        e = rng.normal(size=T + 51); y = np.zeros(T + 51)
+        for t in range(1, T + 51): y[t] = 0.8 * y[t - 1] + e[t]
+        y = y[50:]; a, b = y[:-2], y[1:-1]; s, c = np.polyfit(a, b, 1); r = b - s * a - c
+        hit.append(abs(y[-1] - s * y[-2] - c) < 1.645 * r.std())
+    print(f"{T:>3} values: coverage {np.mean(hit):.1%}")
+```
+
+```output
+ 20 values: coverage 83.1%
+ 50 values: coverage 87.3%
+200 values: coverage 89.8%
+```
+
+With 20 values the intervals cover several percentage points less than promised, although the model is correct.
+</details>
+
+## References
+
+1. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*,
+   [Section 5.5, Distributional forecasts and prediction intervals](https://otexts.com/fpp3/prediction-intervals.html). Free
+   online.
+2. R. J. Hyndman, A. B. Koehler, R. D. Snyder and S. Grose, "A state space framework for automatic forecasting using
+   exponential smoothing methods", *International Journal of Forecasting* 18 (2002), 439–454,
+   [doi:10.1016/S0169-2070(01)00110-8](https://doi.org/10.1016/S0169-2070%2801%2900110-8). Intervals of the smoothing methods
+   by simulation.
+3. L. J. Tashman, "Out-of-sample tests of forecasting accuracy: an analysis and review", *International Journal of
+   Forecasting* 16 (2000), 437–450, [doi:10.1016/S0169-2070(00)00065-0](https://doi.org/10.1016/S0169-2070%2800%2900065-0).
+   The backtest that yields honest errors.

@@ -1,0 +1,365 @@
+---
+course: time-series-forecasting
+chapter: 20-features-for-forecasting
+title: "Features for Machine Learning Forecasts"
+order: 20
+---
+
+## Turning a series into a table
+
+Trees, boosting and neural networks for tables expect rows and columns. A time series is a single column. To use these
+methods, each moment becomes a row. Its target is the value to be predicted, and its features are everything that was known
+when the forecast had to be made. After this conversion forecasting is an ordinary regression (Classical ML, Chapters 22 to 30).
+
+The models do not know that the rows are ordered in time. All knowledge about time must be contained in the features, and
+their construction decides the quality of the forecast to a larger degree than the choice of the algorithm.
+
+## Lags
+
+The most important features are past values. A **lag feature** of the distance $k$ holds the value $y_{t-k}$. With pandas it
+is produced by `shift`.
+
+The distance must be at least as large as the horizon. If the demand of tomorrow is predicted at midnight, hour by hour, the
+value of 24 hours ago is known for every hour of the day, and the value of one hour ago is known only for the first hour.
+Using it for the others is a leak.
+
+We work with the hourly demand for electricity in Victoria and a horizon of 24 hours, with a forecast at each midnight.
+
+```python
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+
+y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv", index_col="ds", parse_dates=True)["y"] / 1000
+f = pd.DataFrame({f"lag_{k}": y.shift(k) for k in (24, 48, 168, 336)})
+print(pd.concat([y.rename("target"), f], axis=1).iloc[336:340].round(2).to_string())
+```
+
+```output
+                     target  lag_24  lag_48  lag_168  lag_336
+ds
+2012-01-15 00:00:00    7.43    7.56    7.61     7.53     7.93
+2012-01-15 01:00:00    7.51    7.66    7.81     7.58     7.90
+2012-01-15 02:00:00    6.93    7.00    7.26     7.06     7.26
+2012-01-15 03:00:00    6.58    6.69    6.99     6.74     6.79
+```
+
+Useful lags are found with the autocorrelations (Chapter 2): the shortest allowed distance, the same hour of earlier days and
+the same hour of earlier weeks.
+
+## Windows
+
+A single past value contains noise. Statistics over a window describe the recent state more reliably. The mean gives the
+level, the standard deviation the restlessness, and the minimum and maximum the range. A weighted mean with exponentially
+falling weights is the level of simple smoothing (Chapter 11).
+
+The window must also end before the moment of the forecast. The common mistake is to compute the window first and to forget
+the shift. The window of the last 24 values at the row $t$ includes $y_t$ itself, which is the target.
+
+```python
+f["mean_24"] = y.shift(24).rolling(24).mean()
+f["mean_168"] = y.shift(24).rolling(168).mean()
+midnight = y.index.normalize()
+daily = y.groupby(midnight).mean()
+evening = y[y.index.hour >= 18].groupby(midnight[y.index.hour >= 18]).mean()
+f["yesterday"] = daily.shift(1).reindex(midnight).to_numpy()
+f["yesterday_evening"] = evening.shift(1).reindex(midnight).to_numpy()
+f["week_ago"] = daily.shift(8).reindex(midnight).to_numpy()                 # the day before, one week earlier
+wrong = y.rolling(24).mean()
+print("correlation with the target: correct window {:.2f}, window without a shift {:.2f}".format(f["mean_24"].corr(y), wrong.corr(y)))
+```
+
+```output
+correlation with the target: correct window 0.19, window without a shift 0.50
+```
+
+The feature `yesterday` is the mean of the last complete day before midnight, and `yesterday_evening` the mean of its last
+six hours. Both are the same for all 24 rows of a day. Together with `week_ago` they show how the level has changed within a
+week.
+
+![Allowed and forbidden information for a forecast made at midnight](/figures/time-series-forecasting/feature-cutoff.png)
+*Figure 1. Information for a forecast at midnight for the hour 15 of the next day. Everything to the left of the origin may be used. A lag of one hour lies to the right of it and is not known.*
+
+## The calendar
+
+The hour, the weekday, the day of the year and holidays are known for all future times. For trees, integers are sufficient,
+since they can split at any value. For linear models and neural networks, cyclic encodings or Fourier terms are better (Data
+Wrangling, Chapter 24). Useful additions are the distance to the next holiday and the position within the month, for example
+for the payment of wages.
+
+```python
+f["hour"], f["weekday"] = y.index.hour, y.index.dayofweek
+holidays = pd.to_datetime(["2012-01-02", "2012-01-26", "2012-03-12", "2012-04-06", "2012-04-09", "2012-04-25"])
+f["holiday"] = midnight.isin(holidays).astype(int)
+f["after_holiday"] = midnight.isin(holidays + pd.Timedelta(days=1)).astype(int)
+f["holiday_last_week"] = midnight.isin(holidays + pd.Timedelta(days=7)).astype(int)
+print("days with a holiday:", int(f["holiday"].sum() / 24), "  rows and columns:", f.shape)
+```
+
+```output
+days with a holiday: 6   rows and columns: (3600, 14)
+```
+
+## A first model
+
+The division into training and test is made by time. The last five weeks are the test period. In practice the model would be
+fitted again every week. Here one fit is enough.
+
+```python
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+ok = f.notna().all(axis=1); cut = pd.Timestamp("2012-04-25")
+train, test = ok & (y.index < cut), ok & (y.index >= cut)
+def evaluate(X, base=0):
+    """Mean absolute error on the test period if y - base is predicted."""
+    m = HistGradientBoostingRegressor(max_iter=100, learning_rate=0.05, max_leaf_nodes=8, min_samples_leaf=40, random_state=0)
+    return np.abs((y - base)[test] - m.fit(X[train], (y - base)[train]).predict(X[test])).mean()
+
+calendar = ["hour", "weekday", "holiday", "after_holiday", "holiday_last_week"]; lags = ["lag_24", "lag_48", "lag_168", "lag_336"]
+windows = ["mean_24", "mean_168", "yesterday", "yesterday_evening", "week_ago"]
+print(f"same hour of last week                 {np.abs(y - f['lag_168'])[test].mean():.3f} GW")
+for name, c in (("calendar", calendar), ("calendar, lags", calendar + lags), ("calendar, lags, windows", calendar + lags + windows)):
+    print(f"boosting with {name:<24} {evaluate(f[c]):.3f} GW")
+```
+
+```output
+same hour of last week                 0.449 GW
+boosting with calendar                 0.629 GW
+boosting with calendar, lags           0.413 GW
+boosting with calendar, lags, windows  0.642 GW
+```
+
+The calendar alone is worse than the simple rule that repeats the last week, since it does not know the present level. With
+the lags the model is a little better than the rule. The windows, which were meant to help, do great harm. The training
+period covers the summer with its hot afternoons, and the test period lies in autumn. The levels of the demand are different,
+and rules such as "if yesterday's mean was below 9 GW" learned in the one season do not fit the other. The next section
+removes this weakness.
+
+## Trees cannot extrapolate
+
+A tree predicts means of training targets. It can never predict a value above the largest one it has seen (Classical ML,
+Chapter 22). For a growing series the forecasts stay at the level of the past.
+
+The remedy is to predict a quantity without a trend. One subtracts from the target a value that is known at the time of the
+forecast, such as the value of last week or a recent mean, and adds it again after the prediction. Alternatively the target
+is divided by it, if the changes are proportional.
+
+```python
+t = np.arange(400); rng = np.random.default_rng(0)
+s = pd.Series(0.3 * t + 8 * np.sin(2 * np.pi * t / 7) + rng.normal(0, 2, 400))
+g = pd.DataFrame({"lag_7": s.shift(7), "lag_14": s.shift(14), "mean_7": s.shift(7).rolling(7).mean(), "weekday": t % 7}); ok = g.notna().all(axis=1)
+a, b = ok & (t < 300), t >= 300
+for name, base in (("target y", 0 * s), ("target y minus the recent mean", g["mean_7"])):
+    X = g if base.eq(0).all() else g.assign(lag_7=g["lag_7"] - base, lag_14=g["lag_14"] - base).drop(columns="mean_7")
+    m = HistGradientBoostingRegressor(max_iter=200, random_state=0).fit(X[a], (s - base)[a])
+    p = m.predict(X[b]) + base[b]
+    print(f"{name:<32} mean error {np.abs(s[b] - p).mean():6.2f}   largest forecast {p.max():.0f}, largest true value {s[b].max():.0f}")
+```
+
+```output
+target y                         mean error  16.80   largest forecast 92, largest true value 127
+target y minus the recent mean   mean error   1.87   largest forecast 124, largest true value 127
+```
+
+![Forecasts of a growing series by boosting with and without subtraction of the level](/figures/time-series-forecasting/trees-trend.png)
+*Figure 2. A growing series. Boosting on the original values remains below the maximum of the training period. With the difference from the recent mean as the target, it follows the growth. (Simulated data.)*
+
+The same change is made for the demand for electricity. As a base we use the value of last week, and then a better rule that
+adds half of the change of the level within the week. All features that contain a level are also expressed relative to the
+base, so that the trees see differences instead of absolute values.
+
+```python
+rules = {"last week": f["lag_168"], "last week, corrected": f["lag_168"] + 0.5 * (f["yesterday"] - f["week_ago"])}
+for name, base in rules.items():
+    relative = pd.concat([f[calendar], f[lags + windows].sub(base, axis=0)], axis=1)
+    print(f"{name:<21} rule alone {np.abs(y - base)[test].mean():.3f} GW, with boosting for the rest {evaluate(relative, base):.3f} GW")
+```
+
+```output
+last week             rule alone 0.449 GW, with boosting for the rest 0.361 GW
+last week, corrected  rule alone 0.388 GW, with boosting for the rest 0.356 GW
+```
+
+Now boosting improves the rule on which it builds. It learns where the rule fails, for example after holidays and at the
+transition to the weekend. This division of work is useful in general. A simple method supplies the level and the season, and
+the flexible model learns the deviations.
+
+
+## External inputs and their dates
+
+Weather, prices and promotions are added as further columns. For each of them one has to ask at which moment its value
+becomes known (Chapter 19). It helps to store two times with every record: the time to which the value refers, and the time
+at which it arrived. A feature for the origin $T$ may use only records that arrived before $T$. Databases for features in
+production work according to this principle.
+
+**Example 1.** A retailer predicts daily sales with boosting and finds "stock in the evening" to be the strongest feature.
+The stock in the evening is the stock in the morning minus the sales of the day, that is, it contains the target. Without the
+feature the error doubles to its honest value. The stock of the evening before is allowed, and it is useful, since an empty
+shelf explains sales of zero.
+
+## Statistical models or machine learning
+
+For a single series with a few hundred values the methods of Chapters 11 to 19 are usually as good as boosting or better, and
+they give intervals without further effort. Machine learning has advantages if there are many external inputs, if the effects
+are not linear, and above all if many similar series can be learned together (Chapter 22). In the M4 competition pure machine
+learning methods were weaker than simple statistical ones. In the M5 competition, with more than 40,000 related series of
+sales and with prices and events, boosting won [1, 2].
+
+## Summary
+
+Forecasting becomes a regression when each moment is a row whose features were known at the time of the forecast. Lags must
+be at least as long as the horizon, and windows must end before the origin. Calendar features are always available.
+
+Trees do not extrapolate, and the target should therefore be expressed relative to a recent level. Every external input needs
+a check of the date at which it becomes known. For single short series statistical models remain a strong choice.
+
+## Try it Yourself
+
+```python
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+from sklearn.inspection import permutation_importance
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv", index_col="ds", parse_dates=True)["y"] / 1000
+base = y.shift(24)
+X = pd.DataFrame({"hour": y.index.hour, "weekday": y.index.dayofweek}, index=y.index)
+for k in (48, 168, 336): X[f"change_{k}"] = y.shift(k) - base
+X["weekday_of_base"] = (X["weekday"] - 1) % 7
+ok = X.notna().all(axis=1); a, b = ok & (y.index < "2012-04-25"), y.index >= "2012-04-25"
+m = HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, random_state=0).fit(X[a], (y - base)[a])
+print("mean error:", round(float(np.abs((y - base)[b] - m.predict(X[b])).mean()), 3), "GW")
+imp = permutation_importance(m, X[b], (y - base)[b], n_repeats=5, random_state=0, scoring="neg_mean_absolute_error").importances_mean
+print(pd.Series(imp, X.columns).sort_values(ascending=False).round(3).to_string())
+```
+
+```output
+mean error: 0.478 GW
+weekday            0.248
+change_168         0.206
+hour               0.107
+change_48          0.038
+change_336         0.018
+weekday_of_base   -0.011
+```
+
+Remove one feature after the other and find the smallest set that keeps the quality. Which feature is redundant by
+construction?
+
+## Exercise
+
+### 1. Allowed or not
+
+A forecast is made on Monday evening for the sales on Thursday. Which features are allowed: the sales on Tuesday, the mean of
+the last seven days up to Monday, the sales on Thursday of last week, the weather report of Thursday, the weather forecast of
+Monday for Thursday?
+
+<details>
+<summary>Solution</summary>
+
+Allowed are the mean up to Monday, the sales of last Thursday and the weather forecast of Monday. The sales on Tuesday and
+the measured weather of Thursday lie after the origin.
+</details>
+
+### 2. The smallest lag
+
+For a daily series a forecast for the days 1 to 14 is needed with one model for all horizons and no recursion. Which is the
+smallest allowed lag?
+
+<details>
+<summary>Solution</summary>
+
+14. For the farthest day only values up to 14 days earlier are known. With separate models for each horizon the near days
+    could use shorter lags (Chapter 21).
+</details>
+
+### 3. Finding leaks by a test
+
+Write a function that checks whether a feature builder uses future values. It changes all values after a time $T$ and
+examines whether the features of the rows up to $T + h - 1$ change, where $h$ is the horizon.
+
+```
+def leaks(build, y, T, h):
+    z = y.copy(); z.iloc[T:] = ...
+    a, b = build(y).iloc[:T + h], build(z).iloc[:T + h]
+    return [c for c in a if ...]
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import pandas as pd
+
+def leaks(build, y, T, h):
+    z = y.copy(); z.iloc[T:] = z.iloc[T:] + 1000
+    a, b = build(y).iloc[:T + h], build(z).iloc[:T + h]
+    return [c for c in a if not np.allclose(a[c], b[c], equal_nan=True)]
+
+def build(y):
+    return pd.DataFrame({"lag_1": y.shift(1), "lag_7": y.shift(7), "mean_7": y.rolling(7).mean(), "mean_7_shifted": y.shift(7).rolling(7).mean(),
+                         "scaled": (y.shift(7) - y.mean()) / y.std()})
+
+y = pd.Series(np.random.default_rng(0).normal(size=200))
+print("horizon 1:", leaks(build, y, 150, 1)); print("horizon 7:", leaks(build, y, 150, 7))
+```
+
+```output
+horizon 1: ['mean_7', 'scaled']
+horizon 7: ['lag_1', 'mean_7', 'scaled']
+```
+
+The scaling with the mean of the whole series is found as well. Such a test belongs to every pipeline for forecasts.
+</details>
+
+### 4. A window for the level
+
+For the demand series compute the error of the forecast "same hour of last week plus the difference between yesterday's mean
+and the mean of the same weekday a week earlier", and compare with the result of boosting.
+
+<details>
+<summary>Solution</summary>
+
+```python
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+
+y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv", index_col="ds", parse_dates=True)["y"] / 1000
+d = y.index.normalize(); daily = y.groupby(d).mean()
+change = (daily.shift(1) - daily.shift(8)).reindex(d).to_numpy()
+t = y.index >= "2012-04-25"
+for w in (0, 0.5, 0.75, 1): print(f"share {w:<4} of the change: mean error {np.abs(y - y.shift(168) - w * change)[t].mean():.3f} GW")
+```
+
+```output
+share 0    of the change: mean error 0.449 GW
+share 0.5  of the change: mean error 0.388 GW
+share 0.75 of the change: mean error 0.398 GW
+share 1    of the change: mean error 0.441 GW
+```
+
+A simple rule with one correction is a much stronger benchmark than the plain value of last week. The best share should be
+chosen on earlier data, and boosting must be compared with this rule.
+</details>
+
+## References
+
+1. S. Makridakis, E. Spiliotis and V. Assimakopoulos, "The M4 competition: 100,000 time series and 61 forecasting methods",
+   *International Journal of Forecasting* 36 (2020), 54–74,
+   [doi:10.1016/j.ijforecast.2019.04.014](https://doi.org/10.1016/j.ijforecast.2019.04.014). Statistical and machine learning
+   methods in comparison. Free.
+2. S. Makridakis, E. Spiliotis and V. Assimakopoulos, "M5 accuracy competition: results, findings, and conclusions",
+   *International Journal of Forecasting* 38 (2022), 1346–1364,
+   [doi:10.1016/j.ijforecast.2021.11.013](https://doi.org/10.1016/j.ijforecast.2021.11.013). Sales with prices and events,
+   won by boosting. Free.
+3. scikit-learn,
+   [Lagged features for time series forecasting](https://scikit-learn.org/stable/auto_examples/applications/plot_time_series_lagged_features.html)
+   and
+   [Time-related feature engineering](https://scikit-learn.org/stable/auto_examples/applications/plot_cyclical_feature_engineering.html).
+   Worked examples. Free.

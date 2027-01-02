@@ -1,0 +1,361 @@
+---
+course: time-series-forecasting
+chapter: 34-attention-foundation-models
+title: "Attention and Foundation Models"
+order: 34
+---
+
+## Looking back at the right moments
+
+To predict the sales of next Saturday, one looks at the last Saturdays and at earlier promotions, and not at every day with
+the same care. **Attention** is a layer that learns where to look. It is the core of the transformer, the architecture behind
+the language models. This last chapter describes how it is used for time series, and how models are trained that predict
+series which they have never seen.
+
+## Attention in short
+
+Each position of the series is described by a vector. From it three others are computed, a **query** (what am I looking for),
+a **key** (what do I contain) and a **value** (what do I pass on). The output at a position is a weighted mean of the values
+of all positions. The weight is large where the query matches the key,
+
+$$
+\operatorname{Attention}(Q, K, V) = \operatorname{softmax}\Bigl(\frac{QK^\top}{\sqrt d}\Bigr)V , \tag{1}
+$$
+
+where $d$ is the length of the vectors. The softmax function turns the products of each row into positive weights with the
+sum 1.
+
+Exponential smoothing is also a weighted mean of the past, with weights that depend only on the age. In attention the weights
+depend on the content. In the following example the key and the query are the position within the week and the age, and the
+weights concentrate on the same weekday.
+
+```python
+import numpy as np
+import torch
+from torch import nn
+
+t = np.arange(28); describe = lambda t: np.stack([np.sin(2 * np.pi * t / 7), np.cos(2 * np.pi * t / 7)], axis=-1)
+query = describe(np.array([28])); weights = np.exp(6 * query @ describe(t).T - 0.03 * (28 - t)); weights /= weights.sum()
+print("weights of the last 14 days:", weights[0, 14:].round(2))
+sales = np.array([10, 12, 11, 13, 18, 25, 8])[t % 7] + np.random.default_rng(0).normal(0, 1, 28)
+print(f"weighted mean {(weights @ sales)[0]:.1f}, value to be expected on this weekday 10")
+```
+
+```output
+weights of the last 14 days: [0.22 0.02 0.   0.   0.   0.   0.03 0.27 0.03 0.   0.   0.   0.   0.03]
+weighted mean 10.2, value to be expected on this weekday 10
+```
+
+## Patches
+
+The first transformers for time series treated each time step as one element, as each word in a text. This was not
+successful. A single value carries little information, and the cost of (1) grows with the square of the number of elements.
+
+**PatchTST** cuts the series into short pieces, the **patches**, for example of eight values, and each patch becomes one
+element [1]. A patch has a shape, such as a rise or a peak, and can be compared with other patches in a meaningful way. With
+96 values there are only 12 elements instead of 96, and the attention needs 64 times fewer comparisons. In addition each
+series is standardized by its own mean and standard deviation before it enters the network.
+
+![A series divided into patches that are compared by attention](/figures/time-series-forecasting/patches.png)
+*Figure 1. A window of 96 values, divided into 12 patches. Each patch is turned into a vector, and the attention relates them to each other. The thickness of the lines indicates the weights schematically. (Simulated data.)*
+
+```python
+L, H, P = 96, 24, 8
+
+class PatchModel(nn.Module):
+    def __init__(self, d=64, layers=2):
+        super().__init__(); n = L // P
+        self.embed = nn.Linear(P, d); self.position = nn.Parameter(0.02 * torch.randn(n, d))
+        layer = nn.TransformerEncoderLayer(d, nhead=4, dim_feedforward=128, dropout=0.0, batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False); self.head = nn.Linear(n * d, H)
+
+    def forward(self, x):
+        m, s = x.mean(dim=1, keepdim=True), x.std(dim=1, keepdim=True) + 1e-4
+        z = self.embed(((x - m) / s).reshape(len(x), -1, P)) + self.position                # one vector for each patch
+        return self.head(self.encoder(z).flatten(1)) * s + m
+
+torch.manual_seed(0); torch.set_num_threads(2); net = PatchModel()
+print("weights:", sum(p.numel() for p in net.parameters()), "  output:", tuple(net(torch.randn(5, L)).shape))
+```
+
+```output
+weights: 86744   output: (5, 24)
+```
+
+## The debate about linear models
+
+In 2022 several transformers had been published that claimed great progress on a handful of data sets. Zeng and others then
+showed that a single linear layer, as in Chapter 33, was better than all of them on the same data [2]. The paper had a
+healthy effect. Later models such as PatchTST are compared with the linear map, and they exceed it by a moderate margin on
+larger data sets.
+
+The reason for the strength of the linear map is that many benchmark series are dominated by stable seasons and trends, which
+a linear function continues well. Attention is superior where the relation between past and future depends on the situation,
+and where enough data are available to learn it.
+
+## Models with many kinds of inputs
+
+Practical forecasts use static attributes, such as the kind of a shop, inputs known in the future, such as holidays, and
+inputs known only for the past, such as the weather. The **Temporal Fusion Transformer** has separate paths for the three
+kinds [3]. Small networks with gates choose the useful variables at each time, a recurrent layer processes the local pattern,
+and attention finds distant relevant moments. The output consists of quantiles for all horizons. The weights of the variables
+and of the attention can be displayed and give hints about what the model uses. They are not a proof of an influence.
+
+## Foundation models
+
+Until now each model was trained on the data that it should predict. A large language model works differently. It is trained
+once on an enormous collection of texts and then used for new tasks without further training. The same idea has been applied
+to time series since 2023. A **foundation model** for forecasting is trained on hundreds of thousands of series from many
+fields, often together with artificial ones. It then receives the past of a new series and continues it. This is called a
+**zero-shot** forecast.
+
+It seems strange that sales could be predicted from a training on temperatures and traffic. What the model learns is not the
+content, but the general way in which series behave: seasons repeat, levels move slowly, noise should be averaged, and trends
+often fade. It is a forecaster with much experience who sees a new series for the first time.
+
+We build such a model in miniature. It is trained only on artificial series with random seasons, levels, trends and noise. No
+real value is ever shown to it.
+
+```python
+rng = np.random.default_rng(0)
+def artificial(n):
+    t = np.arange(L + H); period = rng.choice([4, 6, 7, 12, 24], n)[:, None]; phase = t + rng.integers(0, 24, (n, 1))
+    season = sum(rng.normal(0, k**-0.7, (n, 1)) * np.sin(2 * np.pi * k * phase / period + rng.uniform(0, 2 * np.pi, (n, 1))) for k in range(1, 5))
+    level = (rng.normal(size=(n, L + H)) * rng.choice([0.02, 0.1, 0.3], (n, 1))).cumsum(axis=1)
+    trend = rng.normal(0, 0.02, (n, 1)) * t * (rng.random((n, 1)) < 0.6)
+    noise = rng.normal(size=(n, L + H)) * rng.choice([0.05, 0.2, 0.6], (n, 1))
+    return torch.tensor(season * rng.choice([0.3, 1, 2], (n, 1)) + level + trend + noise, dtype=torch.float32)
+
+steps = 800; optimizer = torch.optim.AdamW(net.parameters(), lr=3e-3); plan = torch.optim.lr_scheduler.OneCycleLR(optimizer, 3e-3, steps); losses = []
+for step in range(steps):
+    batch = artificial(128); x, y = batch[:, :L], batch[:, L:]
+    loss = ((net(x) - y) / (x.std(dim=1, keepdim=True) + 1e-4)).abs().mean()
+    optimizer.zero_grad(); loss.backward(); optimizer.step(); plan.step(); losses.append(loss.item())
+print("mean loss in the steps 1-50, 351-400, 751-800:", [round(float(np.mean(losses[a:b])), 2) for a, b in ((0, 50), (350, 400), (750, 800))])
+```
+
+```output
+mean loss in the steps 1-50, 351-400, 751-800: [0.94, 0.52, 0.5]
+```
+
+Now the model is applied to three real series that we know: the turnover of the electrical industry, the carbon dioxide, and
+the hourly demand for electricity.
+
+```python
+from pathlib import Path
+import pandas as pd
+import statsmodels.api as sm
+from statsmodels.datasets import co2, elec_equip
+
+real = {"turnover": (elec_equip.load_pandas().data.iloc[:, 0].to_numpy(), 12, 4),
+        "carbon dioxide": (co2.load_pandas().data["co2"].resample("MS").mean().interpolate().to_numpy(), 12, 12),
+        "hourly demand": (pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv")["y"].to_numpy() / 1000, 24, 24)}
+print("mean absolute error for 24 steps    last period repeated    model without training on real data")
+for name, (y, m, step) in real.items():
+    o = range(L, len(y) - H + 1, step); X = np.stack([y[i - L:i] for i in o]); Z = np.stack([y[i:i + H] for i in o])
+    with torch.no_grad(): f = net(torch.tensor(X, dtype=torch.float32)).numpy()
+    print(f"{name:<31} {np.abs(np.tile(X[:, -m:], (1, 24 // m)) - Z).mean():>20.2f} {np.abs(f - Z).mean():>37.2f}")
+```
+
+```output
+mean absolute error for 24 steps    last period repeated    model without training on real data
+turnover                                        8.63                                  7.65
+carbon dioxide                                  2.13                                  0.90
+hourly demand                                   0.70                                  0.82
+```
+
+![Forecasts of the small pretrained model for three real series](/figures/time-series-forecasting/zero-shot.png)
+*Figure 2. Forecasts for 24 steps by the small model, which was trained only on artificial series. It continues the season and the trend of series that it has never seen.*
+
+For the turnover and the carbon dioxide the model is better than the repetition of the last period. Nobody told it the length
+of the season. For the hourly demand it is not, since a window of four days contains no information about the weekly pattern.
+
+## Existing foundation models
+
+The published models follow the same plan with many millions of weights and real data. **Chronos** turns the values into a
+limited set of symbols and uses the architecture of a language model [4]. **TimesFM** of Google works with patches, and
+**Moirai** of Salesforce can handle several related series. Their weights are freely available, and a forecast needs a few
+lines of code.
+
+On public benchmarks they are about as good as the best models that were trained for each data set, without any fitting.
+Several points call for care.
+
+- *Hidden test data.* Public series may have been part of the training. An honest evaluation uses data that were created
+  after the training or are not public.
+- *External inputs.* Many of these models see only the series itself. Promotions, prices and holidays are often more
+  important than a better extrapolation.
+- *Cost.* A large network needs more computing power than exponential smoothing, and for simple monthly series the gain is
+  often small.
+
+They are a good choice for a fast start, for new series with a short history, and as a strong benchmark. Before they are
+used, they must win the same backtest as every other method.
+
+## Which method for which task?
+
+The course ends with a summary of its methods. The table is a starting point, and the backtest decides.
+
+| Situation | First candidates |
+|---|---|
+| Every series | naive, seasonal naive (Chapter 8) |
+| Few monthly or quarterly series | exponential smoothing, ARIMA, their average (Chapters 11–18, 23) |
+| Known causes, holidays, prices | regression with ARIMA errors (Chapter 19) |
+| Several long seasons | MSTL, Fourier terms, boosting (Chapters 7, 19, 20) |
+| Many related series with inputs | global boosting (Chapter 22) |
+| Thousands of series, distributions | DeepAR, N-BEATS, transformers (Chapters 32–34) |
+| Short history, no time for fitting | foundation models |
+| Risk and volatility | GARCH (Chapter 28) |
+| Intervals for any of them | conformal methods (Chapter 31) |
+
+**Example 1.** A logistics company compares six methods for 3,000 depots over one year. The seasonal naive rule has a MASE of 0.98,
+exponential smoothing 0.86, a foundation model without training 0.83, boosting with holidays and contracts 0.74, and a
+transformer 0.75. The mean of the last two reaches 0.71. The company introduces boosting alone, since it can be retrained in
+ten minutes, and keeps the smoothing as a fallback for days on which the inputs are missing.
+
+## Summary
+
+Attention forms weighted means of the past with weights that depend on the content. For time series it works on patches of
+several values and on standardized windows. Linear maps are a necessary benchmark for such models.
+
+Foundation models are trained once on many series and predict new ones without fitting. They have learned general patterns
+such as seasons and trends. Their quality must be examined on data that were not part of the training, and they usually
+ignore external causes.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); n = 400; t = np.arange(n)          # attention on past windows: a forecast without any training
+y = 10 * np.sin(2 * np.pi * t / 23) * (1 + 0.5 * np.sin(2 * np.pi * t / 140)) + rng.normal(0, 1, n)
+def attention_forecast(y, P, H, temperature):
+    past = np.array([y[i:i + P] for i in range(len(y) - P - H + 1)]); future = np.array([y[i + P:i + P + H] for i in range(len(past))])
+    a, q = past - past.mean(axis=1, keepdims=True), y[-P:] - y[-P:].mean()
+    w = -((a - q)**2).mean(axis=1) / temperature; w = np.exp(w - w.max()); w /= w.sum()
+    return w @ (future - past.mean(axis=1, keepdims=True)) + y[-P:].mean()
+for temperature in (0.01, 1, 10, 1000):
+    e = [np.abs(y[o:o + 12] - attention_forecast(y[:o], 24, 12, temperature)).mean() for o in range(250, 388, 6)]
+    print(f"temperature {temperature:<5}: mean error {np.mean(e):.2f}")
+```
+
+```output
+temperature 0.01 : mean error 1.12
+temperature 1    : mean error 1.10
+temperature 10   : mean error 1.93
+temperature 1000 : mean error 6.18
+```
+
+The keys are past windows, the values are their continuations, and the query is the latest window. What happens for a very
+small and for a very large temperature?
+
+## Exercise
+
+### 1. Counting comparisons
+
+A window has 512 values. How many pairs are compared by the attention with single steps and with patches of 16 values?
+
+<details>
+<summary>Solution</summary>
+
+$512^2 = 262{,}144$ against $32^2 = 1{,}024$, a factor of 256.
+</details>
+
+### 2. Attention by hand
+
+A query has the products 2, 0 and 2 with three keys (already divided by $\sqrt d$). The values are 10, 50 and 20. Compute the
+output.
+
+<details>
+<summary>Solution</summary>
+
+$e^2 = 7.39$ and $e^0 = 1$. The weights are $0.468, 0.063, 0.468$, and the output is
+$0.468 \cdot 10 + 0.063 \cdot 50 + 0.468 \cdot 20 \approx 17.2$.
+</details>
+
+### 3. Smoothing as attention
+
+Show that exponential smoothing of a long series is attention with products that depend only on the age. Which product
+belongs to the age $j$?
+
+```
+scores = j * np.log(1 - alpha)
+weights = softmax(scores)
+```
+
+<details>
+<summary>Solution</summary>
+
+The weights $\alpha(1-\alpha)^j$ are proportional to $e^{j\ln(1-\alpha)}$, and the softmax normalizes them.
+
+```python
+import numpy as np
+
+y = np.random.default_rng(0).normal(size=200).cumsum(); alpha = 0.3; level = y[0]
+for v in y: level += alpha * (v - level)
+j = np.arange(200)[::-1]; w = np.exp(j * np.log(1 - alpha)); w /= w.sum()
+print(round(float(level), 4), round(float(w @ y), 4))
+```
+
+```output
+3.1838 3.1838
+```
+</details>
+
+### 4. A suspicious benchmark
+
+A vendor shows that a pretrained model is better than your methods on the M4 data and on the demand for electricity in
+Victoria. Which questions do you ask, and how do you organize your own test?
+
+<details>
+<summary>Solution</summary>
+
+Were these public data part of the training? Were the competing methods tuned with the same care? Were the same horizons,
+origins and measures used? The own test takes series that are not public, origins after the publication of the model, the
+backtest and the measure of the real task, and the simple rules as well as the present method for comparison. The cost of
+computing and the missing external inputs belong to the evaluation.
+</details>
+
+## Under the Trench
+
+Rare and advanced topics you should at least know the name of. You won't need them daily, but you'll stop being surprised
+when you meet them.
+
+- **Prophet** — a regression with a piecewise linear trend, Fourier seasons and holidays, popular because it needs little
+  tuning, and often beaten by exponential smoothing.
+- **Hierarchical reconciliation** — adjusts the forecasts of products, regions and totals so that they add up, for example
+  with the method MinT.
+- **Dynamic time warping** — a distance between series that allows stretching and shifting in time, used for clustering and
+  the classification of series.
+- **Change-point detection** — finds the moments at which the level, the trend or the variance of a series changes, for
+  example with the algorithm PELT.
+- **Croston and TSB** — methods for intermittent demand that separate the size of a demand from its frequency; TSB also
+  handles products that fade out.
+- **Spectral analysis** — describes a series by the strength of its frequencies, computed with the Fourier transform.
+- **Wavelets** — split a series into components that are local in time as well as in frequency, for signals whose rhythm
+  changes.
+- **Long memory (ARFIMA)** — differences of a fractional order for series whose autocorrelations fall extremely slowly.
+- **Regime switching** — models that change between hidden states, such as boom and recession, with probabilities of a Markov
+  chain.
+- **Gaussian processes** — Bayesian regression over time with kernels for trend, season and noise, suitable for short and
+  irregular series.
+- **Temporal point processes** — models for the times of single events, such as the Hawkes process for earthquakes or trades.
+- **Nowcasting** — estimates the present before the official data arrive, from early indicators with different frequencies.
+
+## References
+
+1. Y. Nie, N. H. Nguyen, P. Sinthong and J. Kalagnanam, "A time series is worth 64 words: long-term forecasting with
+   transformers", *International Conference on Learning Representations* (2023),
+   [arXiv:2211.14730](https://arxiv.org/abs/2211.14730). PatchTST. Free.
+2. A. Zeng, M. Chen, L. Zhang and Q. Xu, "Are transformers effective for time series forecasting?", *AAAI Conference on
+   Artificial Intelligence* (2023), [arXiv:2205.13504](https://arxiv.org/abs/2205.13504). The comparison with linear maps.
+   Free.
+3. B. Lim, S. Ö. Arık, N. Loeff and T. Pfister, "Temporal fusion transformers for interpretable multi-horizon time series
+   forecasting", *International Journal of Forecasting* 37 (2021), 1748–1764,
+   [doi:10.1016/j.ijforecast.2021.03.012](https://doi.org/10.1016/j.ijforecast.2021.03.012). Free version at
+   [arXiv:1912.09363](https://arxiv.org/abs/1912.09363).
+4. A. F. Ansari and others, "Chronos: learning the language of time series" (2024),
+   [arXiv:2403.07815](https://arxiv.org/abs/2403.07815). Free, with code and weights.
+5. A. Das, W. Kong, R. Sen and Y. Zhou, "A decoder-only foundation model for time-series forecasting" (2024),
+   [arXiv:2310.10688](https://arxiv.org/abs/2310.10688). TimesFM. Free.
+6. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*,
+   [Chapter 11, Forecasting hierarchical and grouped time series](https://otexts.com/fpp3/hierarchical.html). For the second
+   topic of the last section. Free online.

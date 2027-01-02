@@ -1,0 +1,367 @@
+---
+course: time-series-forecasting
+chapter: 28-garch
+title: "GARCH and Volatility Forecasts"
+order: 28
+---
+
+## A memory for the variance
+
+An ARCH model needs ten or more parameters to describe how slowly the volatility of a market calms down. Tim Bollerslev found
+a much shorter form in 1986 [1]. The variance of today depends on the last shock and on the variance of yesterday,
+
+$$
+\sigma_t^2 = \omega + \alpha\,\varepsilon_{t-1}^2 + \beta\,\sigma_{t-1}^2 . \tag{1}
+$$
+
+The model is called GARCH(1, 1), with the G for "generalized". The step from ARCH to GARCH resembles that from a long
+autoregression to ARMA. The variance of yesterday already contains all earlier shocks. Inserting (1) into itself gives
+
+$$
+\sigma_t^2 = \frac{\omega}{1 - \beta} + \alpha\sum_{j=1}^{\infty}\beta^{j-1}\varepsilon_{t-j}^2 , \tag{2}
+$$
+
+which is an ARCH model with infinitely many lags and weights that fall exponentially. The idea is the one of exponential
+smoothing, applied to squares.
+
+```python
+import warnings
+import numpy as np
+import arch.data.sp500
+from arch import arch_model
+from scipy.optimize import minimize
+from statsmodels.stats.diagnostic import acorr_ljungbox
+
+warnings.simplefilter("ignore")
+r = 100 * np.log(arch.data.sp500.load()["Adj Close"]).diff().dropna(); x = r.to_numpy()
+
+def garch_variance(e, omega, alpha, beta):
+    v = np.empty(len(e)); v[0] = np.mean(e**2)
+    for t in range(1, len(e)): v[t] = omega + alpha * e[t - 1]**2 + beta * v[t - 1]
+    return v
+
+def nll(p):
+    e = x - p[0]; v = garch_variance(e, *p[1:]); return 0.5 * np.mean(np.log(2 * np.pi * v) + e**2 / v)
+
+own = minimize(nll, [0.05, 0.05, 0.1, 0.85], bounds=[(None, None), (1e-5, None), (1e-5, 0.5), (0.3, 0.999)], method="L-BFGS-B").x
+m = arch_model(r, vol="GARCH", p=1, q=1).fit(disp="off"); z = m.resid / m.conditional_volatility
+print("own:  mu {:.3f}, omega {:.3f}, alpha {:.3f}, beta {:.3f}".format(*own)); print("arch: mu {:.3f}, omega {:.3f}, alpha {:.3f}, beta {:.3f}".format(*m.params))
+print(f"AIC {m.aic:.0f}, ARCH(10) {arch_model(r, vol='ARCH', p=10).fit(disp='off').aic:.0f};  Ljung-Box test of the squared standardized residuals p = {acorr_ljungbox(z**2, lags=[10])['lb_pvalue'].iloc[0]:.2f}")
+```
+
+```output
+own:  mu 0.052, omega 0.018, alpha 0.102, beta 0.885
+arch: mu 0.052, omega 0.018, alpha 0.102, beta 0.885
+AIC 13891, ARCH(10) 13920;  Ljung-Box test of the squared standardized residuals p = 0.14
+```
+
+With three parameters for the variance the model is better than ARCH with eleven. The values are typical of daily returns.
+$\beta$ is near 0.9 and $\alpha$ near 0.1.
+
+![Returns of the S&P 500 with a band of two conditional standard deviations](/figures/time-series-forecasting/garch-volatility.png)
+*Figure 1. Returns of the S&P 500 from 2006 to 2012 with a band of two standard deviations according to GARCH(1, 1). The band widens within days at the start of a crisis and narrows over months.*
+
+## Persistence
+
+The sum $\alpha + \beta$ is called the **persistence**. Taking expectations in (1) shows that the long-term variance is
+
+$$
+\bar\sigma^2 = \frac{\omega}{1 - \alpha - \beta} , \tag{3}
+$$
+
+and the distance from it shrinks by the factor $\alpha + \beta$ per day. The half-life of a deviation is
+$\ln 0.5/\ln(\alpha + \beta)$ days.
+
+```python
+mu, omega, alpha, beta = m.params; persistence = alpha + beta
+print(f"persistence {persistence:.3f}, half-life {np.log(0.5) / np.log(persistence):.0f} days, long-term volatility {np.sqrt(omega / (1 - persistence)):.2f}% per day, sample {r.std():.2f}%")
+```
+
+```output
+persistence 0.987, half-life 54 days, long-term volatility 1.18% per day, sample 1.20%
+```
+
+If the sum is 1, the model is called integrated. Shocks then never fade. With $\omega = 0$ it is an exponential smoothing of
+the squared returns, which is known as the RiskMetrics method with $\beta = 0.94$.
+
+## Forecasts of the variance
+
+The variance of tomorrow follows directly from (1). For longer horizons the unknown $\varepsilon^2$ is replaced by its
+expected value, which is the variance, and the forecast returns to the long-term mean,
+
+$$
+\hat\sigma^2_{T+h} = \bar\sigma^2 + (\alpha + \beta)^{h-1}\bigl(\sigma^2_{T+1} - \bar\sigma^2\bigr) . \tag{4}
+$$
+
+For a period of $H$ days the variances are added. The common rule to multiply the daily volatility by $\sqrt H$ is correct
+only if the present volatility equals the long-term one.
+
+```python
+import pandas as pd
+
+for day in ("2008-10-31", "2017-07-31"):
+    k = r.index.get_indexer([pd.Timestamp(day)], method="ffill")[0]; f = m.forecast(start=k, horizon=250, reindex=False).variance.iloc[0].to_numpy()
+    print(f"{day}: volatility per day in 1, 20, 100, 250 days {np.sqrt(f[[0, 19, 99, 249]]).round(2)};  next 250 days together {np.sqrt(f.sum()):.0f}%, with the square root rule {np.sqrt(250 * f[0]):.0f}%")
+```
+
+```output
+2008-10-31: volatility per day in 1, 20, 100, 250 days [4.48 4.   2.57 1.46];  next 250 days together 42%, with the square root rule 71%
+2017-07-31: volatility per day in 1, 20, 100, 250 days [0.48 0.69 1.03 1.16];  next 250 days together 16%, with the square root rule 8%
+```
+
+After the crash of October 2008 the rule exaggerates the yearly risk greatly, and in the calm summer of 2017 it understates
+it.
+
+## Bad news counts more
+
+After a fall of the market the volatility rises more than after a rise of the same size. The symmetric formula (1) cannot
+express this. The **GJR model** adds a term that acts only for negative shocks,
+
+$$
+\sigma_t^2 = \omega + (\alpha + \gamma\,I_{t-1})\,\varepsilon_{t-1}^2 + \beta\,\sigma_{t-1}^2 , \tag{5}
+$$
+
+with $I_{t-1} = 1$ if $\varepsilon_{t-1} < 0$ and 0 otherwise.
+
+The normal distribution for $z_t$ can be replaced too. The standardized residuals still have heavier tails, and a **Student
+distribution** with an estimated number of degrees of freedom fits better.
+
+```python
+models = {"GARCH, normal": {}, "GARCH, Student": dict(dist="t"), "GJR, normal": dict(o=1), "GJR, Student": dict(o=1, dist="t"), "GJR, skewed Student": dict(o=1, dist="skewt")}
+fits = {k: arch_model(r, p=1, q=1, **v).fit(disp="off") for k, v in models.items()}
+for k, f in fits.items(): print(f"{k:<20} AIC {f.aic:8.0f}")
+p = fits["GJR, Student"].params
+print(f"effect of a shock on the next variance: {p['alpha[1]']:.3f} if positive, {p['alpha[1]'] + p['gamma[1]']:.3f} if negative;  degrees of freedom {p['nu']:.1f}")
+```
+
+```output
+GARCH, normal        AIC    13891
+GARCH, Student       AIC    13679
+GJR, normal          AIC    13674
+GJR, Student         AIC    13509
+GJR, skewed Student  AIC    13466
+effect of a shock on the next variance: 0.000 if positive, 0.181 if negative;  degrees of freedom 7.5
+```
+
+![Variance of the next day as a function of the shock for GARCH and GJR](/figures/time-series-forecasting/news-impact.png)
+*Figure 2. Volatility of the next day after shocks of different size, starting from the average level. In the asymmetric model positive shocks have almost no influence.*
+
+## Judging a volatility forecast
+
+The true volatility cannot be observed, even afterwards. Only one return per day is known, and its square is an unbiased but
+extremely noisy estimate of the variance. An $R^2$ of a few percent between forecasts and squared returns is therefore normal
+and no proof of a bad model. With data within the day a much better estimate is available, the **realized variance**, the sum
+of the squared returns over short intervals.
+
+For the comparison of models one must choose a loss that gives the correct order in spite of the noise. Patton showed that
+the mean squared error of the variances and the **QLIKE** loss have this property [2],
+
+$$
+\text{QLIKE} = \frac1n\sum_t\Bigl(\ln\hat\sigma_t^2 + \frac{\varepsilon_t^2}{\hat\sigma_t^2}\Bigr) . \tag{6}
+$$
+
+The mean absolute error between the standard deviations, for example, does not have it and prefers forecasts that are too
+low.
+
+```python
+split = "2010-01-01"; n = int((r.index < split).sum()); test = r[r.index >= split]; rows = {}
+def oos(**kw):
+    am = arch_model(r, p=1, q=1, **kw); f = am.fit(last_obs=split, disp="off"); return f.forecast(start=split, horizon=1, reindex=False).variance.iloc[:, 0]
+forecasts = {"constant": pd.Series(r[:n].var(), test.index), "last 250 days": r.rolling(250).var().shift(1)[test.index], "last 20 days": r.rolling(20).var().shift(1)[test.index]}
+for k, kw in (("GARCH", {}), ("GJR, Student", dict(o=1, dist="t"))): f = oos(**kw); forecasts[k] = pd.Series(np.r_[np.nan, f.to_numpy()[:-1]], f.index).reindex(test.index)
+ok = pd.concat(forecasts, axis=1).notna().all(axis=1)
+print("QLIKE on the days from 2010 to 2018"); [print(f"{k:<15} {np.mean(np.log(f[ok]) + test[ok]**2 / f[ok]):.3f}") for k, f in forecasts.items()];
+```
+
+```output
+QLIKE on the days from 2010 to 2018
+constant        1.114
+last 250 days   0.850
+last 20 days    0.741
+GARCH           0.608
+GJR, Student    0.566
+```
+
+Hansen and Lunde compared 330 models on exchange rates and shares [3]. For exchange rates none was significantly better than
+GARCH(1, 1). For shares the asymmetric models were superior, which agrees with the result here.
+
+## Value at risk
+
+The best-known application is the **value at risk**, VaR. It is the loss that is exceeded only with a given small
+probability, such as 1%. From a forecast of the volatility and the quantile $q$ of the standardized residuals it follows as
+
+$$
+\text{VaR}_t = -(\mu + \sigma_t\,q_{0.01}) . \tag{7}
+$$
+
+The check is simple. Over many days the loss should exceed the VaR on 1% of the days, and the exceedances should not cluster.
+
+```python
+vol = np.sqrt(forecasts["GJR, Student"]); hist = fits["GJR, Student"]
+train = arch_model(r[:n], p=1, o=1, q=1, dist="t").fit(disp="off"); q = np.quantile(train.resid / train.conditional_volatility, 0.01)
+for name, var in (("constant, normal", -(r[:n].mean() - 2.326 * r[:n].std())), ("GJR, normal", 2.326 * vol), ("GJR, quantile of the residuals", -q * vol)):
+    print(f"{name:<31} exceeded on {np.mean(test[ok] < -(var if np.isscalar(var) else var[ok])):.2%} of the days")
+```
+
+```output
+constant, normal                exceeded on 0.71% of the days
+GJR, normal                     exceeded on 2.17% of the days
+GJR, quantile of the residuals  exceeded on 1.81% of the days
+```
+
+The constant value was estimated from years that include the crisis. It is exceeded somewhat too rarely on the whole, since
+it is needlessly high in calm years. With the normal quantile the limit is exceeded twice as often as it should be. The
+quantile of the standardized residuals comes closer to 1% and does not reach it.
+
+**Example 1.** An insurance company limits the risk of its share portfolio to a VaR of 10 million euros. In a calm period the
+model shows 6 million, and the portfolio is enlarged. A month later the volatility doubles within a week, the VaR rises to 15
+million, and shares must be sold at falling prices. Many companies do the same at the same time, which increases the
+volatility further. The supervisory authority therefore also demands a **stressed** value, computed with the volatility of
+the worst known year.
+
+## Limits
+
+GARCH reacts to shocks and does not foresee them. On the day on which a crisis begins it is as surprised as any other model.
+Its parameters are estimated from long samples, with a thousand days as a reasonable minimum. Changes of the long-term level,
+as after a reform of the market, look like a persistence near 1. For many assets at once the covariances are needed too, and
+the number of parameters grows quickly.
+
+## Summary
+
+In the GARCH(1, 1) model the variance depends on the last squared shock and on the last variance. Three parameters describe
+the long memory of the volatility. The sum $\alpha + \beta$ determines how fast the forecasts return to the long-term level.
+
+Asymmetric terms and heavy-tailed distributions improve the description of share returns. Volatility forecasts are compared
+with the QLIKE loss, as the true volatility is not observed. The value at risk combines the forecast with a quantile and is
+checked by counting the exceedances.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import arch.data.sp500, arch.data.vix
+from arch import arch_model
+
+r = 100 * np.log(arch.data.sp500.load()["Adj Close"]).diff().dropna()
+v = arch_model(r, p=1, o=1, q=1, dist="t").fit(disp="off").conditional_volatility * np.sqrt(252)
+vix = arch.data.vix.load().iloc[:, 0].reindex(r.index).dropna(); v = v[vix.index]
+print("yearly volatility of the model and the index VIX from 2014 on, correlation", np.corrcoef(v, vix)[0, 1].round(2))
+for day in ("2014-07-02", "2015-08-24", "2017-11-03", "2018-12-24"): print(day, f"model {v[day]:.0f}%, VIX {vix[day]:.0f}%")
+print(f"mean: model {v.mean():.1f}%, VIX {vix.mean():.1f}%")
+```
+
+```output
+yearly volatility of the model and the index VIX from 2014 on, correlation 0.84
+2014-07-02 model 8%, VIX 11%
+2015-08-24 model 28%, VIX 41%
+2017-11-03 model 7%, VIX 9%
+2018-12-24 model 31%, VIX 36%
+mean: model 13.0%, VIX 14.9%
+```
+
+The VIX is computed from the prices of options and shows the volatility that the market expects for the next month. Why might
+it lie above the model on average?
+
+## Exercise
+
+### 1. One step
+
+$\omega = 0.02$, $\alpha = 0.1$, $\beta = 0.88$, yesterday's variance was 1.0 and the shock $-3$. Compute the variance of
+today, the long-term variance and the half-life.
+
+<details>
+<summary>Solution</summary>
+
+$0.02 + 0.9 + 0.88 = 1.80$. The long-term variance is $0.02/0.02 = 1$, and the half-life $\ln 0.5/\ln 0.98 \approx 34$ days.
+</details>
+
+### 2. Forecast formula
+
+Derive (4) from (1) and (3).
+
+<details>
+<summary>Solution</summary>
+
+For $h \ge 2$ the expected value of $\varepsilon_{T+h-1}^2$ is $\hat\sigma^2_{T+h-1}$, and (1) gives
+$\hat\sigma^2_{T+h} = \omega + (\alpha + \beta)\hat\sigma^2_{T+h-1}$. With $\omega = (1 - \alpha - \beta)\bar\sigma^2$ this
+becomes $\hat\sigma^2_{T+h} - \bar\sigma^2 = (\alpha+\beta)(\hat\sigma^2_{T+h-1} - \bar\sigma^2)$. Applying it $h - 1$ times
+gives (4).
+</details>
+
+### 3. Simulation and recovery
+
+Simulate 3,000 days of a GARCH(1, 1) process with $\omega = 0.05$, $\alpha = 0.08$, $\beta = 0.9$ and estimate the
+parameters. Repeat this with 300 days and compare.
+
+```
+for t in range(1, n):
+    v[t] = ...
+    e[t] = np.sqrt(v[t]) * rng.normal()
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from arch import arch_model
+
+rng = np.random.default_rng(0)
+def simulate(n, omega=0.05, alpha=0.08, beta=0.9):
+    e = np.zeros(n + 200); v = omega / (1 - alpha - beta)
+    for t in range(1, n + 200): v = omega + alpha * e[t - 1]**2 + beta * v; e[t] = np.sqrt(v) * rng.normal()
+    return e[200:]
+
+for n in (3000, 300):
+    P = np.array([arch_model(simulate(n), mean="Zero").fit(disp="off", show_warning=False).params for _ in range(30)])
+    print(f"{n:>4} days: alpha {P[:, 1].mean():.3f} (spread {P[:, 1].std():.3f}), beta {P[:, 2].mean():.3f} (spread {P[:, 2].std():.3f})")
+```
+
+```output
+3000 days: alpha 0.079 (spread 0.012), beta 0.898 (spread 0.014)
+ 300 days: alpha 0.085 (spread 0.041), beta 0.864 (spread 0.060)
+```
+
+One year of data is not enough to estimate $\beta$.
+</details>
+
+### 4. Returns over several days
+
+Use the fitted GARCH model to simulate the sum of the next 10 returns from a calm and from a stormy start. Compare the 1%
+quantile with that of a normal distribution with the same variance.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); omega, alpha, beta = 0.02, 0.1, 0.88
+for name, v0 in (("calm", 0.3), ("stormy", 9.0)):
+    v = np.full(200000, v0); total = np.zeros(200000)
+    for _ in range(10):
+        e = np.sqrt(v) * rng.normal(size=len(v)); total += e; v = omega + alpha * e**2 + beta * v
+    print(f"{name:<7} standard deviation {total.std():.2f}%, 1% quantile {np.quantile(total, 0.01):.2f}%, normal {-2.326 * total.std():.2f}%")
+```
+
+```output
+calm    standard deviation 1.89%, 1% quantile -4.58%, normal -4.40%
+stormy  standard deviation 9.12%, 1% quantile -22.47%, normal -21.22%
+```
+
+The sum has heavier tails than a normal distribution, although each day is normal given its variance, since the variance
+itself is random.
+</details>
+
+## References
+
+1. T. Bollerslev, "Generalized autoregressive conditional heteroskedasticity", *Journal of Econometrics* 31 (1986), 307–327,
+   [doi:10.1016/0304-4076(86)90063-1](https://doi.org/10.1016/0304-4076%2886%2990063-1). The original paper.
+2. A. J. Patton, "Volatility forecast comparison using imperfect volatility proxies", *Journal of Econometrics* 160 (2011),
+   246–256, [doi:10.1016/j.jeconom.2010.03.034](https://doi.org/10.1016/j.jeconom.2010.03.034). Which losses give the correct
+   order of the models.
+3. P. R. Hansen and A. Lunde, "A forecast comparison of volatility models: does anything beat a GARCH(1,1)?", *Journal of
+   Applied Econometrics* 20 (2005), 873–889, [doi:10.1002/jae.800](https://doi.org/10.1002/jae.800). The comparison of 330
+   models.
+4. K. Sheppard, [arch: documentation](https://arch.readthedocs.io/en/latest/). Estimation, forecasts and value at risk in
+   Python. Free.

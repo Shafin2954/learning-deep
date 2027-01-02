@@ -240,34 +240,35 @@ of groups. **No ready-made models for the core.** *Uses:* ch. 1–40.
 ---
 
 ### 6. Time Series & Forecasting
-1. Time-series structure: trend, seasonality, noise
-2. Stationarity, differencing, ACF/PACF ●
-3. Decomposition (classical, STL) ●
-4. Exponential smoothing: simple → Holt → Holt-Winters ●
-5. ARIMA / SARIMA / SARIMAX ●
-6. Backtesting: rolling-origin / time-series CV ●
-7. Feature-based ML forecasting (lags, windows, calendar) ●
-8. Gradient boosting for time series
-9. Multivariate: VAR; Granger causality
-10. Volatility: ARCH / GARCH
-11. Prediction intervals & forecast calibration ●
-12. Deep forecasting: DeepAR, N-BEATS/N-HiTS, TFT ●
+Written in the book style of CLAUDE.md rule 13, one topic per chapter.
+
+*Describing a series:* 1. Looking at a time series · 2. Autocorrelation · 3. Stationarity · 4. Differences and unit roots ·
+5. Adjustments · 6. Decomposition · 7. STL
+*Forecasts and evaluation:* 8. Simple forecasts · 9. Forecast errors · 10. Backtesting
+*Exponential smoothing:* 11. Level · 12. Trend · 13. Season · 14. State space models and the Kalman filter
+*ARIMA:* 15. Autoregression · 16. Moving average models · 17. ARIMA · 18. Seasonal ARIMA · 19. Dynamic regression
+*Machine learning:* 20. Features · 21. Several steps ahead · 22. One model for many series · 23. Combining forecasts
+*Several series:* 24. Vector autoregression · 25. Granger causality · 26. Cointegration
+*Uncertainty:* 27. ARCH · 28. GARCH · 29. Prediction intervals · 30. Quantiles and scores · 31. Conformal prediction
+*Neural networks:* 32. DeepAR · 33. N-BEATS · 34. Attention and foundation models
 
 **Under the Trench**
-- *State-space models & Kalman filter* — recursive estimation behind ETS/structural TS.
-- *Prophet* — additive trend+seasonality+holidays, robust defaults.
-- *Hierarchical forecasting & reconciliation* — make bottom-up and top-down agree.
-- *Dynamic time warping* — align/compare series of different speeds.
-- *Change-point & anomaly detection in series* — find regime shifts.
-- *Intermittent demand (Croston's)* — forecasting sparse, spiky series.
-- *Spectral analysis / Fourier & wavelets* — frequency-domain features.
-- *Global vs local models* — one model across many series vs one-per-series.
+- *Prophet* — a regression with a piecewise linear trend, Fourier seasons and holidays, popular because it needs little tuning, and often beaten by exponential smoothing.
+- *Hierarchical reconciliation* — adjusts the forecasts of products, regions and totals so that they add up, for example with the method MinT.
+- *Dynamic time warping* — a distance between series that allows stretching and shifting in time, used for clustering and the classification of series.
+- *Change-point detection* — finds the moments at which the level, the trend or the variance of a series changes, for example with the algorithm PELT.
+- *Croston and TSB* — methods for intermittent demand that separate the size of a demand from its frequency; TSB also handles products that fade out.
+- *Spectral analysis* — describes a series by the strength of its frequencies, computed with the Fourier transform.
+- *Wavelets* — split a series into components that are local in time as well as in frequency, for signals whose rhythm changes.
+- *Long memory (ARFIMA)* — differences of a fractional order for series whose autocorrelations fall extremely slowly.
+- *Regime switching* — models that change between hidden states, such as boom and recession, with probabilities of a Markov chain.
+- *Gaussian processes* — Bayesian regression over time with kernels for trend, season and noise, suitable for short and irregular series.
+- *Temporal point processes* — models for the times of single events, such as the Hawkes process for earthquakes or trades.
+- *Nowcasting* — estimates the present before the official data arrive, from early indicators with different frequencies.
 
-**Capstone — Forecasting system from scratch.** Implement Holt-Winters and an
-AR/ARIMA fit, plus a rolling-origin backtester; compare against a boosting model
-with lag/calendar features; deliver calibrated prediction intervals and a model-
-selection writeup. **No statsmodels for core ETS/AR.** *Uses:* ch. 1–11. (Ties to
-your AgriBase / Holt's-trend work.)
+**Capstone — A forecasting system from scratch.** A backtester, exponential smoothing with trend and season, an
+autoregression by least squares, boosting with own features, a combination and calibrated intervals for one real series, and
+a global model for at least fifty related series. **No ready-made models for the core.** *Uses:* ch. 1–31.
 
 ---
 

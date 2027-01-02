@@ -1,0 +1,316 @@
+---
+course: time-series-forecasting
+chapter: 23-combining-forecasts
+title: "Combining Forecasts"
+order: 23
+---
+
+## The mean of several opinions
+
+One method predicts 100 and another 110. Which one should be used? In most cases the best answer is neither, but 105. In
+almost every large comparison since the 1960s the average of several forecasts has been more accurate than a typical single
+one, and often more accurate than the best one [1, 2]. It is one of the most reliable results in forecasting.
+
+The reason is the same as for bagging and random forests (Classical ML, Chapter 24). Different methods make different errors,
+and in the average these errors partly cancel.
+
+## The arithmetic of the average
+
+Let two unbiased forecasts have errors with the variances $\sigma_1^2$ and $\sigma_2^2$ and the correlation $\rho$. The error
+of the combination $w f_1 + (1 - w)f_2$ has the variance
+
+$$
+\sigma_c^2 = w^2\sigma_1^2 + (1-w)^2\sigma_2^2 + 2w(1-w)\rho\,\sigma_1\sigma_2 . \tag{1}
+$$
+
+For two equally good forecasts and $w = \frac12$ this is $\sigma^2(1 + \rho)/2$. With $\rho = 0.5$ the variance falls by a
+quarter. Only for $\rho = 1$ nothing is gained. The weight that minimizes (1) is
+
+$$
+w^* = \frac{\sigma_2^2 - \rho\,\sigma_1\sigma_2}{\sigma_1^2 + \sigma_2^2 - 2\rho\,\sigma_1\sigma_2} . \tag{2}
+$$
+
+It gives the better forecast more weight. If one method is much worse and strongly correlated with the other, its best weight
+can be zero or negative.
+
+```python
+import numpy as np
+
+def combined(w, s1, s2, r): return np.sqrt(w**2 * s1**2 + (1 - w)**2 * s2**2 + 2 * w * (1 - w) * r * s1 * s2)
+def best(s1, s2, r): return (s2**2 - r * s1 * s2) / (s1**2 + s2**2 - 2 * r * s1 * s2)
+
+print("errors 1.0 and    correlation    best weight    error with it    with equal weights")
+for s2, r in ((1.0, 0.0), (1.0, 0.7), (1.3, 0.3), (1.3, 0.7), (2.0, 0.7)):
+    w = best(1.0, s2, r); print(f"{s2:>13} {r:>13} {w:>14.2f} {combined(w, 1.0, s2, r):>16.2f} {combined(0.5, 1.0, s2, r):>18.2f}")
+```
+
+```output
+errors 1.0 and    correlation    best weight    error with it    with equal weights
+          1.0           0.0           0.50             0.71               0.71
+          1.0           0.7           0.50             0.92               0.92
+          1.3           0.3           0.68             0.90               0.93
+          1.3           0.7           0.90             1.00               1.06
+          2.0           0.7           1.18             0.96               1.40
+```
+
+![Error of the combination as a function of the weight for three correlations](/figures/time-series-forecasting/combination-weight.png)
+*Figure 1. Standard deviation of the combined error for two forecasts with the errors 1.0 and 1.3. The curves are flat near their minimum, so that the exact weight has little influence.*
+
+Diversity is as important as quality. A second method that is somewhat worse but works in a different way improves the
+combination more than a slightly changed copy of the best one.
+
+## An example with five methods
+
+We apply five methods to the turnover of the electrical industry: the seasonal naive rule, the damped Holt–Winters method, a
+seasonal ARIMA model, STL with exponential smoothing, and a regression on the month and the last values.
+
+```python
+import warnings
+from statsmodels.datasets import elec_equip
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.holtwinters import ExponentialSmoothing, SimpleExpSmoothing
+from statsmodels.tsa.seasonal import STL
+
+warnings.simplefilter("ignore")
+y = elec_equip.load_pandas().data.iloc[:, 0].to_numpy(); H = 6
+
+def naive(p): return p[-12:][:H]
+def smoothing(p): return ExponentialSmoothing(p, trend="add", damped_trend=True, seasonal="add", seasonal_periods=12, initialization_method="estimated").fit().forecast(H)
+def arima(p): return ARIMA(p, order=(1, 1, 0), seasonal_order=(0, 1, 1, 12)).fit().forecast(H)
+def stl(p):
+    s = STL(p, period=12, robust=True).fit(); return SimpleExpSmoothing(p - s.seasonal, initialization_method="estimated").fit().forecast(H) + s.seasonal[-12:][:H]
+def regression(p):
+    out = []
+    for h in range(1, H + 1):
+        t = np.arange(12, len(p) - h); X = lambda t: np.column_stack([np.ones(len(t)), p[t], p[t - 1], p[t - 2], p[t + h - 12], p[t - 12]])
+        out.append((X(np.array([len(p) - 1])) @ np.linalg.lstsq(X(t), p[t + h], rcond=None)[0])[0])
+    return np.array(out)
+
+methods = {"seasonal naive": naive, "Holt-Winters": smoothing, "ARIMA": arima, "STL": stl, "regression": regression}
+origins = range(132, len(y) - H + 1, 4)
+F = np.array([[f(y[:o]) for o in origins] for f in methods.values()]); true = np.array([y[o:o + H] for o in origins])   # method, origin, horizon
+mae = lambda f: np.abs(true - f).mean()
+for k, f in zip(methods, F): print(f"{k:<16} {mae(f):.2f}")
+print(f"{'mean of all':<16} {mae(F.mean(axis=0)):.2f}\n{'median of all':<16} {mae(np.median(F, axis=0)):.2f}\n{'without naive':<16} {mae(F[1:].mean(axis=0)):.2f}")
+E = (true - F).reshape(5, -1); print("mean correlation between the errors:", np.corrcoef(E)[np.triu_indices(5, 1)].mean().round(2))
+```
+
+```output
+seasonal naive   7.34
+Holt-Winters     3.87
+ARIMA            4.05
+STL              5.41
+regression       4.29
+mean of all      4.31
+median of all    4.03
+without naive    3.96
+mean correlation between the errors: 0.7
+```
+
+Three of the methods have errors near 4, and two are clearly weaker. The plain mean suffers from the weak ones and is no
+better than the third method. The median ignores them largely, and the mean without the naive rule comes close to the best
+method. Nobody had to know beforehand which one this would be. Such a protection against a wrong choice is often more
+valuable than the gain on average. The gain itself is small here, since the errors have a correlation of 0.7.
+
+## The puzzle of equal weights
+
+Formula (2) seems to offer more than equal weights. In practice, estimated weights are often worse than the simple mean. This
+observation is called the **forecast combination puzzle**. The explanation is that the variances and the correlations must be
+estimated from few and dependent errors. The error of the estimated weights costs more than the optimal weights would gain,
+because the minimum in Figure 1 is flat.
+
+```python
+rng = np.random.default_rng(0); k = 5
+L = np.linalg.cholesky(0.6 * np.ones((k, k)) + 0.4 * np.eye(k)) * 1.0; s = np.array([1.0, 1.05, 1.1, 1.15, 1.2])
+S = (L @ L.T) * np.outer(s, s); optimal = np.linalg.solve(S, np.ones(k)); optimal /= optimal.sum()
+print(f"error with equal weights {np.sqrt(np.ones(k) @ S @ np.ones(k)) / k:.3f}, with the true optimal weights {np.sqrt(optimal @ S @ optimal):.3f}")
+for n in (10, 20, 50, 200, 1000):
+    out = []
+    for _ in range(1000):
+        C = np.cov(rng.multivariate_normal(np.zeros(k), S, n).T); w = np.linalg.solve(C, np.ones(k)); w /= w.sum(); out.append(w @ S @ w)
+    print(f"weights estimated from {n:>4} errors: {np.sqrt(np.mean(out)):.3f}")
+```
+
+```output
+error with equal weights 0.907, with the true optimal weights 0.888
+weights estimated from   10 errors: 1.242
+weights estimated from   20 errors: 1.005
+weights estimated from   50 errors: 0.927
+weights estimated from  200 errors: 0.897
+weights estimated from 1000 errors: 0.890
+```
+
+The possible gain is about two percent. With 50 independent errors the estimated weights are still worse than equal ones, and
+with ten they are a disaster. In a real backtest the errors are dependent, and even more of them would be needed. A simple
+way in between are weights proportional to the inverse of the mean squared error of each method, without the correlations.
+They are always positive and sum to 1, and they are more stable.
+
+## Other ways of combining
+
+The **median** of the forecasts is not influenced by a single method that fails completely. With five or more methods it is a
+good choice if some of them are fitted automatically.
+
+The **trimmed mean** leaves out the smallest and the largest forecast. A **selection** keeps only the methods that were
+acceptable in a backtest and averages them.
+
+With many series the weights can be learned from features of the series, such as its trend, the strength of its season and
+its length. The runner-up of the M4 competition used boosting for this purpose, which is a form of stacking (Classical ML,
+Chapter 28 covers boosting).
+
+If several models differ only in their settings, for example in the length of the window or the random seed of a network,
+averaging them removes the noise of these choices. Almost all winning entries of forecasting competitions are averages of
+this kind.
+
+## Distributions
+
+For intervals the quantiles can be averaged in the same way as the points. The mean of the 90% quantiles of several methods
+is a sensible 90% quantile. Averaging the densities instead gives a wider distribution, which contains the disagreement of
+the methods as additional uncertainty. Chapter 30 shows how the quality of distributions is measured.
+
+**Example 1.** An energy trader receives wind forecasts from four weather services. Each is the best one in some weather
+situations. For years the trader used the service with the best result of the preceding month. A comparison shows that the
+ranking of one month says almost nothing about the next. The simple average of the four would have reduced the error by 9%,
+and the median by 8%. The fees for the worst service were kept in the budget, since its errors have the lowest correlation
+with the others.
+
+## Limits
+
+A combination cannot be better than all methods together know. If all of them ignore a new competitor, the average ignores it
+too. It is also more expensive, as several methods must be run and maintained, and it is harder to explain. Averaging helps
+most if the methods have similar quality and different principles. If one is much better than all the others, it should be
+used alone or with a large weight.
+
+## Summary
+
+The average of several forecasts is usually better than a typical member and often better than the best one. The gain depends
+on the correlation of the errors, and different principles are therefore valuable.
+
+Optimal weights exist in theory, and in practice they are estimated so imprecisely that equal weights are hard to beat. The
+median and trimmed means protect against the failure of single methods.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); n = 20000
+common = rng.normal(size=n)
+def method(quality, shared): return quality * (np.sqrt(shared) * common + np.sqrt(1 - shared) * rng.normal(size=n))
+good = method(1.0, 0.6)
+for name, other in (("similar method", 0.95 * good + method(0.35, 0.0)), ("different method, error 1.3", method(1.3, 0.1)), ("different method, error 2", method(2.0, 0.1))):
+    e = [np.sqrt(np.mean((w * good + (1 - w) * other)**2)) for w in np.linspace(0, 1, 11)]
+    print(f"{name:<27} its error {np.sqrt(np.mean(other**2)):.2f}, correlation {np.corrcoef(good, other)[0, 1]:.2f}, equal weights {e[5]:.2f}, best weight for the good one {np.argmin(e) / 10}")
+```
+
+```output
+similar method              its error 1.01, correlation 0.94, equal weights 0.99, best weight for the good one 0.6
+different method, error 1.3 its error 1.30, correlation 0.25, equal weights 0.92, best weight for the good one 0.7
+different method, error 2   its error 2.00, correlation 0.24, equal weights 1.22, best weight for the good one 0.9
+```
+
+How large may the error of a completely independent second method be, so that equal weights are still better than the good
+method alone? Derive the answer from (1).
+
+## Exercise
+
+### 1. By hand
+
+Two forecasts have the error variances 4 and 9 and the correlation 0.5. Compute the best weight, its variance and the
+variance with equal weights.
+
+<details>
+<summary>Solution</summary>
+
+$w^* = (9 - 3)/(4 + 9 - 6) = 6/7$. The variance is
+$\frac{36}{49}\cdot 4 + \frac1{49}\cdot 9 + 2\cdot\frac{6}{49}\cdot 3 = \frac{189}{49} \approx 3.86$, and with equal weights
+$1 + 2.25 + 1.5 = 4.75$. Here the good forecast alone (4) is better than equal weights.
+</details>
+
+### 2. Many methods
+
+$k$ methods have errors with the same variance $\sigma^2$ and the pairwise correlation $\rho$. What is the variance of their
+mean, and its limit for large $k$?
+
+<details>
+<summary>Solution</summary>
+
+$\sigma^2\bigl(\rho + (1 - \rho)/k\bigr)$, with the limit $\rho\sigma^2$. It is the formula of the random forest.
+</details>
+
+### 3. Weights by inverse error
+
+Write a function that computes at each origin weights proportional to $1/\text{MSE}$ from the errors known up to then, and
+returns the combined forecasts. Test it on simulated errors of five methods with the standard deviations 1, 1, 1, 2, 3.
+
+```
+def inverse_mse(F, true):
+    out = []
+    for i in range(10, len(true)):
+        mse = ((true[:i] - F[:, :i])**2).mean(axis=1)
+        w = ...
+        out.append(...)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def inverse_mse(F, true):
+    out = []
+    for i in range(10, len(true)):
+        mse = ((true[:i] - F[:, :i])**2).mean(axis=1)
+        w = (1 / mse) / (1 / mse).sum()
+        out.append(w @ F[:, i])
+    return np.array(out)
+
+rng = np.random.default_rng(0); n = 2000; true = rng.normal(size=n)
+F = true + np.array([1, 1, 1, 2, 3])[:, None] * (0.6 * rng.normal(size=n) + 0.8 * rng.normal(size=(5, n)))
+rmse = lambda f: np.sqrt(np.mean((true[10:] - f)**2))
+print(f"best single {rmse(F[0, 10:]):.3f}, equal weights {rmse(F[:, 10:].mean(axis=0)):.3f}, median {rmse(np.median(F[:, 10:], axis=0)):.3f}, inverse MSE {rmse(inverse_mse(F, true)):.3f}")
+```
+
+```output
+best single 0.985, equal weights 1.140, median 0.957, inverse MSE 0.813
+```
+
+If the methods differ strongly in quality, equal weights lose. The median and the weights by quality are then preferable.
+</details>
+
+### 4. Last month's winner
+
+Four methods have errors with the standard deviations 1.00, 1.03, 1.06 and 1.10 and the correlation 0.5. Each month has 20
+forecasts. Compare three strategies over 5,000 months: the winner of the previous month, the best method on average, and the
+mean of all.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0); s = np.array([1.0, 1.03, 1.06, 1.1]); M = 5000
+e = s * (np.sqrt(0.5) * rng.normal(size=(M, 20, 1)) + np.sqrt(0.5) * rng.normal(size=(M, 20, 4)))
+mse = (e**2).mean(axis=1); winner = mse[:-1].argmin(axis=1)
+print(f"winner of the last month {np.sqrt(mse[1:][np.arange(M - 1), winner].mean()):.3f}, best on average {np.sqrt(mse[1:, 0].mean()):.3f}, mean of all {np.sqrt((e[1:].mean(axis=2)**2).mean()):.3f}")
+print("the best method wins a month in", f"{(mse.argmin(axis=1) == 0).mean():.0%} of the cases")
+```
+
+```output
+winner of the last month 1.038, best on average 1.002, mean of all 0.829
+the best method wins a month in 36% of the cases
+```
+
+</details>
+
+## References
+
+1. J. M. Bates and C. W. J. Granger, "The combination of forecasts", *Operational Research Quarterly* 20 (1969), 451–468,
+   [doi:10.1057/jors.1969.103](https://doi.org/10.1057/jors.1969.103). The first systematic study, with formula (2).
+2. X. Wang, R. J. Hyndman, F. Li and Y. Kang, "Forecast combinations: an over 50-year review", *International Journal of
+   Forecasting* 39 (2023), 1518–1547,
+   [doi:10.1016/j.ijforecast.2022.11.005](https://doi.org/10.1016/j.ijforecast.2022.11.005). Everything about weights, the
+   puzzle and the combination of distributions. Free version at [arXiv:2205.04216](https://arxiv.org/abs/2205.04216).
+3. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*,
+   [Section 13.4, Forecast combinations](https://otexts.com/fpp3/combinations.html). Free online.

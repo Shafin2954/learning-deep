@@ -1,0 +1,340 @@
+---
+course: time-series-forecasting
+chapter: 26-cointegration
+title: "Spurious Regression and Cointegration"
+order: 26
+---
+
+## Two walks that seem related
+
+Yule asked in 1926 why one sometimes finds nonsensical correlations between time series [1]. His example was the share of
+church marriages and the mortality in England, with a correlation of 0.95. Both had fallen over decades, and neither had
+anything to do with the other.
+
+With random walks the effect is extreme. Two independent walks wander away from their start and stay on one side for a long
+time. Over a limited period each of them appears to have a trend, and two trends are always correlated.
+
+```python
+import numpy as np
+import statsmodels.api as sm
+
+rng = np.random.default_rng(0)
+print("length   typical |correlation|   share of regressions with |t| > 1.96")
+for T in (50, 200, 1000):
+    r, t = [], []
+    for _ in range(1000):
+        a, b = rng.normal(size=(2, T)).cumsum(axis=1); a, b = a - a.mean(), b - b.mean()
+        s = (a @ b) / (a @ a); e = b - s * a; r.append(abs(np.corrcoef(a, b)[0, 1])); t.append(abs(s) / np.sqrt(e @ e / (T - 2) / (a @ a)))
+    print(f"{T:>6} {np.median(r):>16.2f} {np.mean(np.array(t) > 1.96):>28.0%}")
+```
+
+```output
+length   typical |correlation|   share of regressions with |t| > 1.96
+    50             0.42                          68%
+   200             0.40                          84%
+  1000             0.42                          93%
+```
+
+More data do not help. The share of false discoveries grows with the length of the series. The reason is that the residuals
+of such a regression are a random walk themselves, while the t statistic assumes that they are independent. Granger and
+Newbold called this **spurious regression** [2]. A warning sign is a high $R^2$ together with strongly autocorrelated
+residuals.
+
+![Two independent random walks and a pair of cointegrated series](/figures/time-series-forecasting/cointegration.png)
+*Figure 1. Left: two independent random walks that seem to be related. Right: two cointegrated series, whose difference always returns to its mean. The lower row shows the residuals of a regression of one series on the other. (Simulated data.)*
+
+## The remedy and its price
+
+The simple remedy is to take differences. The steps of independent walks are independent, and a regression of the steps gives
+correct results.
+
+The price is a loss of information. Consider the price of crude oil and the price of petrol. Both wander without returning to
+a fixed value. They cannot, however, move apart without limit, as petrol is made from oil. If petrol is unusually expensive
+today in comparison with oil, it will probably fall relative to it. The differences of both series do not contain this fact.
+They show only the movement of today, and not how far apart the levels are.
+
+## Cointegration
+
+Two series with a unit root are called **cointegrated** if some linear combination of them,
+
+$$
+z_t = y_t - \beta x_t - c , \tag{1}
+$$
+
+is stationary. The combination $z_t$ is the deviation from the long-term equilibrium $y = \beta x + c$. Each series wanders
+alone, and together they are tied to each other. A picture that is often used is a walker with a dog on a leash. The path of
+each is irregular, and their distance stays limited.
+
+Cointegration is the exception to the rule that regressions between non-stationary series are meaningless. If the series are
+cointegrated, least squares estimates $\beta$ even more precisely than usual. Its error falls like $1/T$ instead of
+$1/\sqrt T$.
+
+## The test of Engle and Granger
+
+The procedure of Engle and Granger has two steps [3]. First $y$ is regressed on $x$. Then a unit root test is applied to the
+residuals. If they are stationary, the series are cointegrated.
+
+The usual critical values of the ADF test cannot be used in the second step. Least squares chooses $\beta$ so that the
+residuals look as stationary as possible, and the test would reject too often. Special tables are needed, which the function
+`coint` contains.
+
+```python
+import warnings
+from statsmodels.tsa.stattools import adfuller, coint
+
+warnings.simplefilter("ignore")
+def pair(T, tied):
+    x = rng.normal(size=T).cumsum(); z = np.zeros(T); e = rng.normal(size=T)
+    for t in range(1, T): z[t] = 0.8 * z[t - 1] + e[t]
+    return x, (2 + 0.7 * x + z if tied else rng.normal(size=T).cumsum())
+
+def naive(x, y): return adfuller(sm.OLS(y, sm.add_constant(x)).fit().resid, maxlag=1, autolag=None, result_object=True).pvalue
+for name, tied in (("independent walks", False), ("cointegrated", True)):
+    P = np.array([(naive(x, y), coint(y, x, maxlag=1, autolag=None)[1]) for x, y in (pair(200, tied) for _ in range(300))])
+    print(f"{name:<18} cointegration declared: with the wrong table {np.mean(P[:, 0] < 0.05):.0%}, with the right one {np.mean(P[:, 1] < 0.05):.0%}")
+```
+
+```output
+independent walks  cointegration declared: with the wrong table 16%, with the right one 4%
+cointegrated       cointegration declared: with the wrong table 100%, with the right one 100%
+```
+
+For more than two series there can be several equilibrium relations. The **Johansen test** determines their number within a
+vector autoregression.
+
+## The error correction model
+
+Cointegrated series can be described by a model that contains both the short-term movement and the return to the equilibrium,
+
+$$
+\Delta y_t = a + \gamma\,z_{t-1} + b\,\Delta x_{t-1} + d\,\Delta y_{t-1} + e_t . \tag{2}
+$$
+
+The coefficient $\gamma$ is negative if $y$ adjusts. For $\gamma = -0.2$ a fifth of the deviation is removed in each step.
+Without the term $\gamma z_{t-1}$ the equation is a regression in differences. Granger's theorem says that every cointegrated
+pair has such a representation, and at least one of the two series must react to the deviation [3].
+
+As an example we use the consumption and the disposable income of households in the United States. People spend a fairly
+stable part of their income.
+
+```python
+from statsmodels.datasets import macrodata
+
+d = macrodata.load_pandas().data
+c, i = 100 * np.log(d["realcons"].to_numpy()), 100 * np.log(d["realdpi"].to_numpy())
+for name, s in (("consumption", c), ("income", i)): print(f"{name:<12} ADF with trend: level p = {adfuller(s, regression='ct', result_object=True).pvalue:.2f}, difference p = {adfuller(np.diff(s), result_object=True).pvalue:.3f}")
+print(f"cointegration test: p = {coint(c, i)[1]:.3f}")
+ratio = c - i
+print(f"savings: consumption as a share of income {np.exp(ratio / 100)[0]:.2f} in 1959, {np.exp(ratio / 100)[100]:.2f} in 1984, {np.exp(ratio / 100)[-10]:.2f} in 2007")
+```
+
+```output
+consumption  ADF with trend: level p = 0.31, difference p = 0.000
+income       ADF with trend: level p = 0.78, difference p = 0.000
+cointegration test: p = 0.262
+savings: consumption as a share of income 0.90 in 1959, 0.87 in 1984, 0.94 in 2007
+```
+
+![Consumption and income of the United States and their ratio](/figures/time-series-forecasting/consumption-income.png)
+*Figure 2. Logarithms of consumption and income, and the ratio of both. Theory suggests a stable ratio. In these data it falls at first and rises from 1984 on for two decades.*
+
+The result is a warning. Economic theory leads one to expect cointegration, and the test does not confirm it. The saving rate
+fell steadily after 1984, and the ratio had no fixed equilibrium in this period. A relation that is plausible must still be
+tested, and it can break.
+
+## Forecasts with error correction
+
+How much does the equilibrium help? We compare a model in differences with one that has the correction term on simulated
+cointegrated series.
+
+```python
+def forecast(x, y, h, correction):
+    b, k = np.polyfit(x, y, 1); z = y - b * x - k; X = [np.ones(len(y) - 2), np.diff(x)[:-1], np.diff(y)[:-1]]
+    if correction: X.append(z[1:-1])
+    X = np.column_stack(X); Bx, By = (np.linalg.lstsq(X, np.diff(s)[1:], rcond=None)[0] for s in (x, y))
+    x, y = list(x[-2:]), list(y[-2:])
+    for _ in range(h):
+        v = [1, x[-1] - x[-2], y[-1] - y[-2]] + ([y[-1] - b * x[-1] - k] if correction else [])
+        x.append(x[-1] + Bx @ v); y.append(y[-1] + By @ v)
+    return y[-1]
+
+print("horizon     RMSE in differences     RMSE with error correction")
+runs = [pair(220, True) for _ in range(300)]
+for h in (1, 5, 20):
+    e = np.array([[y[199 + h] - forecast(x[:200], y[:200], h, k) for k in (False, True)] for x, y in runs])
+    print(f"{h:>7} {np.sqrt(np.mean(e[:, 0]**2)):>19.2f} {np.sqrt(np.mean(e[:, 1]**2)):>26.2f}")
+```
+
+```output
+horizon     RMSE in differences     RMSE with error correction
+      1                1.26                       1.23
+      5                2.58                       2.38
+     20                4.28                       3.88
+```
+
+The term helps at every horizon, since a part of the next movements is known in advance as the return to the equilibrium. For
+the next step the gain is small, because the random movement of a single step dominates. Over five and more steps the
+deviation disappears largely, and the gain grows to 8 to 9 percent.
+
+## Trading of pairs
+
+On financial markets cointegrated pairs of shares are searched for. If the deviation is unusually large, one share is sold
+and the other bought, in the hope of a return. The idea is correct in theory, and its use has pitfalls. Among thousands of
+pairs many appear cointegrated by chance (multiple testing), the estimated $\beta$ changes with time, and the costs of
+trading are of the order of the expected gains. A pair that was selected on the past must be tested on later data.
+
+```python
+walks = rng.normal(size=(20, 500)).cumsum(axis=1); first, later = [], []
+for a in range(20):
+    for b in range(a + 1, 20):
+        if coint(walks[a, :250], walks[b, :250], maxlag=1, autolag=None)[1] < 0.05:
+            first.append((a, b)); later.append(coint(walks[a, 250:], walks[b, 250:], maxlag=1, autolag=None)[1] < 0.05)
+print(f"20 independent walks, 190 pairs: {len(first)} appear cointegrated in the first half, {sum(later)} of them also in the second")
+```
+
+```output
+20 independent walks, 190 pairs: 12 appear cointegrated in the first half, 0 of them also in the second
+```
+
+**Example 1.** A dairy cooperative buys milk at a price linked to the market for powdered milk. The error correction model
+for both prices gives $\gamma = -0.15$ per month. At the moment the milk price is 12% above the equilibrium. The model
+expects that about half of this difference will disappear within four months, and the cooperative delays long-term contracts.
+Two years later a change of the subsidies moves the equilibrium, and the old model recommends waiting for a return that does
+not come. A control chart of the deviation would have shown the break after some months.
+
+## Summary
+
+Regressions between independent random walks produce high correlations and significant coefficients without any relation.
+Differences remove the problem, and with it the information about the levels.
+
+Series are cointegrated if a linear combination of them is stationary. This is tested with the residuals of a regression and
+special critical values. The error correction model uses the deviation from the equilibrium for forecasts. Equilibria can
+change, and among many tested pairs some appear cointegrated by chance.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import warnings
+from statsmodels.datasets import macrodata
+from statsmodels.tsa.stattools import adfuller, coint
+
+warnings.simplefilter("ignore")
+d = macrodata.load_pandas().data
+bill, inflation = d["tbilrate"].to_numpy(), d["infl"].to_numpy()
+gdp, population = np.log(d["realgdp"].to_numpy()), np.log(d["pop"].to_numpy())
+for name, a, b in (("interest rate and inflation", bill, inflation), ("gross domestic product and population", gdp, population)):
+    print(f"{name:<38} correlation {np.corrcoef(a, b)[0, 1]:.2f}, of the differences {np.corrcoef(np.diff(a), np.diff(b))[0, 1]:.2f}, cointegration p = {coint(a, b)[1]:.3f}")
+```
+
+```output
+interest rate and inflation            correlation 0.62, of the differences 0.33, cointegration p = 0.398
+gross domestic product and population  correlation 1.00, of the differences 0.03, cointegration p = 0.163
+```
+
+Is either of the two high correlations supported by the test? Plot the residuals of both regressions.
+
+## Exercise
+
+### 1. Recognizing the situation
+
+Two price series have a correlation of 0.97 and differences with a correlation of 0.02. The residuals of the regression have
+a lag-1 autocorrelation of 0.99. What do you conclude?
+
+<details>
+<summary>Solution</summary>
+
+The residuals wander, so that there is no stable relation, and the correlation of the levels is spurious. The movements are
+unrelated as well.
+</details>
+
+### 2. The speed of the return
+
+In an error correction model $\gamma = -0.1$, and nothing else disturbs the series. After how many steps has half of a
+deviation disappeared?
+
+<details>
+<summary>Solution</summary>
+
+$0.9^n = 0.5$ gives $n = \ln 0.5/\ln 0.9 \approx 6.6$ steps.
+</details>
+
+### 3. Who adjusts?
+
+Simulate a pair in which only $y$ reacts to the deviation ($\gamma_y = -0.2$, $\gamma_x = 0$). Estimate equation (2) for both
+series and examine the coefficients of $z_{t-1}$.
+
+```
+for t in range(1, T):
+    z = y[t - 1] - x[t - 1]
+    x[t] = x[t - 1] + e[t, 0]
+    y[t] = y[t - 1] - 0.2 * z + e[t, 1]
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import statsmodels.api as sm
+
+rng = np.random.default_rng(0); T = 500; x, y = np.zeros(T), np.zeros(T); e = rng.normal(size=(T, 2))
+for t in range(1, T):
+    z = y[t - 1] - x[t - 1]; x[t] = x[t - 1] + e[t, 0]; y[t] = y[t - 1] - 0.2 * z + e[t, 1]
+b, c = np.polyfit(x, y, 1); z = (y - b * x - c)[:-1]; print("long-term coefficient:", b.round(3))
+for name, s in (("x", x), ("y", y)):
+    m = sm.OLS(np.diff(s), sm.add_constant(z)).fit(); print(f"reaction of {name}: {m.params[1]:.3f} (t = {m.tvalues[1]:.1f})")
+```
+
+```output
+long-term coefficient: 1.007
+reaction of x: -0.027 (t = -1.4)
+reaction of y: -0.235 (t = -12.2)
+```
+
+Only $y$ follows. The series that does not react is called the leading one, and in the long run it determines the path of
+both.
+</details>
+
+### 4. Precision of the long-term coefficient
+
+Estimate $\beta$ for cointegrated pairs with $T = 50, 200, 800$, and compare how the error falls with a regression between
+stationary series.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+for T in (50, 200, 800):
+    a, b = [], []
+    for _ in range(1000):
+        u = rng.normal(size=T); x = rng.normal(size=T)
+        for out, r in ((a, x.cumsum()), (b, x)): r = r - r.mean(); out.append((r @ (r + u)) / (r @ r) - 1)
+    print(f"T = {T:>3}: error for random walks {np.std(a):.4f}, for white noise {np.std(b):.4f}")
+```
+
+```output
+T =  50: error for random walks 0.0638, for white noise 0.1486
+T = 200: error for random walks 0.0166, for white noise 0.0696
+T = 800: error for random walks 0.0042, for white noise 0.0361
+```
+
+When $T$ grows by the factor 4, the error falls by about 4 for the walks and by 2 for the stationary series. The large
+movements of the walks determine the slope very precisely.
+</details>
+
+## References
+
+1. G. U. Yule, "Why do we sometimes get nonsense-correlations between time-series?", *Journal of the Royal Statistical
+   Society* 89 (1926), 1–63, [doi:10.2307/2341482](https://doi.org/10.2307/2341482). The first analysis of the problem.
+2. C. W. J. Granger and P. Newbold, "Spurious regressions in econometrics", *Journal of Econometrics* 2 (1974), 111–120,
+   [doi:10.1016/0304-4076(74)90034-7](https://doi.org/10.1016/0304-4076%2874%2990034-7). Simulations with random walks.
+3. R. F. Engle and C. W. J. Granger, "Co-integration and error correction: representation, estimation, and testing",
+   *Econometrica* 55 (1987), 251–276, [doi:10.2307/1913236](https://doi.org/10.2307/1913236). The concept, the two-step
+   procedure and the error correction model.
+4. statsmodels, [coint](https://www.statsmodels.org/stable/generated/statsmodels.tsa.stattools.coint.html) and
+   [VECM](https://www.statsmodels.org/stable/vector_ar.html#vector-error-correction-models-vecm). The test and the model for
+   several series. Free.

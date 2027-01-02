@@ -1,0 +1,338 @@
+---
+course: time-series-forecasting
+chapter: 33-n-beats
+title: "N-BEATS and Networks for Windows"
+order: 33
+---
+
+## The whole window at once
+
+A recurrent network reads a series value by value and predicts step by step. A different view is simpler. The last $L$ values
+are one input vector, the next $H$ values are one output vector, and the network is a function between them. All horizons are
+predicted together, and the computation is fast, since nothing has to wait for the previous step.
+
+The simplest network of this kind is a single matrix. On many data sets it is a strong method, and every deeper network must
+be compared with it. **N-BEATS** builds a deep network from simple layers, and it was the first pure neural network to exceed
+the winner of the M4 competition [1].
+
+## Windows and scaling
+
+As before we use the hourly demand for electricity in Victoria. The input is one week, 168 hours, and the output the next
+day, 24 hours. Every position in the training period gives a pair of windows. Each pair is divided by the mean of its input,
+so that the level is removed.
+
+```python
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import torch
+from torch import nn
+
+torch.manual_seed(0); torch.set_num_threads(2)
+y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv")["y"].to_numpy() / 1000
+L, H = 168, 24; cut = 24 * 108                                           # the first 108 days are for training
+
+def windows(starts):
+    X = np.stack([y[s - L:s] for s in starts]); Z = np.stack([y[s:s + H] for s in starts]); m = X.mean(axis=1, keepdims=True)
+    return [torch.tensor(v, dtype=torch.float32) for v in (X / m - 1, Z / m - 1, m)]
+
+Xa, Ya, _ = windows(range(L, cut - H + 1)); Xb, Yb, mb = windows(range(cut, len(y) - H + 1, 24))
+def mae(p): return float(((p - Yb).abs() * mb).mean())
+print("training windows:", len(Xa), "  test days:", len(Xb)); print(f"same hour of last week: {mae(Xb[:, :24]):.3f} GW")
+```
+
+```output
+training windows: 2401   test days: 42
+same hour of last week: 0.417 GW
+```
+
+The training windows overlap strongly, so that 2,400 windows contain far less information than 2,400 independent examples.
+
+## The linear network
+
+One matrix with $168 \times 24$ weights is a direct forecast with a separate regression for each hour. With the squared error
+it can be computed by ridge regression.
+
+```python
+A = torch.cat([Xa, torch.ones(len(Xa), 1)], dim=1); B = torch.cat([Xb, torch.ones(len(Xb), 1)], dim=1)
+for lam in (0.01, 1.0, 10.0, 100.0):
+    W = torch.linalg.solve(A.T @ A + lam * torch.eye(L + 1), A.T @ Ya); print(f"ridge parameter {lam:<6} test error {mae(B @ W):.3f} GW")
+```
+
+```output
+ridge parameter 0.01   test error 0.557 GW
+ridge parameter 1.0    test error 0.564 GW
+ridge parameter 10.0   test error 0.553 GW
+ridge parameter 100.0  test error 0.630 GW
+```
+
+Here the linear map does not reach the simple rule of the last week. It has to estimate more than 4,000 weights from 15
+weeks, which contain each weekday only 15 times.
+
+
+## The block of N-BEATS
+
+N-BEATS consists of many equal blocks. Each block receives a window $x$ and passes it through a few fully connected layers.
+The result is a vector $\theta$ of coefficients. From these coefficients it computes two outputs, a **forecast** $\hat y$ and
+a **backcast** $\hat x$, which is an approximation of the input window itself,
+
+$$
+\theta = \operatorname{MLP}(x), \qquad \hat x = V_b\,\theta_b, \qquad \hat y = V_f\,\theta_f . \tag{1}
+$$
+
+The columns of the matrices $V_b$ and $V_f$ are patterns over time, and the coefficients say how much of each pattern is
+present.
+
+The blocks are connected in an unusual way, the **double residual** structure,
+
+$$
+x^{(k+1)} = x^{(k)} - \hat x^{(k)}, \qquad \hat y = \sum_k\hat y^{(k)} . \tag{2}
+$$
+
+Each block removes from the input the part that it has explained, and the next block sees only the rest. The forecasts of all
+blocks are added. The principle resembles boosting, where each tree works on what the previous ones left over.
+
+![Structure of N-BEATS: each block subtracts its backcast and adds its forecast](/figures/time-series-forecasting/nbeats-structure.png)
+*Figure 1. Three blocks of N-BEATS. The backcast of each block is subtracted from its input, and the forecasts are added.*
+
+```python
+class Block(nn.Module):
+    def __init__(self, backcast, forecast, width=64):
+        super().__init__(); k = backcast.shape[0]
+        self.layers = nn.Sequential(nn.Linear(L, width), nn.ReLU(), nn.Linear(width, width), nn.ReLU(), nn.Linear(width, k))
+        self.register_buffer("vb", backcast); self.register_buffer("vf", forecast)
+
+    def forward(self, x):
+        theta = self.layers(x); return theta @ self.vb, theta @ self.vf
+
+class NBeats(nn.Module):
+    def __init__(self, bases): super().__init__(); self.blocks = nn.ModuleList(Block(*b) for b in bases)
+
+    def forward(self, x, parts=False):
+        out = []
+        for block in self.blocks:
+            back, fore = block(x); x = x - back; out.append(fore)
+        return out if parts else sum(out)
+
+backs, fores = Block(torch.randn(5, L), torch.randn(5, H))(Xb)
+print("one block, 5 patterns: backcast", tuple(backs.shape), " forecast", tuple(fores.shape))
+```
+
+```output
+one block, 5 patterns: backcast (42, 168)  forecast (42, 24)
+```
+
+## Patterns that can be read
+
+In the **generic** version of the network the patterns are learned. In the **interpretable** version they are given. The
+first blocks use powers of the time, $1, t, t^2$, and can describe only a trend. The following ones use sines and cosines and
+describe the season. Since all blocks work on a residual, the sum of the trend blocks is the trend of the forecast, and that
+of the seasonal blocks is its season. The network delivers a decomposition as in Chapter 6, together with the forecast.
+
+Both windows share one time axis and the same coefficients. The backcast shows the pattern in the past and the forecast its
+continuation.
+
+```python
+time = torch.arange(-L, H, dtype=torch.float32)
+trend = torch.stack([(time / L)**p for p in range(3)])
+def waves(period, K): return torch.cat([torch.stack([torch.sin(2 * np.pi * k * time / period), torch.cos(2 * np.pi * k * time / period)]) for k in range(1, K + 1)])
+season = torch.cat([waves(24, 8), waves(168, 6)])
+split = lambda b: (b[:, :L], b[:, L:])
+
+def train(net, steps=800, lr=2e-3, batch=256):
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-2); plan = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
+    for _ in range(steps):
+        i = torch.randint(0, len(Xa), (batch,)); loss = (net(Xa[i]) - Ya[i]).abs().mean(); opt.zero_grad(); loss.backward(); opt.step(); plan.step()
+    return net
+
+torch.manual_seed(0); net = train(NBeats([split(trend)] * 2 + [split(season)] * 2))
+with torch.no_grad(): parts = net(Xb, parts=True); print(f"interpretable N-BEATS: {mae(sum(parts)):.3f} GW,  weights: {sum(p.numel() for p in net.parameters())}")
+```
+
+```output
+interpretable N-BEATS: 0.538 GW,  weights: 63934
+```
+
+![Forecast for one day divided into trend and season by the network](/figures/time-series-forecasting/nbeats-decomposition.png)
+*Figure 2. Forecast of the interpretable network for a day of the test period, and its division into trend and season.*
+
+## Averaging over several trainings
+
+The errors of networks depend on the random start. The authors of N-BEATS trained many networks with different seeds, window
+lengths and losses and used the median of their forecasts. Much of the success of neural networks in competitions is due to
+this step.
+
+```python
+preds = []
+for seed in range(4):
+    torch.manual_seed(seed); m = train(NBeats([split(trend)] * 2 + [split(season)] * 2), steps=400)
+    with torch.no_grad(): preds.append(m(Xb))
+print("single networks:", [round(mae(p), 3) for p in preds]); print(f"median of the four: {mae(torch.stack(preds).median(dim=0).values):.3f} GW")
+W = torch.linalg.solve(A.T @ A + 10.0 * torch.eye(L + 1), A.T @ Ya); print(f"mean of the networks and ridge regression: {mae((torch.stack(preds).median(dim=0).values + B @ W) / 2):.3f} GW")
+```
+
+```output
+single networks: [0.498, 0.415, 0.467, 0.411]
+median of the four: 0.405 GW
+mean of the networks and ridge regression: 0.413 GW
+```
+
+The single networks differ considerably, with errors between 0.41 and 0.50, and nobody knows in advance which seed will be
+the best. The median of the four is better than each of them. Its advantage over the repetition of the last week, which has
+an error of 0.417 GW, is nevertheless small. With 108 days of a single series the network has little to learn from. Its
+strength appears when thousands of series are available.
+
+## Later developments
+
+**N-HiTS** reads the window at different resolutions. Some blocks see averages over many hours and predict slow movements
+with few values, which are then interpolated. Others see the full resolution and add the details [2]. This is helpful for
+long horizons.
+
+Other networks for windows use simple layers alternately along the time and across several series, for example TSMixer. They
+need less computation than the attention models of the next chapter and reach similar quality in many comparisons.
+
+**Example 1.** A producer of medicines predicts the demand in 90 countries for 300 products. The planners do not accept a
+forecast without an explanation. With the interpretable N-BEATS each forecast is shown as a trend and a season. For one
+product the trend component points upwards although the sales are flat. An examination finds that the training data contain
+the market entry of this product. The time before is removed, and the trend disappears.
+
+## Summary
+
+Networks for windows map the last $L$ values directly to the next $H$ values. The simplest one is a linear map, which is a
+strong benchmark. N-BEATS stacks blocks that explain a part of the window, subtract it and add up their forecasts.
+
+With given patterns for trend and season the forecast can be read as a decomposition. Averaging several trained networks
+reduces the errors. For a single short series simpler models are usually as good or better.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import torch
+
+rng = np.random.default_rng(0); L, H = 48, 12                     # a linear map for many simulated series with the period 12
+def series(n):
+    t = np.arange(L + H); a, p = rng.uniform(0.5, 2, (n, 1)), rng.uniform(0, 6, (n, 1))
+    return torch.tensor(a * np.sin(2 * np.pi * t / 12 + p) + rng.normal(0, 0.02, (n, 1)) * t + rng.normal(0, 0.5, (n, L + H)), dtype=torch.float32)
+train, test = series(5000), series(2000); A, B = train[:, :L], test[:, :L]
+W = torch.linalg.solve(A.T @ A + 10 * torch.eye(L), A.T @ train[:, L:])
+print(f"last period repeated: {(test[:, L - 12:L] - test[:, L:]).abs().mean():.3f},  linear map: {(B @ W - test[:, L:]).abs().mean():.3f},  noise alone: {0.5 * np.sqrt(2 / np.pi):.3f}")
+print("largest weights for the first forecast at the lags:", (L - W[:, 0].abs().topk(4).indices).tolist())
+```
+
+```output
+last period repeated: 0.598,  linear map: 0.426,  noise alone: 0.399
+largest weights for the first forecast at the lags: [2, 12, 1, 10]
+```
+
+Explain the lags with the largest weights. How does the error change with $L = 12$ and $L = 96$?
+
+## Exercise
+
+### 1. Counting weights
+
+How many weights has the linear map from 168 to 24 values with constants? How many has one block with two hidden layers of 64
+units and 28 coefficients?
+
+<details>
+<summary>Solution</summary>
+
+$168 \cdot 24 + 24 = 4056$. The block has $(168 + 1)\cdot 64 + 65 \cdot 64 + 65 \cdot 28 = 10816 + 4160 + 1820 = 16796$.
+</details>
+
+### 2. The residual structure
+
+Three blocks give the backcasts $\hat x^{(1)}, \hat x^{(2)}, \hat x^{(3)}$. What is the input of a fourth block? What does it
+mean if this input is close to zero?
+
+<details>
+<summary>Solution</summary>
+
+$x - \hat x^{(1)} - \hat x^{(2)} - \hat x^{(3)}$. If it is close to zero, the window has been explained completely by the
+patterns of the three blocks, and further blocks can contribute nothing.
+</details>
+
+### 3. Given patterns without a network
+
+Use the patterns for trend and season directly. Fit their coefficients to each window by ridge regression and extrapolate.
+Compare with the results of the chapter.
+
+```
+V = torch.cat([trend, season])          # patterns in the rows
+theta = solve(Vb @ Vb.T + lam * I, Vb @ x.T)
+forecast = theta.T @ Vf
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+
+y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv")["y"].to_numpy() / 1000
+t = np.arange(-168, 24); w = lambda P, K: [f(2 * np.pi * k * t / P) for k in range(1, K + 1) for f in (np.sin, np.cos)]
+starts = range(24 * 108, len(y) - 23, 24); X = np.stack([y[s - 168:s] for s in starts]); Z = np.stack([y[s:s + 24] for s in starts])
+for name, rows in (("constant, day", [np.ones(192)] + w(24, 8)), ("constant, day, week", [np.ones(192)] + w(24, 8) + w(168, 6)), ("with linear trend", [np.ones(192), t / 168] + w(24, 8) + w(168, 6))):
+    V = np.stack(rows); Vb, Vf = V[:, :168], V[:, 168:]; theta = np.linalg.solve(Vb @ Vb.T + 1.0 * np.eye(len(V)), Vb @ X.T)
+    print(f"{name:<21} {np.abs(theta.T @ Vf - Z).mean():.3f} GW")
+```
+
+```output
+constant, day         0.695 GW
+constant, day, week   0.489 GW
+with linear trend     1.956 GW
+```
+
+Fitted to each window alone, the straight line continues every accidental rise or fall of the week, and the error becomes
+four times as large. The network has learned from many windows how much of a visible trend usually continues. Without the
+trend the fixed patterns are about as good as a single network.
+</details>
+
+### 4. The length of the window
+
+Repeat the ridge regression of the chapter with windows of 24, 72, 168 and 336 hours and the best of three ridge parameters.
+Which length is the best, and why is the longest window not automatically the best one?
+
+<details>
+<summary>Solution</summary>
+
+```python
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+
+y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv")["y"].to_numpy() / 1000; cut = 24 * 108
+for L in (24, 72, 168, 336):
+    def win(s): X = np.stack([y[k - L:k] for k in s]); m = X.mean(axis=1, keepdims=True); return np.c_[X / m - 1, np.ones(len(X))], np.stack([y[k:k + 24] for k in s]) / m - 1, m
+    A, Y, _ = win(range(336, cut - 23)); B, Z, m = win(range(cut, len(y) - 23, 24)); e = []
+    for lam in (1, 10, 100): W = np.linalg.solve(A.T @ A + lam * np.eye(L + 1), A.T @ Y); e.append(np.mean(np.abs(B @ W - Z) * m))
+    print(f"window of {L:>3} hours: {min(e):.3f} GW")
+```
+
+```output
+window of  24 hours: 0.829 GW
+window of  72 hours: 0.714 GW
+window of 168 hours: 0.548 GW
+window of 336 hours: 0.450 GW
+```
+
+A window of a week contains the same weekday and is clearly better than a shorter one. With two weeks the map can average two
+such days, and the error falls again. Each doubling also doubles the number of weights and shortens the training period, so
+that the gain must end at some length. The parameter was chosen on the test data here, which is acceptable for a comparison
+of lengths and not for a final judgement.
+</details>
+
+## References
+
+1. B. N. Oreshkin, D. Carpov, N. Chapados and Y. Bengio, "N-BEATS: neural basis expansion analysis for interpretable time
+   series forecasting", *International Conference on Learning Representations* (2020),
+   [arXiv:1905.10437](https://arxiv.org/abs/1905.10437). Free.
+2. C. Challu and others, "N-HiTS: neural hierarchical interpolation for time series forecasting", *AAAI Conference on
+   Artificial Intelligence* (2023), [arXiv:2201.12886](https://arxiv.org/abs/2201.12886). Free.
+3. S.-A. Chen and others, "TSMixer: an all-MLP architecture for time series forecasting", *Transactions on Machine Learning
+   Research* (2023), [arXiv:2303.06053](https://arxiv.org/abs/2303.06053). Free.

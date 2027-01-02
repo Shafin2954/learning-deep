@@ -1,0 +1,340 @@
+---
+course: time-series-forecasting
+chapter: 17-arima
+title: "ARIMA Models"
+order: 17
+---
+
+## Three parts in one model
+
+Autoregression and moving averages describe stationary series. Most series from practice have a trend or a wandering level.
+Chapter 4 removed both by taking differences. The **ARIMA** model joins the three ideas. The series is differenced $d$ times,
+an ARMA model is fitted to the result, and the forecasts are added up again to the original level. The letter I stands for
+"integrated", which means summed up.
+
+The model is denoted by ARIMA($p, d, q$). With $w_t$ for the series after $d$ differences,
+
+$$
+w_t = c + \phi_1w_{t-1} + \dots + \phi_pw_{t-p} + e_t + \theta_1e_{t-1} + \dots + \theta_qe_{t-q} . \tag{1}
+$$
+
+Many known methods are special cases.
+
+| Orders | Model |
+|---|---|
+| (0, 0, 0) | white noise around a mean |
+| (0, 1, 0) | random walk, the naive forecast |
+| (0, 1, 0) with $c$ | random walk with drift |
+| (1, 0, 0) | autoregression |
+| (0, 1, 1) | exponential smoothing |
+| (0, 2, 2) | Holt's method |
+
+## The procedure of Box and Jenkins
+
+George Box and Gwilym Jenkins gave the method its form in a book of 1970. Their procedure has three steps, which are repeated
+until the result is satisfactory.
+
+1. *Identification.* Plot the series, transform it if necessary, choose $d$, and get an idea of $p$ and $q$ from the
+   autocorrelations.
+2. *Estimation.* Fit the model by maximum likelihood.
+3. *Diagnosis.* Examine the residuals. They should look like white noise. If they do not, change the model.
+
+We follow the steps with the real gross domestic product of the United States from 1959 to 2009, in quarters. As the growth
+is proportional to the level, we use the logarithm times 100, so that a difference is approximately the growth in percent.
+
+```python
+import warnings
+import numpy as np
+from statsmodels.datasets import macrodata
+from statsmodels.tsa.stattools import acf, adfuller, kpss, pacf
+
+warnings.simplefilter("ignore")
+y = 100 * np.log(macrodata.load_pandas().data["realgdp"].to_numpy())
+print("quarters:", len(y))
+for name, s in (("level", y), ("first difference", np.diff(y))):
+    print(f"{name:<17} ADF p = {adfuller(s, result_object=True).pvalue:.3f}   KPSS p = {kpss(s, nlags='auto', result_object=True).pvalue:.3f}")
+g = np.diff(y)
+print("autocorrelations:        ", acf(g, nlags=6)[1:].round(2)); print("partial autocorrelations:", pacf(g, nlags=6)[1:].round(2), "  limit", round(1.96 / np.sqrt(len(g)), 2))
+```
+
+```output
+quarters: 203
+level             ADF p = 0.383   KPSS p = 0.010
+first difference  ADF p = 0.000   KPSS p = 0.100
+autocorrelations:         [ 0.3   0.24  0.09  0.08 -0.05 -0.04]
+partial autocorrelations: [ 0.3   0.16 -0.02  0.02 -0.1  -0.02]   limit 0.14
+```
+
+![Growth of the gross domestic product with autocorrelations and partial autocorrelations](/figures/time-series-forecasting/gdp-identification.png)
+*Figure 1. Quarterly growth of the gross domestic product of the United States and its autocorrelations. Two or three values lie outside the limits.*
+
+The level has a unit root. For the first difference the ADF test rejects the unit root, and we choose $d = 1$. The
+autocorrelations of the growth are positive at the lags 1 and 2 and then small. An AR(1), an AR(2) or an MA(2) are
+candidates.
+
+## Estimation and choice of the orders
+
+The likelihood is computed with the Kalman filter (Chapter 14), since an ARIMA model can be written as a state space model.
+All candidates with small orders are fitted and compared by the AICc.
+
+```python
+from statsmodels.tsa.arima.model import ARIMA
+import pandas as pd
+
+rows = []
+for p in range(4):
+    for q in range(4):
+        m = ARIMA(y, order=(p, 1, q), trend="t").fit()
+        rows.append((f"({p}, 1, {q})", m.aicc, m.params[0]))
+table = pd.DataFrame(rows, columns=["orders", "AICc", "drift"]).sort_values("AICc")
+print(table.head(6).round(2).to_string(index=False))
+print("without drift: AICc of (2, 1, 0) =", round(ARIMA(y, order=(2, 1, 0)).fit().aicc, 2))
+```
+
+```output
+   orders   AICc  drift
+(2, 1, 0) 503.83   0.78
+(1, 1, 1) 505.16   0.78
+(2, 1, 1) 505.64   0.78
+(0, 1, 2) 505.73   0.78
+(3, 1, 0) 505.83   0.78
+(1, 1, 2) 506.08   0.78
+without drift: AICc of (2, 1, 0) = 528.49
+```
+
+The differences among the first models are about 2 or less, which means that the data do not distinguish them. In such a case
+the one with the fewest parameters is a good choice.
+
+Two details often lead to errors. Values of the AICc can be compared only between models with the same $d$, because with each
+difference the data change. The order $d$ is therefore chosen with the tests, before the comparison. The second detail
+concerns the constant. In the library a constant is not included automatically if $d = 1$. The term `trend="t"` adds the
+drift. Without it the forecast of a growing series ends in a horizontal line.
+
+For many series the search is done automatically. The function `auto.arima` in R, described by Hyndman and Khandakar [1],
+begins with four simple models and moves step by step to neighbouring orders as long as the criterion improves. This saves
+most of the fits.
+
+## Examining the residuals
+
+If the model is adequate, the residuals contain no further information. Their autocorrelations should lie within the limits.
+The **Ljung–Box test** checks the first $K$ of them together (Chapter 2). Since $p + q$ parameters were estimated, the
+degrees of freedom are reduced to $K - p - q$.
+
+```python
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from scipy.stats import jarque_bera
+
+for order in ((0, 1, 0), (1, 1, 0), (0, 1, 2)):
+    m = ARIMA(y, order=order, trend="t").fit(); r = m.resid[1:]
+    lb = acorr_ljungbox(r, lags=[12], model_df=order[0] + order[2])["lb_pvalue"].iloc[0]
+    print(f"{order}: residual autocorrelations {acf(r, nlags=4)[1:].round(2)}   Ljung-Box p = {lb:.3f}   sigma {r.std():.3f}")
+print("first residual:", m.resid[0].round(1), "  normality test of the others: p =", f"{jarque_bera(r).pvalue:.1g}")
+```
+
+```output
+(0, 1, 0): residual autocorrelations [0.3  0.24 0.09 0.08]   Ljung-Box p = 0.000   sigma 0.878
+(1, 1, 0): residual autocorrelations [-0.05  0.16  0.    0.08]   Ljung-Box p = 0.237   sigma 0.837
+(0, 1, 2): residual autocorrelations [0.01 0.03 0.07 0.07]   Ljung-Box p = 0.451   sigma 0.830
+first residual: 789.7   normality test of the others: p = 5e-05
+```
+
+The random walk with drift leaves a clear autocorrelation. Both other models pass the test. The residuals are not normal,
+since very large values in both directions are more frequent than the normal distribution expects. The forecasts remain
+usable, but the intervals will be somewhat too narrow in bad times. The first residual is very large because the library
+starts at zero. It must be left out of all diagnostics.
+
+![Residuals, their autocorrelations and their distribution for ARIMA(0, 1, 2)](/figures/time-series-forecasting/arima-residuals.png)
+*Figure 2. Residuals of the model (0, 1, 2), their autocorrelations, and a comparison of their distribution with the normal one. Before 1985 the residuals are larger than afterwards.*
+
+The left part of Figure 2 reveals something that no test of the autocorrelation shows. The spread has changed in the middle
+of the 1980s. An interval from the whole period is too wide for the calm years.
+
+## Forecasts
+
+The forecasts of the differences are added to the last value. For $d = 1$ without a constant the long forecast is a
+horizontal line, and with a constant a straight line with the slope of the drift. The intervals grow approximately like
+$\sqrt h$. For $d = 2$ the forecast follows the latest slope, and the uncertainty grows still faster.
+
+```python
+def rolling(order, trend, first=100, h=8, step=4):
+    e = []
+    for end in range(first, len(y) - h + 1, step):
+        e.append(y[end:end + h] - ARIMA(y[:end], order=order, trend=trend).fit().forecast(h))
+    return np.abs(e).mean(axis=0)
+
+print("mean error in percent at the horizon     1     2     4     8 quarters")
+for name, order, trend in (("random walk with drift", (0, 1, 0), "t"), ("(1, 1, 0) with drift", (1, 1, 0), "t"), ("(0, 1, 2) with drift", (0, 1, 2), "t"), ("(1, 1, 0) without drift", (1, 1, 0), "n"), ("(0, 2, 2), Holt", (0, 2, 2), "n")):
+    print(f"{name:<36}" + "".join(f"{v:6.2f}" for v in rolling(order, trend)[[0, 1, 3, 7]]))
+```
+
+```output
+mean error in percent at the horizon     1     2     4     8 quarters
+random walk with drift                0.37  0.53  1.12  1.83
+(1, 1, 0) with drift                  0.38  0.49  1.09  1.83
+(0, 1, 2) with drift                  0.37  0.47  1.08  1.81
+(1, 1, 0) without drift               0.46  0.88  2.09  4.79
+(0, 2, 2), Holt                       0.38  0.52  1.13  1.87
+```
+
+The backtest puts the diagnostics into perspective. The models that describe the autocorrelation have a small advantage for
+the nearest quarters. For two years ahead the drift is what counts, and the simple random walk with drift is equally good.
+
+**Example 1.** A central bank compares its own forecast of inflation, made by twenty experts with several hundred indicators,
+with an ARIMA(0, 1, 1) model. In quiet years the errors of both are of the same size. In the year of an oil crisis the
+experts are clearly better, since they know the news. The bank keeps the simple model as a benchmark. If the experts deviate
+from it strongly, they have to give a reason.
+
+## What the orders can do
+
+High orders are rarely useful. With $p$ and $q$ up to 2 or 3 most non-seasonal series can be described. If a model needs the
+lag 12 or 24, a season is present, and the next chapter is the right place. The same holds for differences. A value of $d$
+above 2 never makes sense in practice, and too many differences leave a strongly negative autocorrelation at the lag 1
+(Chapter 4).
+
+Large standard errors and coefficients close to $\pm1$ are warning signs. An MA coefficient near $-1$ indicates that the
+series was differenced once too often, and an AR coefficient near 1 that it was differenced too little.
+
+## Summary
+
+An ARIMA model takes $d$ differences and describes the result by $p$ autoregressive and $q$ moving average terms. The number
+of differences is chosen with the plot and the unit root tests, and the other orders by the AICc. The residuals are examined
+for remaining autocorrelation, for changes of their size and for outliers.
+
+The long-term forecast is determined by $d$ and the constant, and the short-term forecast by the other terms. Random walks,
+simple smoothing and Holt's method are special cases. A backtest against the simple rules shows whether the additional effort
+pays.
+
+## Try it Yourself
+
+```python
+import numpy as np
+import warnings
+from statsmodels.datasets import macrodata
+from statsmodels.tsa.arima.model import ARIMA
+
+warnings.simplefilter("ignore")
+cpi = 100 * np.log(macrodata.load_pandas().data["cpi"].to_numpy())
+train, test = cpi[:-12], cpi[-12:]
+for order, trend in (((0, 1, 0), "t"), ((1, 1, 1), "t"), ((0, 2, 1), "n"), ((2, 2, 2), "n")):
+    m = ARIMA(train, order=order, trend=trend).fit()
+    print(f"{order}: slope of the forecast {np.diff(m.forecast(12))[-1]:.2f} percent per quarter, mean error {np.abs(test - m.forecast(12)).mean():.2f}")
+print("growth of the prices: mean of all years {:.2f}, of the last 20 quarters {:.2f}".format(np.diff(train).mean(), np.diff(train)[-20:].mean()))
+```
+
+```output
+(0, 1, 0): slope of the forecast 1.02 percent per quarter, mean error 1.93
+(1, 1, 1): slope of the forecast 0.64 percent per quarter, mean error 1.72
+(0, 2, 1): slope of the forecast 0.34 percent per quarter, mean error 2.66
+(2, 2, 2): slope of the forecast 0.22 percent per quarter, mean error 3.20
+growth of the prices: mean of all years 1.02, of the last 20 quarters 0.64
+```
+
+Consumer prices rose quickly around 1975 and slowly after 1985. Explain the different slopes for $d = 1$ and $d = 2$ from
+this fact.
+
+## Exercise
+
+### 1. Writing out a model
+
+Write the equation of ARIMA(1, 1, 1) without a constant in terms of $y_t$, $y_{t-1}$ and $y_{t-2}$.
+
+<details>
+<summary>Solution</summary>
+
+With $w_t = y_t - y_{t-1}$: $y_t - y_{t-1} = \phi(y_{t-1} - y_{t-2}) + e_t + \theta e_{t-1}$, and thus
+$y_t = (1 + \phi)y_{t-1} - \phi y_{t-2} + e_t + \theta e_{t-1}$.
+</details>
+
+### 2. Long-term behaviour
+
+Which shape has the forecast for large $h$ for (2, 0, 1) with a mean, (1, 1, 1) without a constant, (1, 1, 1) with drift, and
+(0, 2, 1)?
+
+<details>
+<summary>Solution</summary>
+
+The mean of the series. A horizontal line near the last value. A line with the slope of the drift. A line that continues the
+latest slope.
+</details>
+
+### 3. ARIMA(p, 1, 0) from scratch
+
+Implement the fit by least squares on the differences and the recursive forecast. Compare it with the library.
+
+```
+def arima_p10(y, p, h):
+    w = np.diff(y)
+    X = np.column_stack([np.ones(len(w) - p)] + [w[p - j:len(w) - j] for j in range(1, p + 1)])
+    b = ...
+    past = list(w)
+    for _ in range(h): past.append(...)
+    return y[-1] + np.cumsum(...)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from statsmodels.datasets import macrodata
+from statsmodels.tsa.arima.model import ARIMA
+
+def arima_p10(y, p, h):
+    w = np.diff(y)
+    X = np.column_stack([np.ones(len(w) - p)] + [w[p - j:len(w) - j] for j in range(1, p + 1)])
+    b = np.linalg.lstsq(X, w[p:], rcond=None)[0]
+    past = list(w)
+    for _ in range(h): past.append(b[0] + b[1:] @ past[:-p - 1:-1])
+    return y[-1] + np.cumsum(past[-h:])
+
+y = 100 * np.log(macrodata.load_pandas().data["realgdp"].to_numpy())
+print("own    ", arima_p10(y, 2, 5).round(2)); print("library", ARIMA(y, order=(2, 1, 0), trend="t").fit().forecast(5).round(2))
+```
+
+```output
+own     [947.79 948.5  949.23 949.98 950.74]
+library [947.79 948.51 949.25 950.   950.77]
+```
+
+The small differences come from the likelihood, which also uses the first observations.
+</details>
+
+### 4. Overdifferencing
+
+Take a random walk and fit ARIMA(0, 1, 0) and ARIMA(0, 2, 1). What is the estimated $\theta$ of the second model, and why are
+the forecasts similar?
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+import warnings
+from statsmodels.tsa.arima.model import ARIMA
+
+warnings.simplefilter("ignore"); rng = np.random.default_rng(0); th, d = [], []
+for _ in range(30):
+    y = rng.normal(size=200).cumsum(); m = ARIMA(y, order=(0, 2, 1)).fit()
+    th.append(m.params[0]); d.append(m.forecast(10)[-1] - y[-1])
+print("median of theta:", np.median(th).round(3), "  typical change of the forecast over 10 steps:", np.abs(d).mean().round(2))
+```
+
+```output
+median of theta: -1.0   typical change of the forecast over 10 steps: 0.83
+```
+
+The second difference of the walk is $e_t - e_{t-1}$, an MA(1) with $\theta = -1$. The term cancels the superfluous
+difference. What remains is a line with the mean slope of the sample.
+</details>
+
+## References
+
+1. R. J. Hyndman and Y. Khandakar, "Automatic time series forecasting: the forecast package for R", *Journal of Statistical
+   Software* 27(3) (2008), [doi:10.18637/jss.v027.i03](https://doi.org/10.18637/jss.v027.i03). The stepwise search for the
+   orders. Free.
+2. R. J. Hyndman and G. Athanasopoulos, *Forecasting: Principles and Practice*,
+   [Chapter 9, ARIMA models](https://otexts.com/fpp3/arima.html). Free online.
+3. G. M. Ljung and G. E. P. Box, "On a measure of lack of fit in time series models", *Biometrika* 65 (1978), 297–303,
+   [doi:10.1093/biomet/65.2.297](https://doi.org/10.1093/biomet/65.2.297). The test of the residuals.
+4. statsmodels, [Time series analysis](https://www.statsmodels.org/stable/tsa.html). `ARIMA`, `adfuller`, `kpss` and the
+   other functions of this chapter. Free.
