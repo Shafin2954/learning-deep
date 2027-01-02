@@ -1,0 +1,310 @@
+---
+course: python-for-data-work
+chapter: 08-memory-layout
+title: "How Arrays Lie in Memory"
+order: 8
+---
+
+## A table in a line
+
+Memory is a long line of numbered places. A table has rows and columns, so it must be written into this line in some order. NumPy writes row after row unless told otherwise. A table of 3 rows and 4 columns occupies 12 consecutive places, the first four of which contain the first row.
+
+This chapter describes the arrangement and its two consequences. It explains why transposing and slicing need no copying, and why some calculations take several times longer than others although they perform the same operations.
+
+## Strides
+
+To find the element in row $i$ and column $j$, NumPy needs to know how far it is from one row to the next and from one column to the next. These distances, measured in bytes, are called the **strides**.
+
+**Example 1.** Let a table of shape `(3, 4)` contain numbers of 8 bytes each. The next column is 8 bytes away, and the next row $4 \times 8 = 32$ bytes. The element $(i, j)$ is found at the distance
+
+$$
+32\,i + 8\,j \tag{1}
+$$
+
+from the beginning. For $(2, 1)$ this is $72$ bytes, the tenth place in the line.
+
+```python
+import numpy as np
+
+M = np.arange(12, dtype="int64").reshape(3, 4)
+print(M)
+print("strides:", M.strides, " element (2, 1) at place", (2 * 32 + 1 * 8) // 8, "contains", M[2, 1])
+```
+
+```output
+[[ 0  1  2  3]
+ [ 4  5  6  7]
+ [ 8  9 10 11]]
+strides: (32, 8)  element (2, 1) at place 9 contains 9
+```
+
+
+An array is thus described by the address of its first element, its type, its shape and its strides. Many operations only have to change this description. The transposed table exchanges the two lengths and the two strides. A slice with step 2 doubles a stride. A reversed axis has a negative stride, and the description begins at the last element.
+
+```python
+for name, a in {"M": M, "M.T": M.T, "M[:, ::2]": M[:, ::2], "M[::-1]": M[::-1], "M[1]": M[1]}.items():
+    print(f"{name:<10} shape {str(a.shape):<8} strides {a.strides}")
+print("broadcast: ", np.broadcast_to(M[0], (1000, 4)).strides)
+```
+
+```output
+M          shape (3, 4)   strides (32, 8)
+M.T        shape (4, 3)   strides (8, 32)
+M[:, ::2]  shape (3, 2)   strides (32, 16)
+M[::-1]    shape (3, 4)   strides (-32, 8)
+M[1]       shape (4,)     strides (8,)
+broadcast:  (0, 8)
+```
+
+
+The last line shows how broadcasting works without copies. The stride of the repeated axis is 0, so that every step along this axis leads to the same place.
+
+![The table and its transpose refer to the same twelve places in memory](/figures/python-for-data-work/strides-transpose.png)
+*Figure 1. The table `M` and its transpose use the same line of memory. They differ in the order in which it is read.*
+
+## Row order and column order
+
+The arrangement row after row is called **C order**, after the programming language C. The arrangement column after column is called **Fortran order**. The transpose of an array in C order is an array in Fortran order. Some libraries for linear algebra and some file formats use the latter.
+
+```python
+C = np.array([[1, 2, 3], [4, 5, 6]])
+F = np.asfortranarray(C)
+print("equal content:", np.array_equal(C, F))
+print("in memory:", C.ravel(order="K"), F.ravel(order="K"))
+print("C order:", C.flags["C_CONTIGUOUS"], " C.T in Fortran order:", C.T.flags["F_CONTIGUOUS"])
+```
+
+```output
+equal content: True
+in memory: [1 2 3 4 5 6] [1 4 2 5 3 6]
+C order: True  C.T in Fortran order: True
+```
+
+
+For the results of calculations the order is irrelevant. It influences the speed, and it determines whether an array can be reshaped without copying.
+
+## Neighbours are cheap
+
+The processor does not fetch single numbers from the main memory. It fetches blocks of 64 bytes, called cache lines, which contain eight numbers of 8 bytes. Recently used blocks remain in a small, very fast memory, the **cache**. Reading the neighbour of a number that has been read before therefore costs almost nothing. Reading a distant number requires a new block, which takes about a hundred times longer.
+
+We add up the elements of a large table twice, first row by row and then column by column.
+
+```python
+import time
+
+def seconds(f, repeat=3):
+    best = float("inf")
+    for _ in range(repeat):
+        start = time.perf_counter()
+        f()
+        best = min(best, time.perf_counter() - start)
+    return best
+
+A = np.ones((6000, 6000))
+rows = seconds(lambda: [A[i].sum() for i in range(6000)])
+columns = seconds(lambda: [A[:, j].sum() for j in range(6000)])
+print(f"row by row {rows * 1000:.0f} ms, column by column {columns * 1000:.0f} ms")
+print("rows are more than twice as fast:", columns > 2 * rows)
+```
+
+```output
+row by row 32 ms, column by column 91 ms
+rows are more than twice as fast: True
+```
+
+
+Both loops perform the same 36 million additions. In the second one, two consecutive numbers are 48,000 bytes apart, and every single number requires another block. The expression `A.sum(axis=0)` does not suffer from this, because NumPy itself chooses a favourable order and adds whole rows to a line of totals.
+
+The practical conclusion is to arrange data in such a way that numbers which are used together lie next to each other. Tables with many rows from which single columns are read are better stored by columns. This is the reason why pandas, Parquet files and most analytical databases store tables column by column (Chapter 24).
+
+## Reshaping with several axes
+
+The method `reshape` reads the elements in C order and fills the new shape in the same order. If the required shape separates elements that belong together, the axes must first be brought into the right order with `transpose`. The two operations are often combined, and mistakes remain invisible because the resulting shape is correct.
+
+**Example 2.** An array of shape `(2, 3, 4)` contains for 2 sentences, each with 3 words, 4 numbers per word. We want to divide the 4 numbers into 2 groups of 2, and to have the group as the second axis. The result should have the shape `(2, 2, 3, 2)`, that is, sentence, group, word, number.
+
+```python
+X = np.arange(24).reshape(2, 3, 4)
+right = X.reshape(2, 3, 2, 2).transpose(0, 2, 1, 3)    # split the last axis, then exchange word and group
+wrong = X.reshape(2, 2, 3, 2)
+print("sentence 0:\n", X[0])
+print("group 0 of sentence 0, right:", right[0, 0].tolist(), " wrong:", wrong[0, 0].tolist())
+print("same shape:", right.shape == wrong.shape)
+```
+
+```output
+sentence 0:
+ [[ 0  1  2  3]
+ [ 4  5  6  7]
+ [ 8  9 10 11]]
+group 0 of sentence 0, right: [[0, 1], [4, 5], [8, 9]]  wrong: [[0, 1], [2, 3], [4, 5]]
+same shape: True
+```
+
+
+The first group must contain the first two numbers of every word, namely 0, 1, then 4, 5, and 8, 9. The direct `reshape` returns 0 to 5, which mixes the numbers of different groups. This regrouping occurs in every model of the transformer type. The safe way is to split or join only neighbouring axes with `reshape` and to change their order only with `transpose`.
+
+## When a copy is made
+
+After a transposition the elements are no longer in C order, and a further `reshape` may have to copy them. The function `np.ascontiguousarray` makes such a copy explicitly. It can be worthwhile if an array is read many times afterwards.
+
+```python
+T = M.T
+line = T.reshape(-1)
+print("view:", np.shares_memory(T, M), " after reshape:", np.shares_memory(line, M), line[:5])
+```
+
+```output
+view: True  after reshape: False [0 4 8 1 5]
+```
+
+
+For most programs these details need no attention. They become important if a program is slow although it contains no loops, if data are passed to a library written in another language, or if the memory of the computer is nearly full.
+
+## Files as memory
+
+An array can lie in a file instead of the main memory. The function `np.memmap` opens a file so that it can be used like an array, and the operating system loads only those parts that are read. In this way a program can work on an array that is larger than the memory.
+
+```python
+import os
+import tempfile
+
+path = os.path.join(tempfile.mkdtemp(), "big.dat")
+disk = np.memmap(path, dtype="float32", mode="w+", shape=(1000, 5000))
+disk[10] = 1.5                                         # writes one row
+disk.flush()
+again = np.memmap(path, dtype="float32", mode="r", shape=(1000, 5000))
+print("file size:", os.path.getsize(path), "bytes;  row 10 sums to", again[10].sum())
+```
+
+```output
+file size: 20000000 bytes;  row 10 sums to 7500.0
+```
+
+
+The file contains only the numbers. The type and the shape must be known when it is opened. The format `.npy`, written by `np.save`, stores them as well and can be opened in the same way with `np.load(path, mmap_mode="r")`. Because of the cache the order of the axes matters even more here. Reading a row of a file is fast, and reading a column touches every part of it.
+
+## Summary
+
+An array is a block of memory together with a type, a shape and strides, the distances in bytes between neighbours along each axis. Transposing, slicing and broadcasting change only this description. In C order the rows lie one after the other.
+
+The processor reads memory in blocks, so numbers that are used together should be neighbours. `reshape` reads the elements in C order and must be combined with `transpose` if axes change their order. A file can be used as an array with `memmap`.
+
+## Try it Yourself
+
+```python
+import numpy as np
+
+a = np.arange(24, dtype="int32").reshape(2, 3, 4)
+print("strides:", a.strides)
+i, j, k = 1, 2, 3
+offset = i * a.strides[0] + j * a.strides[1] + k * a.strides[2]
+print("element", a[i, j, k], "at byte", offset, "-> place", offset // a.itemsize)
+for axes in ((0, 1, 2), (2, 0, 1), (1, 2, 0)):
+    t = a.transpose(axes)
+    print(axes, "shape", t.shape, "strides", t.strides)
+```
+
+```output
+strides: (48, 16, 4)
+element 23 at byte 92 -> place 23
+(0, 1, 2) shape (2, 3, 4) strides (48, 16, 4)
+(2, 0, 1) shape (4, 2, 3) strides (4, 48, 16)
+(1, 2, 0) shape (3, 4, 2) strides (16, 4, 48)
+```
+
+
+Predict the strides of `a[:, ::-1]` and of `a[..., None]`, and check them. What changes if the type is `int8`?
+
+## Exercise
+
+### 1. Computing strides
+
+Give the strides of an array of type `float32` with the shape `(10, 3, 64, 64)` in C order.
+
+<details>
+<summary>Solution</summary>
+
+From the right: $4$, then $64 \times 4 = 256$, then $64 \times 256 = 16{,}384$, and $3 \times 16{,}384 = 49{,}152$. The strides are `(49152, 16384, 256, 4)`.
+</details>
+
+### 2. Which order?
+
+A program reads a table of 100,000 rows and 200 columns and computes the median of each column one after the other. Which order is better? What would be better for a program that processes one row at a time?
+
+<details>
+<summary>Solution</summary>
+
+For the columns Fortran order is better, as each column then lies in one piece. For the rows C order is better. If a program does both, one can keep the table in the order that is used more often, or make a copy for the other part.
+</details>
+
+### 3. From blocks to an image
+
+An image of shape `(6, 6)` is to be divided into 9 blocks of 2 by 2 pixels, with the result shape `(9, 2, 2)`. Complete the function.
+
+```
+import numpy as np
+
+def blocks(image, k):
+    H, W = image.shape
+    return image.reshape(H // k, k, W // k, k).transpose(...).reshape(-1, k, k)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def blocks(image, k):
+    H, W = image.shape
+    return image.reshape(H // k, k, W // k, k).transpose(0, 2, 1, 3).reshape(-1, k, k)
+
+image = np.arange(36).reshape(6, 6)
+b = blocks(image, 2)
+print(b.shape, b[0].tolist(), b[1].tolist())
+print("check:", image[0:2, 2:4].tolist())
+```
+
+```output
+(9, 2, 2) [[0, 1], [6, 7]] [[2, 3], [8, 9]]
+check: [[2, 3], [8, 9]]
+```
+
+
+After the first step the axes are block row, pixel row, block column and pixel column. The transposition puts the two block axes first, and the last step joins them.
+</details>
+
+### 4. A transposition without copying
+
+Write a function that returns the strides of the transposed array from the shape and the element size of the original array in C order, for any number of axes. Test it with `a.T.strides`.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+
+def c_strides(shape, itemsize):
+    steps = np.cumprod([itemsize] + list(shape[:0:-1]))[::-1]
+    return tuple(int(s) for s in steps)
+
+a = np.zeros((2, 3, 4, 5), dtype="float32")
+print(c_strides(a.shape, a.itemsize), a.strides)
+print("transposed:", c_strides(a.shape, a.itemsize)[::-1], a.T.strides)
+```
+
+```output
+(240, 80, 20, 4) (240, 80, 20, 4)
+transposed: (4, 20, 80, 240) (4, 20, 80, 240)
+```
+
+
+The stride of an axis is the element size times the product of all lengths to its right. Transposing reverses the list.
+</details>
+
+## References
+
+1. NumPy, [Internal organization of NumPy arrays](https://numpy.org/doc/stable/dev/internals.html). Order, strides and their description. Free.
+2. NumPy, [The N-dimensional array](https://numpy.org/doc/stable/reference/arrays.ndarray.html). Memory layout and all attributes. Free.
+3. S. van der Walt, S. C. Colbert and G. Varoquaux, "The NumPy array: a structure for efficient numerical computation", *Computing in Science & Engineering* 13 (2011), 22–30, [doi:10.1109/MCSE.2011.37](https://doi.org/10.1109/MCSE.2011.37). Strides, views and their use.
