@@ -224,6 +224,100 @@ def aggregate_transform():
     return fig
 
 
+@figure
+def join_kinds():
+    O = [(1, 11, 50), (2, 12, 20), (3, 11, 70), (4, 99, 10)]; N = {11: "Ana", 12: "Bo", 13: "Cleo"}; fig, axes = plt.subplots(1, 3, figsize=(9.6, 3.2)); C = {1: "#dbe9fb", 2: "#dbe9fb", 3: "#dbe9fb", 4: "#dbe9fb", "": "#dbe9fb"}
+    from matplotlib.patches import Rectangle as R
+    for ax, k in zip(axes, ("inner", "left", "outer")):
+        rows = [(a, b, c, N.get(b, "")) for a, b, c in O if k != "inner" or b in N]; rows += [("", 13, "", "Cleo")] if k == "outer" else []; ax.axis("off"); ax.set_xlim(0, 4.4); ax.set_ylim(-.1, 5.3); ax.text(2.15, 4.75, f'how="{k}"', ha="center", fontsize=12.5)
+        for j, h in enumerate(("order", "customer", "amount", "name")): ax.text([.45, 1.45, 2.55, 3.55][j], 4.2, h, ha="center", color=MUTED, fontsize=9.5)
+        for i, r in enumerate(rows):
+            for j, v in enumerate(r): x, w = [0, .9, 2, 3.1][j], [.9, 1.1, 1.1, .95][j]; ax.add_patch(R((x, 3.3 - .75 * i), w, .7, fc="#efefef" if v == "" else ("#fde5d8" if j == 3 else "#dbe9fb"), ec="#9aa7b5")); ax.text(x + w / 2, 3.65 - .75 * i, v, ha="center", va="center", fontsize=11)
+    return fig
+
+
+@figure
+def wide_long():
+    from matplotlib.patches import Rectangle as R
+    W = [("Oslo", -4, 18), ("Rome", 8, 27), ("Dhaka", 19, 29)]; fig, ax = plt.subplots(figsize=(8.4, 3.4)); ax.axis("off"); ax.set_xlim(-.1, 11); ax.set_ylim(-.1, 5); J, L = "#dbe9fb", "#fde5d8"
+    for i, (c, a, b) in enumerate(W):
+        for j, v in enumerate((c, a, b)): ax.add_patch(R((j * 1.15, 2.9 - .65 * i), 1.15, .65, fc=["white", J, L][j], ec="#9aa7b5")); ax.text(j * 1.15 + .57, 3.22 - .65 * i, v, ha="center", va="center", fontsize=11.5)
+    for j, h in enumerate(("city", "jan", "jul")): ax.text(j * 1.15 + .57, 3.7, h, ha="center", color=MUTED, fontsize=11)
+    rows = [(c, "jan", a) for c, a, _ in W] + [(c, "jul", b) for c, _, b in W]
+    for i, r in enumerate(rows):
+        for j, v in enumerate(r): ax.add_patch(R((7 + j * 1.25, 3.75 - .65 * i), 1.25, .65, fc="white" if j == 0 else (J if r[1] == "jan" else L), ec="#9aa7b5")); ax.text(7.62 + j * 1.25, 4.07 - .65 * i, v, ha="center", va="center", fontsize=11.5)
+    for j, h in enumerate(("city", "month", "temperature")): ax.text(7.62 + j * 1.25, 4.55, h, ha="center", color=MUTED, fontsize=10)
+    for y, a, b, t in ((2.9, 3.9, 6.6, "melt"), (1.9, 6.6, 3.9, "pivot")): ax.annotate("", (b, y), (a, y), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=2)); ax.text(5.25, y + .15, t, ha="center", fontsize=12.5)
+    return fig
+
+
+@figure
+def unstack_level():
+    from matplotlib.patches import Rectangle as R
+    V = {"Dhaka": (10, 12, 15), "Khulna": (4, 5, 5)}; Y = (2022, 2023, 2024); F = ["#dbe9fb", "#fde5d8", "#d9f3ec"]; fig, ax = plt.subplots(figsize=(8.6, 3.2)); ax.axis("off"); ax.set_xlim(-.1, 11.6); ax.set_ylim(-.1, 4.9)
+    for a, (c, v) in enumerate(V.items()):
+        ax.add_patch(R((0, 3.55 - 1.95 * a - 1.3), 1.5, 1.95, fc="white", ec="#9aa7b5")); ax.text(.75, 3.22 - 1.95 * a, c, ha="center", va="center", fontsize=12)
+        for b in range(3): y = 3.55 - .65 * (3 * a + b); ax.add_patch(R((1.5, y), 1.1, .65, fc=F[b], ec="#9aa7b5")); ax.text(2.05, y + .32, Y[b], ha="center", va="center", fontsize=11.5); ax.add_patch(R((2.6, y), .9, .65, fc=F[b], ec="#9aa7b5")); ax.text(3.05, y + .32, v[b], ha="center", va="center", fontsize=11.5); ax.add_patch(R((8.2 + b * 1.1, 2.3 - .65 * a), 1.1, .65, fc=F[b], ec="#9aa7b5")); ax.text(8.75 + b * 1.1, 2.62 - .65 * a, v[b], ha="center", va="center", fontsize=11.5); ax.add_patch(R((8.2 + b * 1.1, 2.95), 1.1, .65, fc=F[b], ec="#9aa7b5")); ax.text(8.75 + b * 1.1, 3.27, Y[b], ha="center", va="center", fontsize=11.5)
+        ax.add_patch(R((6.7, 2.3 - .65 * a), 1.5, .65, fc="white", ec="#9aa7b5")); ax.text(7.45, 2.62 - .65 * a, c, ha="center", va="center", fontsize=12)
+    for x, t in ((.75, "city"), (2.05, "year"), (3.05, "tea")): ax.text(x, 4.4, t, ha="center", color=MUTED, fontsize=11)
+    ax.annotate("", (6.5, 2.3), (3.7, 2.3), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=2)); ax.text(5.1, 2.5, 'unstack("year")', ha="center", fontsize=10.5, family="DejaVu Sans Mono"); return fig
+
+
+@figure
+def time_zones():
+    fig, ax = plt.subplots(figsize=(8.6, 2.7)); ax.set_ylim(-.6, 2.7); ax.set_xlim(-16, 16)
+    for s in ax.spines.values(): s.set_visible(False)
+    ax.set_xticks([]); ax.set_yticks([]); ax.grid(False)
+    for y, (z, o) in zip((2, 1, 0), (("Dhaka", 6), ("UTC", 0), ("New York", -5))):
+        loc = 2.5 - 6 + o; mid = -(loc % 24); mids = [m for m in (mid - 24, mid, mid + 24) if -12 < m < 14]; ax.plot([-12, 14], [y, y], color="#9aa7b5", lw=2)
+        for m in mids: ax.plot([m, m], [y - .14, y + .14], color=INK, lw=2); ax.text(m + .3, y + .22, "10 January", fontsize=9.5, color=MUTED, bbox=dict(fc="white", ec="none", pad=1)); ax.text(m - .3, y + .22, "9 January", fontsize=9.5, color=MUTED, ha="right")
+        ax.plot(0, y, "o", color=BLUE, ms=9, zorder=5); ax.text(.35, y - .34, f"{int(loc % 24):02d}:30", fontsize=12); ax.text(-12.6, y, z, ha="right", va="center", fontsize=12)
+    ax.axvline(0, color=BLUE, lw=1.3, ls=(0, (4, 3)), zorder=0); return fig
+
+
+@figure
+def rolling_co2():
+    import statsmodels.api as sm
+    m = sm.datasets.co2.load_pandas().data["co2"].resample("MS").mean().interpolate(); t, c = m.rolling(12).mean(), m.rolling(12, center=True).mean(); s = slice("1990", "1996"); fig, ax = plt.subplots(figsize=(8.2, 3.5)); ax.plot(m[s].index, m[s], color="#b5b5b5", lw=1.6); ax.plot(t[s].index, t[s], color=BLUE, lw=2.2); ax.plot(c[s].index, c[s], color=ORANGE, lw=2.2); ax.set_ylabel("CO$_2$ in ppm"); e = m[s].index[-1]; ax.set_xlim(m[s].index[0], e + (e - m[s].index[0]) * .17); ax.text(e, c[s].iloc[-1] + .5, "  centred", va="center"); ax.text(e, t[s].iloc[-1] - .6, "  trailing", va="center"); ax.annotate("monthly", (m.loc["1991-05"].index[0], m.loc["1991-05"].iloc[0]), xytext=(-8, 12), textcoords="offset points", color=MUTED, ha="center"); return fig
+
+
+@figure
+def row_loops():
+    import pandas as pd, time
+    rng = np.random.default_rng(0); d = pd.DataFrame({"city": rng.choice(["Dhaka", "Khulna", "Sylhet"], 20000), "amount": rng.gamma(2, 50, 20000)})
+    F = {"iterrows": lambda: [r["amount"] * 1.15 if r["city"] == "Dhaka" else r["amount"] for _, r in d.iterrows()], "apply(axis=1)": lambda: d.apply(lambda r: r["amount"] * 1.15 if r["city"] == "Dhaka" else r["amount"], axis=1), "zip over columns": lambda: [a * 1.15 if c == "Dhaka" else a for c, a in zip(d["city"], d["amount"])], "whole columns": lambda: d["amount"].where(d["city"] != "Dhaka", d["amount"] * 1.15)}; T = []
+    for f in F.values():
+        b = 9e9
+        for _ in range(3): s = time.perf_counter(); f(); b = min(b, time.perf_counter() - s)
+        T.append(b * 1000)
+    fig, ax = plt.subplots(figsize=(7.8, 2.7)); y = np.arange(4)[::-1]; ax.plot(T, y, "o", color=BLUE, ms=10); ax.hlines(y, .1, T, color="#a9c9f3", lw=2); ax.set_xscale("log"); ax.set_xlim(.1, 3000); ax.set_yticks(y, F); ax.set_ylim(-.6, 3.6); ax.set_xlabel("milliseconds"); ax.grid(axis="y", visible=False)
+    for a, b in zip(T, y): ax.text(a * 1.25, b, f"{a:.1f}" if a < 10 else f"{a:.0f}", va="center")
+    return fig
+
+
+@figure
+def category_codes():
+    from matplotlib.patches import Rectangle as R
+    V = ["Dhaka", "Khulna", "Dhaka", "Sylhet", "Khulna", "Dhaka"]; K = ["Dhaka", "Khulna", "Sylhet"]; C = ["#dbe9fb", "#fde5d8", "#d9f3ec"]; fig, ax = plt.subplots(figsize=(8, 3)); ax.axis("off"); ax.set_xlim(-.1, 10.8); ax.set_ylim(-.1, 4.6)
+    for i, v in enumerate(V): k = K.index(v); y = 3.1 - .6 * i; ax.add_patch(R((0, y), 2, .6, fc=C[k], ec="#9aa7b5")); ax.text(1, y + .3, v, ha="center", va="center", fontsize=12); ax.add_patch(R((5, y), .8, .6, fc=C[k], ec="#9aa7b5")); ax.text(5.4, y + .3, k, ha="center", va="center", fontsize=12)
+    for k, v in enumerate(K): y = 2.3 - .6 * k; ax.add_patch(R((7.5, y), .7, .6, fc=C[k], ec="#9aa7b5")); ax.add_patch(R((8.2, y), 2, .6, fc=C[k], ec="#9aa7b5")); ax.text(7.85, y + .3, k, ha="center", va="center", fontsize=12); ax.text(9.2, y + .3, v, ha="center", va="center", fontsize=12)
+    for x, y, t in ((1, 4, "text"), (5.4, 4, "codes"), (8.85, 3.2, "categories")): ax.text(x, y, t, ha="center", color=MUTED, fontsize=11.5)
+    ax.annotate("", (4.7, 1.9), (2.3, 1.9), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=1.8)); return fig
+
+
+@figure
+def lazy_plan():
+    from matplotlib.patches import FancyBboxPatch as B
+    fig, ax = plt.subplots(figsize=(9, 2.9)); ax.axis("off"); ax.set_xlim(-.1, 15); ax.set_ylim(-.2, 4.5)
+    for y, lab, S in ((2.6, "step by step", [("read all\n4 columns", 3.2, 1), ("group all\ncities", 3.2, 1), ("keep\nDhaka", 3.2, 0)]), (.3, "optimized", [("read 3 columns,\nonly Dhaka", 3.2, 2), ("group\nDhaka", 3.2, 2)])):
+        ax.text(0, y + .65, lab, va="center", fontsize=12); x = 3.2
+        for k, (t, w, c) in enumerate(S):
+            ax.add_patch(B((x, y), w, 1.3, boxstyle="round,pad=0,rounding_size=.15", fc=["#eef1f4", "#fde5d8", "#d9f3ec"][c], ec="#9aa7b5")); ax.text(x + w / 2, y + .65, t, ha="center", va="center", fontsize=11.5)
+            if k: ax.annotate("", (x - .1, y + .65), (x - .8, y + .65), arrowprops=dict(arrowstyle="-|>", color=MUTED, lw=1.8))
+            x += w + .9
+    return fig
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or FIGS:

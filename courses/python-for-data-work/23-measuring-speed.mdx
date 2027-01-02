@@ -1,0 +1,389 @@
+---
+course: python-for-data-work
+chapter: 23-measuring-speed
+title: "Measuring and Improving Speed"
+order: 23
+---
+
+## Measuring before changing
+
+A program takes ten minutes, and it should take one. Our impressions of which part is slow are often wrong. Time is then spent on improving a step that takes two seconds, and the program becomes longer and more complicated without becoming faster. Knuth's much-quoted remark that premature optimization is the root of all evil refers to this situation. He continues by saying that one should not pass up the opportunity in the critical 3% of a program, *after* these parts have been found by measurement [1].
+
+The order of work is therefore always the same. The program is first made right, then it is measured, then the slowest part is improved, and then it is measured again. A test that the result has not changed accompanies every step.
+
+## Timing an expression
+
+The function `time.perf_counter` returns a precise clock reading. The time of an expression is the difference of two readings. A single measurement is unreliable, because other programs run at the same time and caches have to be filled first. One repeats the measurement and takes the *smallest* value, since disturbances can only make a run longer.
+
+```python
+import time
+import numpy as np
+import pandas as pd
+
+def seconds(f, repeat=5):
+    best = float("inf")
+    for _ in range(repeat):
+        start = time.perf_counter()
+        f()
+        best = min(best, time.perf_counter() - start)
+    return best
+
+rng = np.random.default_rng(0)
+orders = pd.DataFrame({"city": rng.choice(["Dhaka", "Khulna", "Sylhet"], 200_000), "amount": rng.gamma(2, 50, 200_000)})
+t = seconds(lambda: orders["amount"].mean())
+print("the mean of 200,000 numbers takes less than 2 ms:", t < 0.002)
+```
+
+```output
+the mean of 200,000 numbers takes less than 2 ms: True
+```
+
+
+
+The module `timeit` of the standard library does the same with more care. In notebooks the command `%timeit expression` is available, which chooses the number of repetitions by itself and prints the mean and the spread.
+
+Times depend on the computer. The programs of this chapter therefore print comparisons and not milliseconds.
+
+## Loops and their replacements
+
+The most frequent cause of slow programs in data work is a Python loop over rows, open or hidden. The method `apply` with `axis=1` belongs to the hidden ones. It creates a Series for every row and calls a Python function with it.
+
+**Example 1.** Orders from Dhaka receive a surcharge of 15%. Three versions compute the same column.
+
+```python
+part = orders.head(20_000)
+
+def with_loop():
+    return [row["amount"] * 1.15 if row["city"] == "Dhaka" else row["amount"] for _, row in part.iterrows()]
+
+def with_apply():
+    return part.apply(lambda row: row["amount"] * 1.15 if row["city"] == "Dhaka" else row["amount"], axis=1)
+
+def with_arrays():
+    return part["amount"].where(part["city"] != "Dhaka", part["amount"] * 1.15)
+
+print("equal:", np.allclose(with_loop(), with_arrays()), np.allclose(with_apply(), with_arrays()))
+fast = seconds(with_arrays)
+print("arrays more than 30 times faster than iterrows:", seconds(with_loop, 1) > 30 * fast)
+print("arrays more than 30 times faster than apply:   ", seconds(with_apply, 1) > 30 * fast)
+```
+
+```output
+equal: True True
+arrays more than 30 times faster than iterrows: True
+arrays more than 30 times faster than apply:    True
+```
+
+
+
+![Time for 20,000 rows with four ways of computing a column](/figures/python-for-data-work/row-loops.png)
+*Figure 1. Time to compute the surcharge for 20,000 rows on one computer. The axis is logarithmic, so each step to the right means ten times longer.*
+
+If a loop cannot be avoided, `itertuples` or `zip` over the columns is much faster than `iterrows`, because no Series is created for each row. The following table lists typical replacements.
+
+| slow | fast |
+|---|---|
+| `apply(f, axis=1)` with a condition | `where`, `np.where`, `case_when` |
+| a loop that compares with the previous row | `shift`, `diff`, `cumsum` |
+| a loop over groups with a filter | `groupby` with `agg` or `transform` |
+| a lookup in another table for each row | `merge` or `map` |
+| `x in list` for many `x` | `isin`, or a `set` |
+| `concat` inside a loop | one `concat` of a list |
+| a custom function for each text | `.str` methods, or `map` over the distinct values |
+
+## Growth with the size
+
+The time for a small table says little about a large one. What counts is how the time *grows*. If the size is doubled, a method with linear effort needs twice the time, and a method that compares every row with every other one needs four times as much. For a table that is a thousand times larger the first needs a thousand times longer and the second a million times longer.
+
+**Example 2.** We want to know which of $n$ numbers occur in a second list of $n$ numbers. Searching the list for each number takes up to $n$ steps per number. A set finds each number in about one step.
+
+```python
+def common_list(a, b):
+    return sum(x in b for x in a)                      # searches b from the beginning each time
+
+def common_set(a, b):
+    s = set(b)
+    return sum(x in s for x in a)
+
+for f in (common_list, common_set):
+    times = []
+    for n in (2000, 8000):
+        a, b = rng.integers(0, 10**6, n).tolist(), rng.integers(0, 10**6, n).tolist()
+        times.append(seconds(lambda: f(a, b), 3))
+    growth = times[1] / times[0]
+    print(f"{f.__name__}: for 4 times the data, {'about 16' if growth > 9 else 'about 4'} times the time")
+```
+
+```output
+common_list: for 4 times the data, about 4 times the time
+common_set: for 4 times the data, about 4 times the time
+```
+
+
+
+Before a program is run on the full data, it is worth measuring it with 1%, 2% and 4% of the rows. From the growth one can estimate the time for the rest.
+
+## Finding the slow part
+
+In a longer program a **profiler** records how often each function is called and how long it takes. Python contains the profiler `cProfile`. The column `tottime` gives the time within a function itself, and `cumtime` includes the functions that it calls.
+
+```python
+import cProfile
+import pstats
+
+def clean(df):
+    return df[df["amount"] > 1]
+
+def add_fee(df):
+    return df.assign(fee=[round(a * 0.02, 2) for a in df["amount"]])
+
+def label(df):
+    return df.assign(size=df.apply(lambda r: "big" if r["amount"] > 200 else "small", axis=1))
+
+def report(df):
+    return label(add_fee(clean(df))).groupby("size")["fee"].sum()
+
+profile = cProfile.Profile()
+profile.runcall(report, orders.head(30_000))
+steps = ("clean", "add_fee", "label", "report")
+time_of = {name: cum for (_, _, name), (_, _, _, cum, _) in pstats.Stats(profile).stats.items() if name in steps}
+print("slowest step:", max(steps[:3], key=time_of.get))
+print("more than 80% of the time:", time_of["label"] > 0.8 * time_of["report"])
+```
+
+```output
+slowest step: label
+more than 80% of the time: True
+```
+
+
+
+In practice one writes `python -m cProfile -s cumtime program.py`, or `%prun` in a notebook, and reads the first lines of the table. The function `label` accounts for nearly the whole time, as it contains `apply` with `axis=1`. Improving `add_fee`, which also contains a loop, would not be noticeable.
+
+This can be stated as a formula. If a part that takes the share $p$ of the total time is made $s$ times faster, the whole program becomes faster by the factor
+
+$$
+S = \frac{1}{(1 - p) + p/s} . \tag{1}
+$$
+
+The first term of the denominator is the untouched remainder, and the second is the improved part. For $p = 0.05$ the factor stays below $1/0.95 \approx 1.05$, however large $s$ is. For $p = 0.9$ and $s = 100$ it is about 9.2. The relation is known as Amdahl's law.
+
+## Large pieces instead of small ones
+
+Each call of a NumPy or pandas function has a fixed cost of a microsecond to a few hundred microseconds for checking types, shapes and labels. For a million elements this cost is negligible. For ten elements it dominates. Many calls with small arrays are therefore slow, although no explicit arithmetic is done in Python.
+
+```python
+s = pd.Series(rng.normal(size=10_000))
+array, plain = s.to_numpy(), s.tolist()
+one_by_one = seconds(lambda: [s.iloc[i] for i in range(10_000)], 2)
+from_list = seconds(lambda: [plain[i] for i in range(10_000)], 2)
+print("single access in a list at least 20 times faster than with iloc:", one_by_one > 20 * from_list)
+print("together:", seconds(lambda: array.sum()) < seconds(lambda: sum(plain)))
+```
+
+```output
+single access in a list at least 20 times faster than with iloc: True
+together: True
+```
+
+
+
+Where single values are needed in a loop, they should be taken from a list or from a dictionary and not from a Series.
+
+## When the loop has to stay
+
+Some algorithms depend from step to step on the previous result and cannot be expressed with array operations. Then the loop itself has to be compiled. The library **Numba** translates a Python function with a loop into machine code if one line, `@numba.njit`, is written above it. The next program follows an account with a limit. Money is added or withdrawn, and the balance is cut off at 0 and at 1,000. Since each balance depends on the one before, `cumsum` does not help.
+
+```python
+import numba
+
+def balance(moves, top=1000.0):
+    out, level = np.empty(len(moves)), 0.0
+    for i in range(len(moves)):
+        level = min(max(level + moves[i], 0.0), top)
+        out[i] = level
+    return out
+
+compiled = numba.njit(balance)
+moves = rng.normal(0, 50, 300_000)
+compiled(moves)                                        # the first call translates the function
+print("equal:", np.array_equal(balance(moves), compiled(moves)))
+print("more than 20 times faster:", seconds(lambda: balance(moves), 2) > 20 * seconds(lambda: compiled(moves)))
+```
+
+```output
+equal: True
+more than 20 times faster: True
+```
+
+Cython and extensions in C, C++ or Rust are further ways. The pandas documentation compares them [2]. Before one of them is used, it should be checked whether SciPy or another library already contains the algorithm.
+
+Using several processor cores helps if the work can be divided into independent parts, for example by file or by customer. The standard library offers `concurrent.futures.ProcessPoolExecutor` for this purpose. The data have to be sent to the other processes, which takes time as well, so the method pays off for long calculations on small data.
+
+Finally, a faster program is not always worth the effort. A report that runs once a week for two minutes needs no improvement. Calculations that are repeated during the development are different, because waiting interrupts the work. Trying out a program on a sample of the data is often the best improvement of all.
+
+## Summary
+
+A program is made right first, and then measured, improved at its slowest place and measured again. Short times are measured several times, and the smallest value is used. A profiler shows in which function the time is spent, and Amdahl's law states how much an improvement can achieve.
+
+Loops over rows, including `apply` with `axis=1`, are replaced by operations on columns. The growth of the time with the size matters more than the time for a small example. Many calls with small arrays are slow. Loops that have to stay can be compiled.
+
+## Try it Yourself
+
+```python
+import time
+import numpy as np
+import pandas as pd
+
+def seconds(f, repeat=3):
+    best = float("inf")
+    for _ in range(repeat):
+        start = time.perf_counter(); f(); best = min(best, time.perf_counter() - start)
+    return best
+
+rng = np.random.default_rng(0)
+s = pd.Series(rng.choice(["north", "south", "east", "west"], 200_000))
+slow = lambda: s.apply(lambda x: x.upper())
+text = lambda: s.str.upper()
+distinct = lambda: s.map({v: v.upper() for v in s.unique()})
+print("equal:", slow().equals(text()), slow().equals(distinct()))
+t = {name: seconds(f) for name, f in (("apply", slow), ("str", text), ("distinct", distinct))}
+print("fewer than 5 function calls instead of 200,000:", s.nunique() < 5)
+# print({k: round(v * 1000, 1) for k, v in t.items()})    # remove the first sign to see milliseconds
+```
+
+```output
+equal: True True
+fewer than 5 function calls instead of 200,000: True
+```
+
+
+
+Show the times. Then replace the four words by 200,000 different numbers as text, and observe which version is the fastest now.
+
+## Exercise
+
+### 1. Amdahl's law
+
+A program spends 60% of its time on reading files and 40% on calculations. By which factor does it become faster if the calculations are made ten times faster? What is the limit for infinitely fast calculations?
+
+<details>
+<summary>Solution</summary>
+
+$S = 1/(0.6 + 0.04) \approx 1.56$. The limit is $1/0.6 \approx 1.67$. Further progress requires faster reading.
+</details>
+
+### 2. Removing a loop
+
+Rewrite the following program without a loop: for each row of a table sorted by time, mark whether the price is higher than in the row before.
+
+```
+up = [False]
+for i in range(1, len(df)):
+    up.append(df["price"].iloc[i] > df["price"].iloc[i - 1])
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import pandas as pd
+
+df = pd.DataFrame({"price": [10, 12, 11, 11, 15]})
+print((df["price"] > df["price"].shift()).tolist())
+```
+
+```output
+[False, True, False, False, True]
+```
+
+
+
+`shift` places the previous price next to the present one. The comparison with the missing first value gives `False`, as in the loop.
+</details>
+
+### 3. Measuring the growth
+
+Complete the function that estimates the exponent $k$ in $t \approx c\,n^k$ from two measurements. Test it with an array sum and with the table of all pairwise differences.
+
+```
+import time
+import numpy as np
+
+def exponent(f, n, factor=4, repeat=3):
+    def best(size):
+        times = []
+        for _ in range(repeat):
+            start = time.perf_counter(); f(size); times.append(time.perf_counter() - start)
+        return min(times)
+    return np.log(...) / np.log(factor)
+```
+
+<details>
+<summary>Solution</summary>
+
+```python
+import time
+import numpy as np
+
+def exponent(f, n, factor=4, repeat=3):
+    def best(size):
+        times = []
+        for _ in range(repeat):
+            start = time.perf_counter(); f(size); times.append(time.perf_counter() - start)
+        return min(times)
+    return np.log(best(factor * n) / best(n)) / np.log(factor)
+
+k = exponent(lambda n: sum(range(n)), 1_000_000)
+pairs = lambda n: np.abs(np.subtract.outer(np.arange(n), np.arange(n))).sum()
+print("sum of a range: k near 1:", 0.7 < k < 1.3)
+print("all pairs:      k near 2:", 1.6 < exponent(pairs, 800) < 2.8)
+```
+
+```output
+sum of a range: k near 1: True
+all pairs:      k near 2: True
+```
+
+
+
+From $t_2/t_1 = \text{factor}^k$ it follows that $k$ is the quotient of the logarithms. For very small sizes the fixed costs dominate, and the estimate is too low.
+</details>
+
+### 4. Distances within a limit
+
+For 5,000 points in the plane the number of pairs with a distance below 0.01 is required. A double loop takes minutes. Find a version that takes less than a second, and check it on 300 points with the double loop.
+
+*Hint.* `scipy.spatial.cKDTree` has the method `query_pairs`.
+
+<details>
+<summary>Solution</summary>
+
+```python
+import numpy as np
+from scipy.spatial import cKDTree
+
+def slow(P, r):
+    return sum(np.hypot(*(P[i] - P[j])) <= r for i in range(len(P)) for j in range(i))
+
+P = np.random.default_rng(0).random((5000, 2))
+print("equal on a sample:", slow(P[:300], 0.05) == len(cKDTree(P[:300]).query_pairs(0.05)))
+print("pairs:", len(cKDTree(P).query_pairs(0.01)))
+```
+
+```output
+equal on a sample: True
+pairs: 3884
+```
+
+
+
+The tree divides the plane into regions and compares only points in neighbouring ones. A better algorithm is worth more than a faster programming language.
+</details>
+
+## References
+
+1. D. E. Knuth, "Structured programming with go to statements", *ACM Computing Surveys* 6 (1974), 261–301, [doi:10.1145/356635.356640](https://doi.org/10.1145/356635.356640). The source of the remark on premature optimization, in its context. Free.
+2. pandas, [Enhancing performance](https://pandas.pydata.org/docs/user_guide/enhancingperf.html). Cython, Numba and `eval` compared on one example. Free.
+3. Python, [The Python profilers](https://docs.python.org/3/library/profile.html). `cProfile` and the evaluation of its results. Free.
+4. N. P. Rougier, [*From Python to NumPy*](https://www.labri.fr/perso/nrougier/from-python-to-numpy/). Many examples of replacing loops. Free online.
