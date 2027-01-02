@@ -113,6 +113,9 @@ float32 12
 - **Outputs must be real.** Run the code against the kernel and paste the actual result.
   Never fabricate or guess output. Plots → `![](data:image/png;base64,…)`. DataFrames → HTML.
 - No trailing blank lines inside code blocks.
+- **Code is for reading.** One statement per line, no `;`, lines of at most 64 characters (longer ones are cut off on the
+  page), short steps with named intermediate values instead of nested expressions. `python tools/format_code.py FILE` does
+  the mechanical part and proves that the program is unchanged. Keep output lines within 64 characters too.
 - Comments inside the code block may annotate the expected value inline, e.g. `# → 12`.
 
 ### 5. Math — LaTeX only
@@ -319,6 +322,8 @@ reply. `math-optimization` is the model. **Where this rule differs from rules 3,
   the committed version was lost; lint rules 2–9.
 - `python tools/fill_outputs.py FILE` — run the chapter in one plain namespace and write the real
   stdout into every `output` block; `--check` only compares, `--missing` only inserts absent blocks.
+- `python tools/format_code.py [--check] [--over N] FILE...` — split statements that share a line and wrap long lines
+  (needs `ruff`); the syntax tree stays equal, so the outputs remain valid.
 - `python tools/run_chapter.py FILE_OR_DIR` — run every python block on the real kernel (one
   session per chapter, top to bottom) and diff against its `output` block; `--fix B12` /
   `--fix-all` pastes the real output. Needs the `environment/` stack installed.

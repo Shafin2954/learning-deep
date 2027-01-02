@@ -29,17 +29,32 @@ import statsmodels.api as sm
 import torch
 from torch import nn
 
-torch.manual_seed(0); torch.set_num_threads(2)
-y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv")["y"].to_numpy() / 1000
-L, H = 168, 24; cut = 24 * 108                                           # the first 108 days are for training
+torch.manual_seed(0)
+torch.set_num_threads(2)
+y = (
+    pd.read_csv(
+        Path(sm.__file__).parent
+        / "tsa/stl/tests/results/mstl_elec_vic.csv"
+    )["y"].to_numpy()
+    / 1000
+)
+L, H = 168, 24
+cut = 24 * 108  # the first 108 days are for training
 
 def windows(starts):
-    X = np.stack([y[s - L:s] for s in starts]); Z = np.stack([y[s:s + H] for s in starts]); m = X.mean(axis=1, keepdims=True)
-    return [torch.tensor(v, dtype=torch.float32) for v in (X / m - 1, Z / m - 1, m)]
+    X = np.stack([y[s - L : s] for s in starts])
+    Z = np.stack([y[s : s + H] for s in starts])
+    m = X.mean(axis=1, keepdims=True)
+    return [
+        torch.tensor(v, dtype=torch.float32)
+        for v in (X / m - 1, Z / m - 1, m)
+    ]
 
-Xa, Ya, _ = windows(range(L, cut - H + 1)); Xb, Yb, mb = windows(range(cut, len(y) - H + 1, 24))
+Xa, Ya, _ = windows(range(L, cut - H + 1))
+Xb, Yb, mb = windows(range(cut, len(y) - H + 1, 24))
 def mae(p): return float(((p - Yb).abs() * mb).mean())
-print("training windows:", len(Xa), "  test days:", len(Xb)); print(f"same hour of last week: {mae(Xb[:, :24]):.3f} GW")
+print("training windows:", len(Xa), "  test days:", len(Xb))
+print(f"same hour of last week: {mae(Xb[:, :24]):.3f} GW")
 ```
 
 ```output
@@ -55,9 +70,15 @@ One matrix with $168 \times 24$ weights is a direct forecast with a separate reg
 it can be computed by ridge regression.
 
 ```python
-A = torch.cat([Xa, torch.ones(len(Xa), 1)], dim=1); B = torch.cat([Xb, torch.ones(len(Xb), 1)], dim=1)
+A = torch.cat([Xa, torch.ones(len(Xa), 1)], dim=1)
+B = torch.cat([Xb, torch.ones(len(Xb), 1)], dim=1)
 for lam in (0.01, 1.0, 10.0, 100.0):
-    W = torch.linalg.solve(A.T @ A + lam * torch.eye(L + 1), A.T @ Ya); print(f"ridge parameter {lam:<6} test error {mae(B @ W):.3f} GW")
+    W = torch.linalg.solve(
+        A.T @ A + lam * torch.eye(L + 1), A.T @ Ya
+    )
+    print(
+        f"ridge parameter {lam:<6} test error {mae(B @ W):.3f} GW"
+    )
 ```
 
 ```output
@@ -99,24 +120,37 @@ blocks are added. The principle resembles boosting, where each tree works on wha
 ```python
 class Block(nn.Module):
     def __init__(self, backcast, forecast, width=64):
-        super().__init__(); k = backcast.shape[0]
-        self.layers = nn.Sequential(nn.Linear(L, width), nn.ReLU(), nn.Linear(width, width), nn.ReLU(), nn.Linear(width, k))
-        self.register_buffer("vb", backcast); self.register_buffer("vf", forecast)
+        super().__init__()
+        k = backcast.shape[0]
+        self.layers = nn.Sequential(
+            nn.Linear(L, width), nn.ReLU(), nn.Linear(width, width),
+            nn.ReLU(), nn.Linear(width, k)
+        )
+        self.register_buffer("vb", backcast)
+        self.register_buffer("vf", forecast)
 
     def forward(self, x):
-        theta = self.layers(x); return theta @ self.vb, theta @ self.vf
+        theta = self.layers(x)
+        return theta @ self.vb, theta @ self.vf
 
 class NBeats(nn.Module):
-    def __init__(self, bases): super().__init__(); self.blocks = nn.ModuleList(Block(*b) for b in bases)
+    def __init__(self, bases):
+        super().__init__()
+        self.blocks = nn.ModuleList(Block(*b) for b in bases)
 
     def forward(self, x, parts=False):
         out = []
         for block in self.blocks:
-            back, fore = block(x); x = x - back; out.append(fore)
+            back, fore = block(x)
+            x = x - back
+            out.append(fore)
         return out if parts else sum(out)
 
 backs, fores = Block(torch.randn(5, L), torch.randn(5, H))(Xb)
-print("one block, 5 patterns: backcast", tuple(backs.shape), " forecast", tuple(fores.shape))
+print(
+    "one block, 5 patterns: backcast", tuple(backs.shape),
+    " forecast", tuple(fores.shape)
+)
 ```
 
 ```output
@@ -136,18 +170,45 @@ continuation.
 ```python
 time = torch.arange(-L, H, dtype=torch.float32)
 trend = torch.stack([(time / L)**p for p in range(3)])
-def waves(period, K): return torch.cat([torch.stack([torch.sin(2 * np.pi * k * time / period), torch.cos(2 * np.pi * k * time / period)]) for k in range(1, K + 1)])
+
+def waves(period, K):
+    return torch.cat(
+        [
+            torch.stack(
+                [
+                    torch.sin(2 * np.pi * k * time / period),
+                    torch.cos(2 * np.pi * k * time / period),
+                ]
+            )
+            for k in range(1, K + 1)
+        ]
+    )
+
 season = torch.cat([waves(24, 8), waves(168, 6)])
 split = lambda b: (b[:, :L], b[:, L:])
 
 def train(net, steps=800, lr=2e-3, batch=256):
-    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-2); plan = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
+    opt = torch.optim.AdamW(
+        net.parameters(), lr=lr, weight_decay=1e-2
+    )
+    plan = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
     for _ in range(steps):
-        i = torch.randint(0, len(Xa), (batch,)); loss = (net(Xa[i]) - Ya[i]).abs().mean(); opt.zero_grad(); loss.backward(); opt.step(); plan.step()
+        i = torch.randint(0, len(Xa), (batch,))
+        loss = (net(Xa[i]) - Ya[i]).abs().mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        plan.step()
     return net
 
-torch.manual_seed(0); net = train(NBeats([split(trend)] * 2 + [split(season)] * 2))
-with torch.no_grad(): parts = net(Xb, parts=True); print(f"interpretable N-BEATS: {mae(sum(parts)):.3f} GW,  weights: {sum(p.numel() for p in net.parameters())}")
+torch.manual_seed(0)
+net = train(NBeats([split(trend)] * 2 + [split(season)] * 2))
+with torch.no_grad():
+    parts = net(Xb, parts=True)
+    print(
+        f"interpretable N-BEATS: {mae(sum(parts)):.3f} GW,  "
+        f"weights: {sum(p.numel() for p in net.parameters())}"
+    )
 ```
 
 ```output
@@ -166,10 +227,23 @@ this step.
 ```python
 preds = []
 for seed in range(4):
-    torch.manual_seed(seed); m = train(NBeats([split(trend)] * 2 + [split(season)] * 2), steps=400)
-    with torch.no_grad(): preds.append(m(Xb))
-print("single networks:", [round(mae(p), 3) for p in preds]); print(f"median of the four: {mae(torch.stack(preds).median(dim=0).values):.3f} GW")
-W = torch.linalg.solve(A.T @ A + 10.0 * torch.eye(L + 1), A.T @ Ya); print(f"mean of the networks and ridge regression: {mae((torch.stack(preds).median(dim=0).values + B @ W) / 2):.3f} GW")
+    torch.manual_seed(seed)
+    m = train(
+        NBeats([split(trend)] * 2 + [split(season)] * 2), steps=400
+    )
+    with torch.no_grad():
+        preds.append(m(Xb))
+print("single networks:", [round(mae(p), 3) for p in preds])
+print(
+    "median of the four: "
+    f"{mae(torch.stack(preds).median(dim=0).values):.3f} GW"
+)
+W = torch.linalg.solve(A.T @ A + 10.0 * torch.eye(L + 1), A.T @ Ya)
+print(
+    "mean of the networks and ridge regression: "
+    f"{mae((torch.stack(preds).median(dim=0).values + B @ W) / 2):.3f} "
+    "GW"
+)
 ```
 
 ```output
@@ -211,14 +285,33 @@ reduces the errors. For a single short series simpler models are usually as good
 import numpy as np
 import torch
 
-rng = np.random.default_rng(0); L, H = 48, 12                     # a linear map for many simulated series with the period 12
+rng = np.random.default_rng(0)
+# a linear map for many simulated series with the period 12
+L, H = 48, 12
+
 def series(n):
-    t = np.arange(L + H); a, p = rng.uniform(0.5, 2, (n, 1)), rng.uniform(0, 6, (n, 1))
-    return torch.tensor(a * np.sin(2 * np.pi * t / 12 + p) + rng.normal(0, 0.02, (n, 1)) * t + rng.normal(0, 0.5, (n, L + H)), dtype=torch.float32)
-train, test = series(5000), series(2000); A, B = train[:, :L], test[:, :L]
+    t = np.arange(L + H)
+    a, p = rng.uniform(0.5, 2, (n, 1)), rng.uniform(0, 6, (n, 1))
+    return torch.tensor(
+        a * np.sin(2 * np.pi * t / 12 + p)
+        + rng.normal(0, 0.02, (n, 1)) * t
+        + rng.normal(0, 0.5, (n, L + H)),
+        dtype=torch.float32,
+    )
+
+train, test = series(5000), series(2000)
+A, B = train[:, :L], test[:, :L]
 W = torch.linalg.solve(A.T @ A + 10 * torch.eye(L), A.T @ train[:, L:])
-print(f"last period repeated: {(test[:, L - 12:L] - test[:, L:]).abs().mean():.3f},  linear map: {(B @ W - test[:, L:]).abs().mean():.3f},  noise alone: {0.5 * np.sqrt(2 / np.pi):.3f}")
-print("largest weights for the first forecast at the lags:", (L - W[:, 0].abs().topk(4).indices).tolist())
+print(
+    "last period repeated: "
+    f"{(test[:, L - 12 : L] - test[:, L:]).abs().mean():.3f},  "
+    f"linear map: {(B @ W - test[:, L:]).abs().mean():.3f},  "
+    f"noise alone: {0.5 * np.sqrt(2 / np.pi):.3f}"
+)
+print(
+    "largest weights for the first forecast at the lags:",
+    (L - W[:, 0].abs().topk(4).indices).tolist(),
+)
 ```
 
 ```output
@@ -273,11 +366,35 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 
-y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv")["y"].to_numpy() / 1000
-t = np.arange(-168, 24); w = lambda P, K: [f(2 * np.pi * k * t / P) for k in range(1, K + 1) for f in (np.sin, np.cos)]
-starts = range(24 * 108, len(y) - 23, 24); X = np.stack([y[s - 168:s] for s in starts]); Z = np.stack([y[s:s + 24] for s in starts])
-for name, rows in (("constant, day", [np.ones(192)] + w(24, 8)), ("constant, day, week", [np.ones(192)] + w(24, 8) + w(168, 6)), ("with linear trend", [np.ones(192), t / 168] + w(24, 8) + w(168, 6))):
-    V = np.stack(rows); Vb, Vf = V[:, :168], V[:, 168:]; theta = np.linalg.solve(Vb @ Vb.T + 1.0 * np.eye(len(V)), Vb @ X.T)
+y = (
+    pd.read_csv(
+        Path(sm.__file__).parent
+        / "tsa/stl/tests/results/mstl_elec_vic.csv"
+    )["y"].to_numpy()
+    / 1000
+)
+t = np.arange(-168, 24)
+w = lambda P, K: [
+    f(2 * np.pi * k * t / P)
+    for k in range(1, K + 1)
+    for f in (np.sin, np.cos)
+]
+starts = range(24 * 108, len(y) - 23, 24)
+X = np.stack([y[s - 168 : s] for s in starts])
+Z = np.stack([y[s : s + 24] for s in starts])
+for name, rows in (
+    ("constant, day", [np.ones(192)] + w(24, 8)),
+    ("constant, day, week", [np.ones(192)] + w(24, 8) + w(168, 6)),
+    (
+        "with linear trend",
+        [np.ones(192), t / 168] + w(24, 8) + w(168, 6),
+    ),
+):
+    V = np.stack(rows)
+    Vb, Vf = V[:, :168], V[:, 168:]
+    theta = np.linalg.solve(
+        Vb @ Vb.T + 1.0 * np.eye(len(V)), Vb @ X.T
+    )
     print(f"{name:<21} {np.abs(theta.T @ Vf - Z).mean():.3f} GW")
 ```
 
@@ -306,11 +423,30 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 
-y = pd.read_csv(Path(sm.__file__).parent / "tsa/stl/tests/results/mstl_elec_vic.csv")["y"].to_numpy() / 1000; cut = 24 * 108
+y = (
+    pd.read_csv(
+        Path(sm.__file__).parent
+        / "tsa/stl/tests/results/mstl_elec_vic.csv"
+    )["y"].to_numpy()
+    / 1000
+)
+cut = 24 * 108
 for L in (24, 72, 168, 336):
-    def win(s): X = np.stack([y[k - L:k] for k in s]); m = X.mean(axis=1, keepdims=True); return np.c_[X / m - 1, np.ones(len(X))], np.stack([y[k:k + 24] for k in s]) / m - 1, m
-    A, Y, _ = win(range(336, cut - 23)); B, Z, m = win(range(cut, len(y) - 23, 24)); e = []
-    for lam in (1, 10, 100): W = np.linalg.solve(A.T @ A + lam * np.eye(L + 1), A.T @ Y); e.append(np.mean(np.abs(B @ W - Z) * m))
+
+    def win(s):
+        X = np.stack([y[k - L : k] for k in s])
+        m = X.mean(axis=1, keepdims=True)
+        return (
+            np.c_[X / m - 1, np.ones(len(X))],
+            np.stack([y[k : k + 24] for k in s]) / m - 1, m
+        )
+
+    A, Y, _ = win(range(336, cut - 23))
+    B, Z, m = win(range(cut, len(y) - 23, 24))
+    e = []
+    for lam in (1, 10, 100):
+        W = np.linalg.solve(A.T @ A + lam * np.eye(L + 1), A.T @ Y)
+        e.append(np.mean(np.abs(B @ W - Z) * m))
     print(f"window of {L:>3} hours: {min(e):.3f} GW")
 ```
 

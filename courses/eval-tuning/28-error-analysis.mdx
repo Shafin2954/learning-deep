@@ -40,13 +40,57 @@ import pandas as pd
 from scipy.stats import norm
 from sklearn.ensemble import HistGradientBoostingClassifier
 
-rng = np.random.default_rng(0); n = 12000
-df = pd.DataFrame({"region": rng.choice(["north", "south", "east", "west"], n), "device": rng.choice(["phone", "tablet", "desktop"], n, p=[0.5, 0.2, 0.3]), "age": rng.integers(18, 80, n), "visits": rng.poisson(4, n)})
-z = 1.2 * (df.visits - 4) / 2 + 0.03 * (df.age - 45) + 0.5 * (df.device == "desktop"); weak = (df.region == "north") & (df.device == "tablet"); y = (rng.random(n) < 1 / (1 + np.exp(-np.where(weak, -0.6 * z, 2.2 * z)))).astype(int)      # a hidden group behaves differently
-X = df.assign(region=df.region.astype("category").cat.codes, device=df.device.astype("category").cat.codes); a, b = slice(0, 5000), slice(5000, None); m = HistGradientBoostingClassifier(max_iter=30, max_leaf_nodes=6, random_state=0).fit(X.drop(columns="region")[a], y[a])
-V = df[b].assign(age=pd.cut(df[b].age, [17, 30, 45, 60, 80]).astype(str), visits=pd.cut(df[b].visits, [-1, 2, 4, 6, 99]).astype(str)); err = pd.Series((m.predict(X.drop(columns="region")[b]) != y[b]).astype(float), index=V.index)
+rng = np.random.default_rng(0)
+n = 12000
+df = pd.DataFrame(
+    {
+        "region": rng.choice(
+            ["north", "south", "east", "west"], n
+        ),
+        "device": rng.choice(
+            ["phone", "tablet", "desktop"], n, p=[0.5, 0.2, 0.3]
+        ),
+        "age": rng.integers(18, 80, n),
+        "visits": rng.poisson(4, n),
+    }
+)
+z = (
+    1.2 * (df.visits - 4) / 2
+    + 0.03 * (df.age - 45)
+    + 0.5 * (df.device == "desktop")
+)
+weak = (df.region == "north") & (df.device == "tablet")
+# a hidden group behaves differently
+y = (
+    rng.random(n)
+    < 1 / (1 + np.exp(-np.where(weak, -0.6 * z, 2.2 * z)))
+).astype(int)
+X = df.assign(
+    region=df.region.astype("category").cat.codes,
+    device=df.device.astype("category").cat.codes,
+)
+a, b = slice(0, 5000), slice(5000, None)
+m = HistGradientBoostingClassifier(
+    max_iter=30, max_leaf_nodes=6, random_state=0
+).fit(X.drop(columns="region")[a], y[a])
+V = df[b].assign(
+    age=pd.cut(df[b].age, [17, 30, 45, 60, 80]).astype(str),
+    visits=pd.cut(df[b].visits, [-1, 2, 4, 6, 99]).astype(str),
+)
+err = pd.Series(
+    (m.predict(X.drop(columns="region")[b]) != y[b]).astype(
+        float
+    ),
+    index=V.index,
+)
 print(f"error rate {err.mean():.3f}")
-for c in ("region", "device"): print(err.groupby(V[c]).agg(["mean", "size"]).round(3).T.to_string())
+for c in ("region", "device"):
+    print(
+        err.groupby(V[c])
+        .agg(["mean", "size"])
+        .round(3)
+        .T.to_string()
+    )
 ```
 
 ```output
@@ -76,13 +120,32 @@ the difference divided by its standard error. The $p$-values are then treated wi
 from itertools import combinations
 
 def slices(V, err, size=60):
-    out = []
+    rows = []
     for cols in [(c,) for c in V] + list(combinations(V, 2)):
-        for key, g in err.groupby([V[c] for c in cols]):
-            r = err.drop(g.index)
-            if len(g) >= size: out.append((" & ".join(f"{c}={k}" for c, k in zip(cols, key if isinstance(key, tuple) else (key,))), len(g), g.mean(), (g.mean() - r.mean()) / np.sqrt(g.var() / len(g) + r.var() / len(r))))
-    t = pd.DataFrame(out, columns=["slice", "n", "error", "z"]).sort_values("z", ascending=False).reset_index(drop=True); p = norm.sf(t.z); t["keep"] = p <= np.maximum.accumulate((p <= 0.05 * np.arange(1, len(t) + 1) / len(t))[::-1])[::-1] * 0.05 * np.arange(1, len(t) + 1) / len(t); return t
-t = slices(V, err); print(f"{len(t)} slices tested, {t.keep.sum()} kept"); print(t.head(6).round(3).to_string(index=False))
+        for key, e1 in err.groupby([V[c] for c in cols]):
+            e2 = err.drop(e1.index)
+            if len(e1) < size:
+                continue
+            key = key if isinstance(key, tuple) else (key,)
+            name = " & ".join(
+                f"{c}={k}" for c, k in zip(cols, key)
+            )
+            se = np.sqrt(
+                e1.var() / len(e1) + e2.var() / len(e2)
+            )
+            z = (e1.mean() - e2.mean()) / se
+            rows.append((name, len(e1), e1.mean(), z))
+    t = pd.DataFrame(rows, columns=["slice", "n", "error", "z"])
+    t = t.sort_values("z", ascending=False, ignore_index=True)
+    # Benjamini and Hochberg: the last p-value below its limit
+    limit = 0.05 * np.arange(1, len(t) + 1) / len(t)
+    below = np.flatnonzero(norm.sf(t.z) <= limit)
+    t["keep"] = t.index <= (below.max() if len(below) else -1)
+    return t
+
+t = slices(V, err)
+print(f"{len(t)} slices tested, {t.keep.sum()} kept")
+print(t.head(6).round(3).to_string(index=False))
 ```
 
 ```output
@@ -114,9 +177,30 @@ error.
 ```python
 from sklearn.tree import DecisionTreeClassifier, export_text
 
-D = pd.get_dummies(df[b][["region", "device"]], dtype=float).assign(age=df[b].age, visits=df[b].visits); h = np.arange(len(D)) % 2 == 0
-e = DecisionTreeClassifier(max_leaf_nodes=5, min_samples_leaf=100, random_state=0).fit(D[h], err[h]); leaf = e.apply(D[~h]); tr = e.apply(D[h]); print(export_text(e, feature_names=list(D), decimals=1, show_weights=False).replace("class: 0.0", "leaf").replace("class: 1.0", "leaf"))
-print("error in the leaves (first half → second half):", "  ".join(f"{err[h][tr == k].mean():.2f} → {err[~h][leaf == k].mean():.2f}" for k in np.unique(tr)))
+D = pd.get_dummies(
+    df[b][["region", "device"]], dtype=float
+).assign(age=df[b].age, visits=df[b].visits)
+h = np.arange(len(D)) % 2 == 0
+e = DecisionTreeClassifier(
+    max_leaf_nodes=5, min_samples_leaf=100, random_state=0
+).fit(D[h], err[h])
+leaf = e.apply(D[~h])
+tr = e.apply(D[h])
+print(
+    export_text(
+        e, feature_names=list(D), decimals=1, show_weights=False
+    )
+    .replace("class: 0.0", "leaf")
+    .replace("class: 1.0", "leaf")
+)
+print(
+    "error in the leaves (first half → second half):",
+    "  ".join(
+        f"{err[h][tr == k].mean():.2f} → "
+        f"{err[~h][leaf == k].mean():.2f}"
+        for k in np.unique(tr)
+    ),
+)
 ```
 
 ```output
@@ -152,8 +236,17 @@ In the example the model does not know the region. This is the reason for the er
 and has trees that can combine it with the device.
 
 ```python
-m2 = HistGradientBoostingClassifier(max_iter=60, max_leaf_nodes=10, random_state=0).fit(X[a], y[a]); e2 = m2.predict(X[b]) != y[b]; w = weak[b].to_numpy()
-print(f"error in the slice: before {err[w].mean():.3f}, after {e2[w].mean():.3f};  all other cases: before {err[~w].mean():.3f}, after {e2[~w].mean():.3f};  total: {err.mean():.3f} → {e2.mean():.3f}")
+m2 = HistGradientBoostingClassifier(
+    max_iter=60, max_leaf_nodes=10, random_state=0
+).fit(X[a], y[a])
+e2 = m2.predict(X[b]) != y[b]
+w = weak[b].to_numpy()
+print(
+    f"error in the slice: before {err[w].mean():.3f}, after "
+    f"{e2[w].mean():.3f};  all other cases: before "
+    f"{err[~w].mean():.3f}, after {e2[~w].mean():.3f};  "
+    f"total: {err.mean():.3f} → {e2.mean():.3f}"
+)
 ```
 
 ```output
@@ -201,14 +294,37 @@ follows from the possible gain and the cost. Important groups are followed perma
 import numpy as np
 from scipy.stats import norm
 
-rng = np.random.default_rng(0); n = 4000; err = rng.random(n) < 0.10; F = rng.integers(0, 5, (n, 8))          # errors without any pattern
+rng = np.random.default_rng(0)
+n = 4000
+err = rng.random(n) < 0.10
+F = rng.integers(0, 5, (n, 8))  # errors without any pattern
 z = []
 for i in range(8):
     for j in range(i + 1, 8):
         for a in range(5):
-            for b in range(5): s = (F[:, i] == a) & (F[:, j] == b); z.append((err[s].mean() - err[~s].mean()) / np.sqrt(0.09 * (1 / s.sum() + 1 / (~s).sum())))
-z = np.array(z); print(f"{len(z)} slices, largest z {z.max():.2f}; 'significant' without correction: {np.sum(z > norm.ppf(0.95))}, with the limit of Bonferroni ({norm.ppf(1 - 0.05 / len(z)):.2f}): {np.sum(z > norm.ppf(1 - 0.05 / len(z)))}")
-s = rng.random(n) < 0.03; err2 = np.where(s, rng.random(n) < 0.25, err); print(f"a real slice with 3% of the cases and an error of 25%: z = {(err2[s].mean() - err2[~s].mean()) / np.sqrt(0.09 * (1 / s.sum() + 1 / (~s).sum())):.1f}")
+            for b in range(5):
+                s = (F[:, i] == a) & (F[:, j] == b)
+                z.append(
+                    (err[s].mean() - err[~s].mean())
+                    / np.sqrt(
+                        0.09 * (1 / s.sum() + 1 / (~s).sum())
+                    )
+                )
+z = np.array(z)
+print(
+    f"{len(z)} slices, largest z {z.max():.2f}; 'significant' "
+    f"without correction: {np.sum(z > norm.ppf(0.95))}, with "
+    "the limit of Bonferroni "
+    f"({norm.ppf(1 - 0.05 / len(z)):.2f}): "
+    f"{np.sum(z > norm.ppf(1 - 0.05 / len(z)))}"
+)
+s = rng.random(n) < 0.03
+err2 = np.where(s, rng.random(n) < 0.25, err)
+print(
+    "a real slice with 3% of the cases and an error of "
+    "25%: z = "
+    f"{(err2[s].mean() - err2[~s].mean()) / np.sqrt(0.09 * (1 / s.sum() + 1 / (~s).sum())):.1f}"
+)
 ```
 
 ```output
@@ -254,9 +370,24 @@ column. Test it with a model that predicts too low values in one group.
 import numpy as np
 import pandas as pd
 
-def report(g, y, p): e = y - p; return pd.DataFrame({"n": e.groupby(g).size(), "mean error": e.groupby(g).mean(), "± (95%)": 1.96 * e.groupby(g).std() / np.sqrt(e.groupby(g).size()), "mean absolute": e.abs().groupby(g).mean()}).round(2)
+def report(g, y, p):
+    e = y - p
+    return pd.DataFrame(
+        {
+            "n": e.groupby(g).size(),
+            "mean error": e.groupby(g).mean(),
+            "± (95%)": 1.96
+            * e.groupby(g).std()
+            / np.sqrt(e.groupby(g).size()),
+            "mean absolute": e.abs().groupby(g).mean(),
+        }
+    ).round(2)
 
-rng = np.random.default_rng(0); g = pd.Series(rng.choice(["a", "b", "c"], 900)); y = pd.Series(rng.normal(10, 2, 900)); p = y + rng.normal(0, 1, 900) - 0.8 * (g == "b"); print(report(g, y, p).to_string())
+rng = np.random.default_rng(0)
+g = pd.Series(rng.choice(["a", "b", "c"], 900))
+y = pd.Series(rng.normal(10, 2, 900))
+p = y + rng.normal(0, 1, 900) - 0.8 * (g == "b")
+print(report(g, y, p).to_string())
 ```
 
 ```output
