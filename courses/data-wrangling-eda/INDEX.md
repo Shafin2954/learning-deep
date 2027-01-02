@@ -13,8 +13,12 @@ scikit-learn. They explain what each model does with the data, and not how it wo
 
 ## Chapters
 
-**Part 1: Loading and checking** 1. Measurement scales 2. Reading text files 3. Column types, missing markers, and memory 4.
-Checking data quality
+**Part 1: Loading and checking**
+
+1. Measurement scales
+2. Reading text files
+3. Column types, missing markers, and memory
+4. Checking data quality
 
 **Part 2: The shape of tables**
 

@@ -26,9 +26,9 @@ const HOME_COURSES: Record<string, { tagline: string; chapters: number; badge: s
 
   // Full curriculum courses
   'python-for-data-work': {
-    tagline: '13 chapters: NumPy, pandas, polars, vectorization, and plotting — no beginner filler.',
-    chapters: 13,
-    badge: 'Ch 1 – 13',
+    tagline: '27 short chapters: NumPy arrays, broadcasting, pandas tables, grouping, joins, dates, speed, memory, Polars, and figures, with exercises and references.',
+    chapters: 28,
+    badge: 'Ch 1 – 28',
   },
   'math-optimization': {
     tagline: '31 short chapters: linear algebra, SVD, PCA, matrix calculus, convexity, gradient descent, Adam, Newton, duality, and numerical stability, with figures and references.',

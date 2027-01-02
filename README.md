@@ -59,7 +59,7 @@ All of them are live.
 
 | # | Course | Group | Chapters | Status |
 |---|--------|-------|----------|--------|
-| 1 | Python for Data Work | Foundations | 13 | ✅ Live |
+| 1 | Python for Data Work | Foundations | 28 | ✅ Live |
 | 2 | Math & Optimization | Foundations | 32 | ✅ Live |
 | 3 | Probability & Statistics | Foundations | 35 | ✅ Live |
 | 4 | Data Wrangling & EDA | Foundations | 33 | ✅ Live |

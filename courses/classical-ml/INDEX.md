@@ -56,7 +56,7 @@ scratch with PCA applied to real data.
 
 ## Prerequisites
 
-- Python for Data Work (ch. 1–3): NumPy arrays, vectorization, fancy indexing.
+- Python for Data Work (ch. 1–7): NumPy arrays, vectorization, fancy indexing.
 - Linear algebra: matrix multiply, eigendecomposition, SVD (or comfort with ch. 2–6 of
   Math & Optimization when available).
 - Probability: expectation, Bayes' rule, Gaussian distribution.

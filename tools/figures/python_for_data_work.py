@@ -16,7 +16,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-OUT = Path(__file__).resolve().parents[2] / "web/public/figures/python-for-data-work"
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "web/public/figures/python-for-data-work"
 BLUE, ORANGE, AQUA, INK, MUTED, GRID = "#257de0", "#f47230", "#00b894", "#191919", "#666666", "#e6e6e6"
 plt.rcParams.update({
     "font.family": "DejaVu Sans", "font.size": 11, "text.color": INK, "axes.labelcolor": MUTED,
@@ -318,7 +319,41 @@ def lazy_plan():
     return fig
 
 
+@figure
+def figure_anatomy():
+    fig = plt.figure(figsize=(8.6, 4.4)); ax = fig.add_axes([.24, .2, .5, .56]); x = np.linspace(0, 10, 11); y = np.array([1, 2, 2.4, 3.5, 3.3, 4.6, 5.2, 5, 6.3, 6.9, 7.4]); ax.plot(x, y, color=BLUE, lw=2.2, label="measured"); ax.scatter(x[::2], y[::2] - 1, color=ORANGE, zorder=4, label="expected"); ax.legend(frameon=False, loc="upper left"); ax.set_xlabel("time in s"); ax.set_ylabel("distance in m"); ax.set_title("A title", color=INK); ax.set_xlim(0, 10); ax.set_ylim(0, 9)
+    fig.patches.append(plt.Rectangle((.012, .02), .976, .955, transform=fig.transFigure, fill=False, ec="#9aa7b5", lw=1.5)); fig.text(.03, .915, "Figure:  plt.subplots(), fig.savefig()", fontsize=10.5)
+    def n(t, xy, xt, c="axes fraction"): ax.annotate(t, xy, xytext=xt, xycoords=c, textcoords="figure fraction", va="center", fontsize=10.5, arrowprops=dict(arrowstyle="-", color=MUTED, lw=1.1))
+    n("ax.set_title()", (.6, 1.06), (.77, .8)); n("ax.plot()", (9.5, 7.15), (.79, .62), "data"); n("ax.scatter()", (8.05, 5.3), (.79, .5), "data"); n("ax.set_xlim()", (1, 0), (.79, .3)); n("ax.set_xlabel()", (.6, -.18), (.77, .1)); n("ax.legend()", (.0, .9), (.03, .74)); n("ax.set_ylabel()", (-.09, .32), (.03, .33)); return fig
+
+
+# Figures that are the output of a program in the text. The program itself is taken from the chapter, so that the image and the
+# code always agree. Every image link belongs to the last python block before it.
+PROGRAMS = {"26-figures-axes": ["first-figure", "three-kinds", "small-multiples", "linear-log", "heat-map"],
+            "27-statistical-interactive-plots": ["seaborn-scatter", "box-and-points", "regression-plot", "panels", "one-message"]}
+
+
+def draw_programs(chapter, wanted):
+    import re
+    text = (ROOT / "courses" / "python-for-data-work" / f"{chapter}.mdx").read_text()
+    links = {n: text.index(f"/{n}.png)") for n in PROGRAMS[chapter]}
+    ns, show, done = {"__name__": "__main__"}, plt.show, set(); plt.show = lambda *a, **k: None
+    with matplotlib.rc_context(matplotlib.rcParamsDefault), __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+        matplotlib.use("Agg")
+        for m in re.finditer(r"^```python\n(.*?)^```$", text, re.S | re.M):
+            if m.start() > max(links.values()): break
+            exec(compile(m.group(1), chapter, "exec"), ns)
+            for n in [n for n, p in links.items() if p > m.end() and n not in done and "```python" not in text[m.end():p]]:
+                done.add(n); f = plt.gcf()
+                if n in wanted: f.savefig(OUT / f"{n}.png", dpi=160, facecolor="white", bbox_inches="tight", pad_inches=.1)
+            plt.close("all")
+    plt.show = show; print(*[n for n in PROGRAMS[chapter] if n in wanted], sep="\n")
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for name in sys.argv[1:] or FIGS:
-        fig = FIGS[name](); fig.tight_layout(); fig.savefig(OUT / f"{name}.png", dpi=160, facecolor="white"); plt.close(fig); print(name)
+    names = sys.argv[1:] or [*FIGS, *sum(PROGRAMS.values(), [])]
+    for name in [n for n in names if n in FIGS]:
+        fig = FIGS[name](); name == "figure-anatomy" or fig.tight_layout(); fig.savefig(OUT / f"{name}.png", dpi=160, facecolor="white"); plt.close(fig); print(name)
+    for chapter, its in PROGRAMS.items():
+        if set(its) & set(names): draw_programs(chapter, names)

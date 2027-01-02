@@ -60,32 +60,28 @@ exercises · doing capstones (the no-AI rule, why it matters) · local setup.
 ---
 
 ### 1. Python for Data Work
-*Tight. Arrays, dataframes, speed, idioms — not syntax.*
-1. NumPy arrays, dtypes, memory layout ●
-2. Vectorization & broadcasting (why loops are slow) ●
-3. Fancy indexing, boolean masks, `where`, `einsum` ●
-4. pandas data model: Index, Series, DataFrame
-5. Selection: `loc`/`iloc`/boolean/`query`
-6. GroupBy: split-apply-combine ●
-7. Merge/join/concat; reshaping (pivot/melt/stack)
-8. MultiIndex & hierarchical data
-9. Datetime & resampling in pandas
-10. polars: lazy frames, when to switch ●
-11. Performance: dtypes, categoricals, `numexpr`, vectorize vs apply ●
-12. Plotting anatomy: matplotlib → seaborn → plotly
+Written in the book style of CLAUDE.md rule 13, one topic per chapter.
+
+*NumPy:* 1. Arrays · 2. Number types · 3. Operations on whole arrays · 4. Sums along an axis · 5. Slices and views ·
+6. Masks and positions · 7. Broadcasting · 8. Memory layout · 9. Matrix products and einsum · 10. Random numbers
+*pandas:* 11. Series and the index · 12. DataFrames · 13. Selecting rows and columns · 14. Sorting and counting ·
+15. Text columns · 16. Groups and summaries · 17. Calculations within groups · 18. Combining tables · 19. Reshaping ·
+20. Indexes with several levels · 21. Dates and times · 22. Resampling and windows
+*Speed, memory, figures:* 23. Measuring speed · 24. Saving memory · 25. Polars · 26. Figures with Matplotlib ·
+27. Statistical and interactive plots
 
 **Under the Trench**
-- *NumPy strides & `as_strided`* — make sliding windows with zero copies (sharp edges).
-- *Structured/record arrays* — C-struct-like typed arrays; rare outside binary I/O.
-- *Memory-mapping (`np.memmap`)* — work with arrays bigger than RAM.
-- *Copy-on-write & SettingWithCopy* — why pandas warns; the new CoW model.
-- *`numpy` broadcasting tricks for pairwise ops* — outer subtraction for distance matrices.
-- *Arrow-backed pandas & zero-copy interchange* — the dtype backend shift.
+- *`as_strided`* — builds sliding windows as views by setting the strides of Chapter 8 by hand, and reads foreign memory if they are wrong; `sliding_window_view` is the safe version.
+- *Structured arrays* — arrays whose elements consist of named fields, like the records of a binary file or a structure in the language C.
+- *Memory-mapped files* — arrays that lie in a file and are loaded piece by piece, with `np.memmap` or `np.load(mmap_mode="r")`.
+- *`SettingWithCopyWarning`* — the warning of older pandas versions about changes that might not reach the original; copy-on-write has made it superfluous.
+- *Pairwise broadcasting* — computes all differences of two lists with `a[:, None] - b[None, :]`, the basis of distance matrices, and needs memory for every pair.
+- *The array API and GPU arrays* — a common standard that lets the same code run on NumPy, CuPy, JAX and PyTorch arrays.
+- *Arrow-backed columns* — pandas columns that are stored in the Arrow format and can be passed to Polars or DuckDB without copying.
+- *Generalized ufuncs* — functions such as `matmul` that work on whole rows or matrices and still broadcast over the remaining axes.
 
-**Capstone — Mini analytical engine.** Implement a small columnar table with
-`groupby`-aggregate, hash join, and vectorized filters on a messy multi-million-row
-CSV, hitting a fixed time/memory budget. Internals use **NumPy only** (no pandas
-groupby/merge). *Uses:* ch. 1–11.
+**Capstone — A small analytical engine.** A columnar table with vectorized filters, a grouped summary and a join on an untidy
+file with millions of rows, within a fixed budget of time and memory. The engine uses **NumPy only**. *Uses:* ch. 1–27.
 
 ---
 

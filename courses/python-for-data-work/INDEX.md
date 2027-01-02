@@ -1,66 +1,82 @@
 # Python for Data Work
 
-Arrays, dataframes, speed, idioms — not syntax. This course assumes you know Python;
-it builds the specific muscle memory for data work: vectorized thinking, shape fluency,
-performance instincts, and the tools you reach for every day. No beginner filler.
+Whoever works with data in Python needs three things: arrays for calculating, tables for organizing, and figures for showing.
+This course treats all three with the libraries NumPy, pandas, Polars, Matplotlib, seaborn and Plotly. It explains how
+numbers lie in memory, how a calculation is expressed for a whole column at once, and how tables are selected, grouped,
+joined and reshaped. Every chapter treats one topic, runs real code, and ends with a summary, exercises with solutions, and
+annotated references, most of them free.
 
-Pitched at: strong Python, wants to stop writing loops, wants to know *why* NumPy is fast.
-
-**In plain words:** data work in Python means telling compiled code to process whole
-columns at once instead of looping over values one by one. This course teaches the mental
-model behind that — how numbers sit in memory (ch. 1), how operations spread over whole
-arrays (ch. 2–3), how pandas attaches labels to those arrays (ch. 4–9), and how to make it
-all fast (ch. 10–11) and visible (ch. 12). Every chapter starts each idea in everyday words,
-then gives the precise version, a real example with its real output, and a recap.
+The course assumes ordinary Python: variables, lists, dictionaries, functions and loops. No knowledge of NumPy or pandas is
+needed. Some examples mention averages, standard deviations or normal distributions, which Probability & Statistics explains.
 
 ---
 
 ## Chapters
 
-**Part 1 — NumPy (the core)**
-1. NumPy arrays, dtypes, and memory layout ●
-2. Vectorization & broadcasting — why loops are slow ●
-3. Fancy indexing, boolean masks, `where`, `einsum` ●
+**Part 1: Arrays with NumPy**
 
-**Part 2 — pandas**
-4. The pandas data model: Index, Series, DataFrame
-5. Selection: `loc` / `iloc` / boolean / `query`
-6. GroupBy: split-apply-combine ●
-7. Merge, join, concat; reshaping (pivot/melt/stack)
-8. MultiIndex & hierarchical data
-9. Datetime & resampling in pandas
+1. Arrays
+2. Number types
+3. Operations on whole arrays
+4. Sums along an axis
+5. Slices and views
+6. Masks and positions
+7. Broadcasting
+8. How arrays lie in memory
+9. Matrix products and einsum
+10. Random numbers
 
-**Part 3 — Beyond pandas**
-10. polars: lazy frames, when to switch ●
-11. Performance: dtypes, categoricals, `numexpr`, vectorize vs apply ●
-12. Plotting anatomy: matplotlib → seaborn → plotly ●
+**Part 2: Tables with pandas**
 
-**Part 4 — Under the Trench + Capstone**
-(Rare/advanced topics are in ch. 12's "Under the Trench" section.)
-13. Capstone: Mini analytical engine (NumPy only)
+11. Series and the index
+12. DataFrames
+13. Selecting rows and columns
+14. Sorting, ranking, and counting
+15. Text columns
+16. Groups and their summaries
+17. Calculations within groups
+18. Combining tables
+19. Reshaping tables
+20. Indexes with several levels
+21. Dates and times
+22. Resampling and moving windows
 
-`●` = ships runnable code.
+**Part 3: Speed, memory, and figures**
+
+23. Measuring and improving speed
+24. Saving memory
+25. Polars
+26. Figures with Matplotlib
+27. Statistical and interactive plots (ends with an "Under the Trench" section on rarer topics)
+
+**Capstone**
+
+28. A small analytical engine
 
 ---
 
 ## Study notes
 
-- Ch. 1–3 are load-bearing for everything downstream (DL, Kaggle, feature engineering).
-  Spend extra time here — shape errors are the most common bug in ML code.
-- Ch. 4–9 cover the pandas you'll actually use. Read 4–5 once carefully; 6–9 can be
-  skimmed and returned to when you need them.
-- Ch. 10–11 are for when pandas becomes a bottleneck. Don't skip ch. 11 — it explains
-  *why* things are slow, which matters more than any single API.
-- The capstone (ch. 13) is the proof of ownership: implement a columnar table from
-  scratch using only NumPy. No pandas groupby, no pandas merge.
+- **The shortest useful path** is 1 to 7, 11 to 13, 16, 18 and 26. It is enough to follow the other courses.
+- Chapters 4 and 7 decide how easily everything about neural networks is understood later. Most errors in such programs are
+  errors of shape. Do their exercises with pencil and paper before running them.
+- Chapters 8 and 9 may be read later. They are needed for attention, convolutions and questions of speed.
+- Chapters 16 and 17 belong together, as do 18 and 19, and 21 and 22.
+- Chapter 20 may be skipped if you prefer ordinary columns. Return to it when a grouped result has an index with two levels.
+- Chapters 23 to 25 become useful when a program is too slow or a table too large.
+- Change the examples. The editor below each chapter shares its variables with all blocks on the page.
 
-## Environment / requirements
+## Environment
 
-The kernel has: `numpy`, `pandas`, `polars`, `matplotlib`, `seaborn`, `plotly`, `numexpr`.
-Everything runs in the code-runner; no local install needed beyond `docker compose up`.
+`numpy`, `pandas`, `pyarrow`, `polars`, `numexpr`, `numba`, `matplotlib`, `seaborn`, `plotly`, `scipy` and `statsmodels`,
+which also supplies the real datasets, so nothing has to be downloaded. `docker compose up` starts the kernel on port 8000.
 
 ## Reference anchors
 
-NumPy docs, pandas docs, polars docs, Jake VanderPlas's *Python Data Science Handbook*
-(ch. 2–3 for NumPy/pandas mental model). Nothing in these chapters is restated from those
-— content here is the *why* and the *when*, not the API list.
+Each chapter lists its own references. The following guides and books accompany the whole course.
+
+- NumPy, [The absolute basics for beginners](https://numpy.org/doc/stable/user/absolute_beginners.html). Free.
+- pandas, [10 minutes to pandas](https://pandas.pydata.org/docs/user_guide/10min.html). Free.
+- W. McKinney, [*Python for Data Analysis*](https://wesmckinney.com/book/), 3rd ed. Free online.
+- J. VanderPlas, [*Python Data Science Handbook*](https://jakevdp.github.io/PythonDataScienceHandbook/). Free online.
+- C. O. Wilke, [*Fundamentals of Data Visualization*](https://clauswilke.com/dataviz/). Free online.
